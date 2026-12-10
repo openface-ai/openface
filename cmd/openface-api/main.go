@@ -236,7 +236,8 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeError(w, http.StatusBadRequest, "expected /api/v1/repos/{model|dataset}/{org/repo}")
 			return
 		}
-		entry, ok := store.Get(parts[0], parts[1])
+		subset := strings.TrimSpace(r.URL.Query().Get("subset"))
+		entry, ok := store.GetSubset(parts[0], parts[1], subset)
 		if !ok {
 			writeError(w, http.StatusNotFound, "repository not found in OpenFace catalog")
 			return
@@ -269,10 +270,12 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				limit = v
 			}
 		}
+		verifiedOnly := r.URL.Query().Get("verified") == "true" || r.URL.Query().Get("verified") == "1"
 		items := store.Search(catalog.QueryFilters{
-			Tier:   -1,
-			SortBy: "endangered",
-			Limit:  limit,
+			Tier:         -1,
+			VerifiedOnly: verifiedOnly,
+			SortBy:       "endangered",
+			Limit:        limit,
 		})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"strategy": "endangered-first",
@@ -291,15 +294,16 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			return
 		}
 		var req struct {
-			PeerID     string   `json:"peer_id"`
-			Region     string   `json:"region"`
-			InfoHashes []string `json:"infohashes"`
+			PeerID     string                `json:"peer_id"`
+			Region     string                `json:"region"`
+			InfoHashes []string              `json:"infohashes"`
+			Slices     []catalog.SliceReport `json:"slices,omitempty"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid heartbeat payload")
 			return
 		}
-		updated := store.RecordHeartbeat(req.PeerID, req.Region, req.InfoHashes)
+		updated := store.RecordHeartbeatV2(req.PeerID, req.Region, req.InfoHashes, req.Slices)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":          "recorded",
 			"peer_id":         req.PeerID,

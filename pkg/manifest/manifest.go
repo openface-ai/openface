@@ -19,26 +19,30 @@ const SchemaVersion = "openface.manifest.v1"
 
 // Manifest is the immutable cryptographic descriptor for an archived open-source AI snapshot.
 type Manifest struct {
-	SchemaVersion  string        `json:"schema_version"`
-	RepoID         string        `json:"repo_id"`
-	RepoType       string        `json:"repo_type"` // "model" or "dataset"
-	Revision       string        `json:"revision"`
-	UpstreamURL    string        `json:"upstream_url,omitempty"`
-	License        string        `json:"license,omitempty"`
-	Tier           int           `json:"tier"`
-	Tags           []string      `json:"tags,omitempty"`
-	Summary        string        `json:"summary,omitempty"`
-	TotalSizeBytes int64         `json:"total_size_bytes"`
-	PieceLength    int64         `json:"piece_length"`
-	InfoHashV1     string        `json:"infohash_v1"`
-	InfoHashV2     string        `json:"infohash_v2"`
-	MagnetURI      string        `json:"magnet_uri"`
-	WebSeeds       []string      `json:"webseeds,omitempty"`
-	Trackers       []string      `json:"trackers,omitempty"`
-	Files          []FileEntry   `json:"files"`
-	Security       SecurityAudit `json:"security"`
-	Attestations   []Attestation `json:"attestations,omitempty"`
-	CreatedAt      time.Time     `json:"created_at"`
+	SchemaVersion   string        `json:"schema_version"`
+	RepoID          string        `json:"repo_id"`
+	RepoType        string        `json:"repo_type"` // "model" or "dataset"
+	Revision        string        `json:"revision"`
+	Subset          string        `json:"subset,omitempty"`           // Optional v0.2 subset/partition label (e.g. "eng_Latn", "eng_Latn-p001-of-004")
+	IncludePrefixes []string      `json:"include_prefixes,omitempty"` // Optional v0.2 repo-relative prefixes included in this sub-archive
+	PartIndex       int           `json:"part_index,omitempty"`       // Optional 1-based partition index when split via --max-archive-size
+	PartTotal       int           `json:"part_total,omitempty"`       // Optional total partitions in the split
+	UpstreamURL     string        `json:"upstream_url,omitempty"`
+	License         string        `json:"license,omitempty"`
+	Tier            int           `json:"tier"`
+	Tags            []string      `json:"tags,omitempty"`
+	Summary         string        `json:"summary,omitempty"`
+	TotalSizeBytes  int64         `json:"total_size_bytes"`
+	PieceLength     int64         `json:"piece_length"`
+	InfoHashV1      string        `json:"infohash_v1"`
+	InfoHashV2      string        `json:"infohash_v2"`
+	MagnetURI       string        `json:"magnet_uri"`
+	WebSeeds        []string      `json:"webseeds,omitempty"`
+	Trackers        []string      `json:"trackers,omitempty"`
+	Files           []FileEntry   `json:"files"`
+	Security        SecurityAudit `json:"security"`
+	Attestations    []Attestation `json:"attestations,omitempty"`
+	CreatedAt       time.Time     `json:"created_at"`
 }
 
 // FileEntry records verifiable cryptographic digests for each file inside the archive.
@@ -111,10 +115,12 @@ func DetectFormat(path string) string {
 }
 
 // CanonicalDigest computes the deterministic SHA-256 digest of the manifest's immutable payload
-// (excluding Attestations so multiple witnesses can independently sign the exact same digest).
+// (excluding Attestations and editorial Summary so multiple witnesses can independently sign
+// the exact same cryptographic digest and catalog descriptions never invalidate signatures).
 func (m *Manifest) CanonicalDigest() ([32]byte, error) {
 	clone := *m
 	clone.Attestations = nil
+	clone.Summary = ""
 	// Normalize CreatedAt to UTC RFC3339 for stable cross-platform signing.
 	clone.CreatedAt = clone.CreatedAt.UTC().Truncate(time.Second)
 	raw, err := json.Marshal(clone)

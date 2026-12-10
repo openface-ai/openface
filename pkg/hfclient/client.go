@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -87,8 +88,15 @@ func (c *Client) FetchRepoMeta(ctx context.Context, repoType, repoID string) (*R
 	return &meta, nil
 }
 
-// FetchRepoTree lists all files recursively in a HF repository at a specific revision.
+// FetchRepoTree lists all files recursively in a HF repository at a specific revision (with pagination).
 func (c *Client) FetchRepoTree(ctx context.Context, repoType, repoID, revision string) ([]TreeEntry, error) {
+	return c.FetchRepoTreePrefix(ctx, repoType, repoID, revision, "")
+}
+
+// FetchRepoTreePrefix lists all files recursively under pathPrefix (or the whole repo when empty),
+// automatically following RFC 5988 Link rel="next" pagination so multi-TB datasets with tens of
+// thousands of shards are never truncated.
+func (c *Client) FetchRepoTreePrefix(ctx context.Context, repoType, repoID, revision, pathPrefix string) ([]TreeEntry, error) {
 	prefix := "models"
 	if repoType == "dataset" {
 		prefix = "datasets"
@@ -96,28 +104,62 @@ func (c *Client) FetchRepoTree(ctx context.Context, repoType, repoID, revision s
 	if revision == "" {
 		revision = "main"
 	}
+	cleanSub := strings.Trim(strings.TrimSpace(pathPrefix), "/")
 	u := fmt.Sprintf("%s/api/%s/%s/tree/%s?recursive=true",
 		strings.TrimRight(c.BaseURL, "/"), prefix, repoID, url.PathEscape(revision))
-	resp, err := c.doWithRetry(ctx, u)
-	if err != nil {
-		return nil, err
+	if cleanSub != "" {
+		u = fmt.Sprintf("%s/api/%s/%s/tree/%s/%s?recursive=true",
+			strings.TrimRight(c.BaseURL, "/"), prefix, repoID, url.PathEscape(revision), escapePathSegments(cleanSub))
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("hf tree %s returned %d: %s", u, resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	var all []TreeEntry
-	if err := json.NewDecoder(resp.Body).Decode(&all); err != nil {
-		return nil, err
-	}
+
 	var files []TreeEntry
-	for _, entry := range all {
-		if entry.Type == "file" {
-			files = append(files, entry)
+	seen := make(map[string]bool)
+	for page := 0; u != "" && page < 1000; page++ {
+		resp, err := c.doWithRetry(ctx, u)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			return nil, fmt.Errorf("hf tree %s returned %d: %s", u, resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		var pageEntries []TreeEntry
+		decErr := json.NewDecoder(resp.Body).Decode(&pageEntries)
+		nextURL := nextLinkURL(resp.Header.Get("Link"))
+		resp.Body.Close()
+		if decErr != nil {
+			return nil, decErr
+		}
+		for _, entry := range pageEntries {
+			if entry.Type == "file" && !seen[entry.Path] {
+				seen[entry.Path] = true
+				files = append(files, entry)
+			}
+		}
+		u = nextURL
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return files, nil
+}
+
+// nextLinkURL parses an RFC 5988 Link header and returns the URL marked rel="next", if any.
+func nextLinkURL(linkHeader string) string {
+	if linkHeader == "" {
+		return ""
+	}
+	for _, part := range strings.Split(linkHeader, ",") {
+		part = strings.TrimSpace(part)
+		if !strings.Contains(part, `rel="next"`) && !strings.Contains(part, "rel=next") {
+			continue
+		}
+		lt := strings.IndexByte(part, '<')
+		gt := strings.IndexByte(part, '>')
+		if lt >= 0 && gt > lt+1 {
+			return strings.TrimSpace(part[lt+1 : gt])
 		}
 	}
-	return files, nil
+	return ""
 }
 
 // ResolveFileURL builds the direct Hugging Face resolve URL for a pinned revision and file path.
@@ -141,15 +183,21 @@ func (c *Client) ResolveBaseURL(repoType, repoID, revision string) string {
 
 // IndexOptions configures zero-disk streaming indexing from Hugging Face.
 type IndexOptions struct {
-	RepoType       string // "model" or "dataset"
-	RepoID         string
-	Revision       string // optional; defaults to latest commit SHA
-	Tier           int
-	MaxTotalSize   int64  // optional safety cap in bytes (0 = unlimited)
-	WebSeedGateway string // e.g. "https://openface.co" for BEP-19 multi-file 302 WebSeed redirect
-	ExtraSeeds     []string
-	OnFileStart    func(path string, size int64, index, total int)
-	OnFileProgress func(path string, done, total int64, bytesPerSec float64)
+	RepoType            string   // "model" or "dataset"
+	RepoID              string
+	Revision            string   // optional; defaults to latest commit SHA
+	Tier                int
+	IncludePrefixes     []string // optional v0.2 path prefixes (e.g. ["data/eng_Latn/"])
+	Subset              string   // optional v0.2 logical subset name (e.g. "eng_Latn")
+	MaxArchiveSize      int64    // optional v0.2 max bytes per generated sub-archive (e.g. 250GB); 0 = single archive
+	PartNumber          int      // optional v0.2 1-based partition index to index alone (for parallel workers)
+	MaxTotalSize        int64    // optional safety cap in bytes (0 = unlimited)
+	WebSeedGateway      string   // e.g. "https://openface.co" for BEP-19 multi-file 302 WebSeed redirect
+	ExtraSeeds          []string
+	OnPartitionStart    func(partIdx, partTotal int, subsetName string, fileCount int, totalBytes int64)
+	OnPartitionComplete func(res *IndexResult) error
+	OnFileStart         func(path string, size int64, index, total int)
+	OnFileProgress      func(path string, done, total int64, bytesPerSec float64)
 }
 
 // IndexResult bundles the generated canonical torrent and OpenFace manifest.
@@ -158,10 +206,136 @@ type IndexResult struct {
 	Manifest *manifest.Manifest
 }
 
+// EntrySize returns the authoritative byte size for a Hugging Face tree entry (preferring LFS size).
+func EntrySize(e TreeEntry) int64 {
+	if e.LFS != nil && e.LFS.Size > 0 {
+		return e.LFS.Size
+	}
+	return e.Size
+}
+
+// NormalizePrefixes trims whitespace and leading slashes from include prefixes.
+func NormalizePrefixes(prefixes []string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, raw := range prefixes {
+		for _, part := range strings.Split(raw, ",") {
+			p := strings.TrimPrefix(strings.TrimSpace(part), "/")
+			if p != "" && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// FilterEntriesByPrefixes keeps only tree entries matching at least one prefix, sorted lexicographically.
+func FilterEntriesByPrefixes(entries []TreeEntry, prefixes []string) []TreeEntry {
+	norm := NormalizePrefixes(prefixes)
+	if len(norm) == 0 {
+		cp := append([]TreeEntry(nil), entries...)
+		sort.Slice(cp, func(i, j int) bool { return cp[i].Path < cp[j].Path })
+		return cp
+	}
+	var out []TreeEntry
+	for _, e := range entries {
+		p := strings.TrimPrefix(e.Path, "/")
+		for _, pref := range norm {
+			if strings.HasSuffix(pref, "/") {
+				if strings.HasPrefix(p, pref) {
+					out = append(out, e)
+					break
+				}
+			} else if p == pref || strings.HasPrefix(p, pref+"/") || strings.HasPrefix(p, pref) {
+				out = append(out, e)
+				break
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
+// PartitionTreeEntries deterministically splits sorted tree entries into contiguous sub-archives
+// each bounded by maxArchiveSize bytes (a single file larger than maxArchiveSize forms its own 1-file bucket).
+func PartitionTreeEntries(entries []TreeEntry, maxArchiveSize int64) [][]TreeEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+	sorted := append([]TreeEntry(nil), entries...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+	if maxArchiveSize <= 0 {
+		return [][]TreeEntry{sorted}
+	}
+
+	var parts [][]TreeEntry
+	var cur []TreeEntry
+	var curBytes int64
+	for _, e := range sorted {
+		sz := EntrySize(e)
+		if len(cur) > 0 && curBytes+sz > maxArchiveSize {
+			parts = append(parts, cur)
+			cur = nil
+			curBytes = 0
+		}
+		cur = append(cur, e)
+		curBytes += sz
+	}
+	if len(cur) > 0 {
+		parts = append(parts, cur)
+	}
+	return parts
+}
+
+// DeriveSubsetName builds a deterministic subset label for a sub-archive or chunked partition.
+// Returns "" when neither explicit subset, prefixes, nor multi-part splitting are active (100% v0.1 compatible).
+func DeriveSubsetName(explicitSubset string, prefixes []string, partIdx, partTotal int) string {
+	base := torrentpack.SanitizeSubsetLabel(explicitSubset)
+	if base == "" && len(prefixes) > 0 {
+		if len(prefixes) == 1 {
+			p := strings.Trim(prefixes[0], "/")
+			p = strings.TrimPrefix(p, "data/")
+			base = torrentpack.SanitizeSubsetLabel(p)
+		} else {
+			base = torrentpack.SanitizeSubsetLabel(strings.Join(prefixes, "+"))
+			if len(base) > 48 {
+				base = base[:48]
+			}
+		}
+	}
+	if partTotal > 1 {
+		width := 3
+		if partTotal >= 1000 {
+			width = 4
+		}
+		suffix := fmt.Sprintf("p%0*d-of-%0*d", width, partIdx, width, partTotal)
+		if base == "" {
+			return "part-" + suffix[1:] // part-001-of-004
+		}
+		return base + "-" + suffix
+	}
+	return base
+}
+
 // StreamIndexRepo fetches repo metadata & file tree, streams every file in RAM (zero disk writes),
 // verifies every LFS/Xet SHA-256 checksum against HF's tree metadata, and produces a canonical
 // Hybrid BitTorrent v1+v2 .torrent + signed-ready Manifest v1.
 func (c *Client) StreamIndexRepo(ctx context.Context, opts IndexOptions) (*IndexResult, error) {
+	results, err := c.StreamIndexPartitions(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if len(results) == 0 {
+		return nil, fmt.Errorf("hfclient: no archives produced for %s", opts.RepoID)
+	}
+	return results[0], nil
+}
+
+// StreamIndexPartitions streams a Hugging Face repository—or a filtered/chunked subset of a multi-TB
+// dataset—directly through RAM into one or more canonical Hybrid BitTorrent v1+v2 archives.
+func (c *Client) StreamIndexPartitions(ctx context.Context, opts IndexOptions) ([]*IndexResult, error) {
 	repoType := opts.RepoType
 	if repoType == "" {
 		repoType = "model"
@@ -179,36 +353,127 @@ func (c *Client) StreamIndexRepo(ctx context.Context, opts IndexOptions) (*Index
 		}
 	}
 
-	entries, err := c.FetchRepoTree(ctx, repoType, opts.RepoID, rev)
+	prefixes := NormalizePrefixes(opts.IncludePrefixes)
+	entries, err := c.fetchFilteredTree(ctx, repoType, opts.RepoID, rev, prefixes)
 	if err != nil {
 		return nil, err
 	}
 	if len(entries) == 0 {
+		if len(prefixes) > 0 {
+			return nil, fmt.Errorf("hfclient: repository %s@%s has no files matching prefixes %v", opts.RepoID, rev, prefixes)
+		}
 		return nil, fmt.Errorf("hfclient: repository %s@%s has no files", opts.RepoID, rev)
 	}
 
 	var totalSize int64
-	expectedLFS := make(map[string]string)
 	for _, e := range entries {
-		sz := e.Size
-		if e.LFS != nil && e.LFS.Size > 0 {
-			sz = e.LFS.Size
-			expectedLFS[e.Path] = strings.ToLower(e.LFS.OID)
-		}
-		totalSize += sz
+		totalSize += EntrySize(e)
 	}
 	if opts.MaxTotalSize > 0 && totalSize > opts.MaxTotalSize {
 		return nil, fmt.Errorf("hfclient: repo size %d exceeds max limit %d bytes", totalSize, opts.MaxTotalSize)
+	}
+
+	partitions := PartitionTreeEntries(entries, opts.MaxArchiveSize)
+	partTotal := len(partitions)
+	if opts.PartNumber < 0 || opts.PartNumber > partTotal {
+		return nil, fmt.Errorf("hfclient: --part %d out of range (1..%d)", opts.PartNumber, partTotal)
+	}
+
+	var results []*IndexResult
+	for i, partEntries := range partitions {
+		partIdx := i + 1
+		if opts.PartNumber > 0 && partIdx != opts.PartNumber {
+			continue
+		}
+		subsetName := DeriveSubsetName(opts.Subset, prefixes, partIdx, partTotal)
+		var partBytes int64
+		for _, e := range partEntries {
+			partBytes += EntrySize(e)
+		}
+		if opts.OnPartitionStart != nil {
+			opts.OnPartitionStart(partIdx, partTotal, subsetName, len(partEntries), partBytes)
+		}
+
+		res, err := c.streamIndexEntries(ctx, meta, repoType, rev, partEntries, prefixes, subsetName, partIdx, partTotal, opts)
+		if err != nil {
+			return results, err
+		}
+		if opts.OnPartitionComplete != nil {
+			if err := opts.OnPartitionComplete(res); err != nil {
+				return results, err
+			}
+		}
+		results = append(results, res)
+	}
+	return results, nil
+}
+
+func (c *Client) fetchFilteredTree(ctx context.Context, repoType, repoID, rev string, prefixes []string) ([]TreeEntry, error) {
+	if len(prefixes) == 0 {
+		return c.FetchRepoTree(ctx, repoType, repoID, rev)
+	}
+	var collected []TreeEntry
+	seen := make(map[string]bool)
+	needFullFallback := false
+
+	for _, pref := range prefixes {
+		dirPath := strings.TrimSuffix(pref, "/")
+		subEntries, err := c.FetchRepoTreePrefix(ctx, repoType, repoID, rev, dirPath)
+		if err != nil {
+			// Prefix may be a partial filename prefix rather than a directory path; fall back to parent dir or full tree.
+			if idx := strings.LastIndex(dirPath, "/"); idx > 0 {
+				parentDir := dirPath[:idx]
+				parentEntries, pErr := c.FetchRepoTreePrefix(ctx, repoType, repoID, rev, parentDir)
+				if pErr == nil {
+					subEntries = FilterEntriesByPrefixes(parentEntries, []string{pref})
+				} else {
+					needFullFallback = true
+					break
+				}
+			} else {
+				needFullFallback = true
+				break
+			}
+		}
+		for _, e := range subEntries {
+			if !seen[e.Path] {
+				seen[e.Path] = true
+				collected = append(collected, e)
+			}
+		}
+	}
+	if needFullFallback {
+		all, err := c.FetchRepoTree(ctx, repoType, repoID, rev)
+		if err != nil {
+			return nil, err
+		}
+		return FilterEntriesByPrefixes(all, prefixes), nil
+	}
+	return FilterEntriesByPrefixes(collected, prefixes), nil
+}
+
+func (c *Client) streamIndexEntries(
+	ctx context.Context,
+	meta *RepoMeta,
+	repoType, rev string,
+	entries []TreeEntry,
+	prefixes []string,
+	subsetName string,
+	partIdx, partTotal int,
+	opts IndexOptions,
+) (*IndexResult, error) {
+	expectedLFS := make(map[string]string, len(entries))
+	for _, e := range entries {
+		if e.LFS != nil && e.LFS.OID != "" {
+			expectedLFS[e.Path] = strings.ToLower(e.LFS.OID)
+		}
 	}
 
 	specs := make([]torrentpack.FileSpec, 0, len(entries))
 	for i, e := range entries {
 		entry := e
 		idx := i + 1
-		sz := entry.Size
-		if entry.LFS != nil && entry.LFS.Size > 0 {
-			sz = entry.LFS.Size
-		}
+		sz := EntrySize(entry)
 		fileURL := c.ResolveFileURL(repoType, opts.RepoID, rev, entry.Path)
 		specs = append(specs, torrentpack.FileSpec{
 			RelPath: entry.Path,
@@ -243,17 +508,22 @@ func (c *Client) StreamIndexRepo(ctx context.Context, opts IndexOptions) (*Index
 	if opts.WebSeedGateway != "" {
 		gw := strings.TrimRight(opts.WebSeedGateway, "/")
 		// BEP-19 multi-file clients append "<info.name>/<filePath>" to url-list;
-		// openface-api /ws/... issues a zero-bandwidth HTTP 302 straight to Hugging Face/mirrors!
+		// openface-api /ws/... ignores <info.name> and issues a 302 straight to upstream HF CDN!
 		webSeeds = append(webSeeds, fmt.Sprintf("%s/ws/%s/%s/%s/", gw, repoType, opts.RepoID, url.PathEscape(rev)))
 	}
 	webSeedBase := c.ResolveBaseURL(repoType, opts.RepoID, rev)
 	webSeeds = append(webSeeds, webSeedBase)
 	webSeeds = append(webSeeds, opts.ExtraSeeds...)
 
+	comment := fmt.Sprintf("OpenFace canonical archive of %s@%s (https://openface.co)", opts.RepoID, rev)
+	if subsetName != "" {
+		comment = fmt.Sprintf("OpenFace canonical subset archive of %s [%s]@%s (https://openface.co)", opts.RepoID, subsetName, rev)
+	}
+
 	packRes, err := torrentpack.PackStream(specs, torrentpack.PackOptions{
-		Name:     torrentpack.CanonicalRepoName(opts.RepoID, rev),
+		Name:     torrentpack.CanonicalSubsetName(opts.RepoID, subsetName, rev),
 		WebSeeds: webSeeds,
-		Comment:  fmt.Sprintf("OpenFace canonical archive of %s@%s (https://openface.co)", opts.RepoID, rev),
+		Comment:  comment,
 	})
 	if err != nil {
 		return nil, err
@@ -281,24 +551,30 @@ func (c *Client) StreamIndexRepo(ctx context.Context, opts IndexOptions) (*Index
 	}
 
 	m := &manifest.Manifest{
-		SchemaVersion:  manifest.SchemaVersion,
-		RepoID:         opts.RepoID,
-		RepoType:       repoType,
-		Revision:       rev,
-		UpstreamURL:    upstreamURL,
-		License:        lic,
-		Tier:           opts.Tier,
-		Tags:           meta.Tags,
-		TotalSizeBytes: packRes.TotalBytes,
-		PieceLength:    packRes.PieceLength,
-		InfoHashV1:     packRes.InfoHashV1,
-		InfoHashV2:     packRes.InfoHashV2,
-		MagnetURI:      packRes.MagnetURI,
-		WebSeeds:       webSeeds,
-		Trackers:       torrentpack.DefaultTrackers,
-		Files:          manifestFiles,
-		Security:       manifest.AuditSecurity(manifestFiles),
-		CreatedAt:      time.Now().UTC().Truncate(time.Second),
+		SchemaVersion:   manifest.SchemaVersion,
+		RepoID:          opts.RepoID,
+		RepoType:        repoType,
+		Revision:        rev,
+		Subset:          subsetName,
+		IncludePrefixes: prefixes,
+		UpstreamURL:     upstreamURL,
+		License:         lic,
+		Tier:            opts.Tier,
+		Tags:            meta.Tags,
+		TotalSizeBytes:  packRes.TotalBytes,
+		PieceLength:     packRes.PieceLength,
+		InfoHashV1:      packRes.InfoHashV1,
+		InfoHashV2:      packRes.InfoHashV2,
+		MagnetURI:       packRes.MagnetURI,
+		WebSeeds:        webSeeds,
+		Trackers:        torrentpack.DefaultTrackers,
+		Files:           manifestFiles,
+		Security:        manifest.AuditSecurity(manifestFiles),
+		CreatedAt:       time.Now().UTC().Truncate(time.Second),
+	}
+	if partTotal > 1 {
+		m.PartIndex = partIdx
+		m.PartTotal = partTotal
 	}
 
 	return &IndexResult{Pack: packRes, Manifest: m}, nil

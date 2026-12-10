@@ -635,7 +635,34 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .tag-ark { color: #fde68a; border-color: var(--warn-border); background: var(--warn-bg); }
 .tag-safe { color: #86efac; border-color: var(--safe-border); background: var(--safe-bg); }
+.tag-subset { color: #93c5fd; border-color: rgba(147, 197, 253, 0.25); background: rgba(59, 130, 246, 0.1); }
 .tag-pickle { color: #fca5a5; border-color: var(--danger-border); background: var(--danger-bg); }
+
+/* v0.2 Slice Coverage Strip */
+.slice-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10px, 1fr));
+  gap: 3px;
+  margin: 10px 0 8px;
+}
+.slice-cell {
+  height: 10px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.slice-cell.sc-zero { background: var(--danger-bg); border-color: var(--danger-border); }
+.slice-cell.sc-low  { background: var(--warn-bg); border-color: var(--warn-border); }
+.slice-cell.sc-ok   { background: var(--safe-bg); border-color: var(--safe-border); }
+.slice-meta-row {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+}
 
 .health-badge {
   display: inline-flex;

@@ -16,6 +16,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -29,6 +30,7 @@ import (
 	"github.com/openface-ai/openface/pkg/hfproxy"
 	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/p2p"
+	"github.com/openface-ai/openface/pkg/seeder"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 	"github.com/openface-ai/openface/pkg/worker"
 )
@@ -64,7 +66,7 @@ func main() {
 	case "keygen":
 		err = cmdKeygen(os.Args[2:])
 	case "version", "-v", "--version":
-		fmt.Printf("openface %s (OpenFace Protocol v1 — Hybrid BT v2 + 16x WebSeed — https://openface.co)\n", version)
+		fmt.Printf("openface %s (OpenFace Protocol v1 — Hybrid BT v2 + WebSeeds — https://openface.co)\n", version)
 		return
 	case "help", "-h", "--help":
 		printUsage()
@@ -82,17 +84,17 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Print(`openface — Unstoppable P2P Archiver, 16x Fast Puller & Drop-In Hub Proxy (openface.co)
+	fmt.Print(`openface — Decentralized AI Archiver, Verified Puller & Drop-In Hub Proxy (openface.co)
 
 Usage:
   openface <command> [flags]
 
 Commands:
-  pull           Fast-download an open model/dataset via Hybrid BitTorrent P2P + 16x parallel WebSeeds
+  pull           Download a verified model/dataset via BitTorrent v2 P2P or parallel WebSeeds
   serve          Start drop-in local HF_ENDPOINT proxy (export HF_ENDPOINT=http://127.0.0.1:8081)
   pack           Deterministically pack a local directory into Hybrid BT v1+v2 .torrent + manifest
   verify         Verify .torrent infohashes, Ed25519 witness signatures, and file SHA-256 checksums
-  index-hf       Zero-disk streaming indexer: hash any Hugging Face repo in RAM -> .torrent + manifest
+  index-hf       Zero-disk streaming indexer (supports --include-prefix, --subset, --max-archive-size)
   seed-hf-cache  Scan ~/.cache/huggingface/hub and generate zero-copy canonical torrents for existing downloads
   worker         Run a distributed zero-disk witness indexer worker polling /api/v1/archive/jobs/claim
   mirror-sync    Clone the full OpenFace catalog snapshot (+ optional .torrent blobs) for independent mirroring
@@ -105,8 +107,9 @@ Run "openface <command> -h" for detailed flags.
 
 func cmdPull(args []string) error {
 	fs := flag.NewFlagSet("pull", flag.ExitOnError)
-	repoID := fs.String("repo", "", "Repository ID (e.g. Qwen/Qwen2.5-7B-Instruct)")
+	repoID := fs.String("repo", "", "Repository ID (e.g. Qwen/Qwen3-0.6B-FP8)")
 	repoType := fs.String("type", "model", "model or dataset")
+	subset := fs.String("subset", "", "Optional v0.2 archive subset label (e.g. eng_Latn)")
 	catalogAPI := fs.String("catalog", "https://openface.co", "OpenFace catalog API URL")
 	outDir := fs.String("out", "", "Destination directory (defaults to ./<repo-name>)")
 	concurrency := fs.Int("concurrency", fastfetch.DefaultConcurrency, "Parallel HTTP range connections per file")
@@ -119,10 +122,14 @@ func cmdPull(args []string) error {
 		*repoID = fs.Arg(0)
 	}
 	if *repoID == "" {
-		return fmt.Errorf("--repo is required (e.g. openface pull Qwen/Qwen2.5-7B-Instruct)")
+		return fmt.Errorf("--repo is required (e.g. openface pull Qwen/Qwen3-0.6B-FP8)")
 	}
 	if *outDir == "" {
-		*outDir = filepath.Join(".", strings.ReplaceAll(*repoID, "/", "--"))
+		base := strings.ReplaceAll(*repoID, "/", "--")
+		if *subset != "" {
+			base += "--" + torrentpack.SanitizeSubsetLabel(*subset)
+		}
+		*outDir = filepath.Join(".", base)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -130,6 +137,9 @@ func cmdPull(args []string) error {
 
 	apiBase := strings.TrimRight(*catalogAPI, "/")
 	entryURL := fmt.Sprintf("%s/api/v1/repos/%s/%s", apiBase, *repoType, *repoID)
+	if strings.TrimSpace(*subset) != "" {
+		entryURL += "?subset=" + url.QueryEscape(strings.TrimSpace(*subset))
+	}
 	var entry *catalog.Entry
 	if resp, err := http.Get(entryURL); err == nil {
 		if resp.StatusCode == http.StatusOK {
@@ -532,10 +542,14 @@ func cmdVerify(args []string) error {
 
 func cmdIndexHF(args []string) error {
 	fs := flag.NewFlagSet("index-hf", flag.ExitOnError)
-	repoID := fs.String("repo", "", "Hugging Face repo ID (e.g. openai/whisper-large-v3)")
+	repoID := fs.String("repo", "", "Hugging Face repo ID (e.g. Qwen/Qwen3-0.6B-FP8 or HuggingFaceFW/fineweb-2)")
 	repoType := fs.String("type", "model", "model or dataset")
 	rev := fs.String("rev", "main", "Branch or exact commit SHA")
 	tier := fs.Int("tier", 1, "Archival tier (0, 1, or 2)")
+	includePrefix := fs.String("include-prefix", "", "Optional comma-separated repo path prefixes (e.g. data/eng_Latn/)")
+	subset := fs.String("subset", "", "Optional logical subset label (e.g. eng_Latn)")
+	maxArchiveSizeStr := fs.String("max-archive-size", "", "Optional max size per sub-archive (e.g. 250GB) to split multi-TB datasets")
+	partNum := fs.Int("part", 0, "Optional 1-based partition index to index alone when using --max-archive-size (for parallel workers)")
 	outDir := fs.String("out", "./indexed", "Output directory for .torrent and manifest JSON")
 	publishURL := fs.String("publish", "", "Optional OpenFace API URL to publish results")
 	publishToken := fs.String("publish-token", os.Getenv("OPENFACE_PUBLISH_TOKEN"), "Optional Bearer publish token")
@@ -550,14 +564,62 @@ func cmdIndexHF(args []string) error {
 		return fmt.Errorf("--repo is required (e.g. --repo Qwen/Qwen3-0.6B-FP8)")
 	}
 
+	var maxArchiveBytes int64
+	if strings.TrimSpace(*maxArchiveSizeStr) != "" {
+		sz, err := seeder.ParseByteSize(*maxArchiveSizeStr)
+		if err != nil {
+			return fmt.Errorf("invalid --max-archive-size: %w", err)
+		}
+		maxArchiveBytes = sz
+	}
+
+	var priv ed25519.PrivateKey
+	if *signKey != "" {
+		var err error
+		priv, err = loadPrivateKeyHex(*signKey)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err := os.MkdirAll(*outDir, 0o755); err != nil {
+		return err
+	}
+
+	var prefixes []string
+	if strings.TrimSpace(*includePrefix) != "" {
+		prefixes = append(prefixes, *includePrefix)
+	}
+
 	client := hfclient.NewClient(*token)
-	fmt.Printf("[openface] zero-disk streaming index of %s (%s@%s)...\n", *repoID, *repoType, *rev)
-	res, err := client.StreamIndexRepo(context.Background(), hfclient.IndexOptions{
-		RepoType:       *repoType,
-		RepoID:         *repoID,
-		Revision:       *rev,
-		Tier:           *tier,
-		WebSeedGateway: *webseedGW,
+	scopeDesc := fmt.Sprintf("%s@%s", *repoType, *rev)
+	if len(prefixes) > 0 {
+		scopeDesc += fmt.Sprintf(" prefixes=%s", *includePrefix)
+	}
+	if maxArchiveBytes > 0 {
+		scopeDesc += fmt.Sprintf(" max-archive=%s", *maxArchiveSizeStr)
+	}
+	fmt.Printf("[openface] zero-disk streaming index of %s (%s)...\n", *repoID, scopeDesc)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	_, err := client.StreamIndexPartitions(ctx, hfclient.IndexOptions{
+		RepoType:        *repoType,
+		RepoID:          *repoID,
+		Revision:        *rev,
+		Tier:            *tier,
+		IncludePrefixes: prefixes,
+		Subset:          *subset,
+		MaxArchiveSize:  maxArchiveBytes,
+		PartNumber:      *partNum,
+		WebSeedGateway:  *webseedGW,
+		OnPartitionStart: func(partIdx, partTotal int, subsetName string, fileCount int, totalBytes int64) {
+			if partTotal > 1 || subsetName != "" {
+				fmt.Printf("[openface] archive partition %d/%d subset=%q (%d files, %.2f GB)\n",
+					partIdx, partTotal, subsetName, fileCount, float64(totalBytes)/1e9)
+			}
+		},
 		OnFileStart: func(path string, size int64, index, total int) {
 			fmt.Printf("  [%d/%d] streaming %s (%.2f MB)...\n", index, total, path, float64(size)/1e6)
 		},
@@ -568,46 +630,39 @@ func cmdIndexHF(args []string) error {
 				fmt.Println()
 			}
 		},
+		OnPartitionComplete: func(res *hfclient.IndexResult) error {
+			if len(priv) > 0 {
+				if err := res.Manifest.Sign(*witnessID, priv); err != nil {
+					return err
+				}
+			}
+			tPath := filepath.Join(*outDir, res.Pack.Name+".openface.torrent")
+			mPath := filepath.Join(*outDir, res.Pack.Name+".manifest.v1.json")
+			if err := os.WriteFile(tPath, res.Pack.TorrentBytes, 0o644); err != nil {
+				return err
+			}
+			mBytes, _ := json.MarshalIndent(res.Manifest, "", "  ")
+			if err := os.WriteFile(mPath, mBytes, 0o644); err != nil {
+				return err
+			}
+			label := res.Manifest.RepoID
+			if res.Manifest.Subset != "" {
+				label += " [" + res.Manifest.Subset + "]"
+			}
+			fmt.Printf("[OK] indexed %s@%s -> infohash_v2=%s\n", label, res.Manifest.Revision, res.Pack.InfoHashV2)
+			fmt.Printf("     torrent  : %s\n", tPath)
+			fmt.Printf("     manifest : %s\n", mPath)
+			fmt.Printf("     magnet   : %s\n", res.Pack.MagnetURI)
+			if *publishURL != "" {
+				if err := publishToCatalog(*publishURL, *publishToken, res.Manifest, res.Pack.TorrentBytes); err != nil {
+					return err
+				}
+				fmt.Printf("     published to %s\n", *publishURL)
+			}
+			return nil
+		},
 	})
-	if err != nil {
-		return err
-	}
-
-	if *signKey != "" {
-		priv, err := loadPrivateKeyHex(*signKey)
-		if err != nil {
-			return err
-		}
-		if err := res.Manifest.Sign(*witnessID, priv); err != nil {
-			return err
-		}
-	}
-
-	if err := os.MkdirAll(*outDir, 0o755); err != nil {
-		return err
-	}
-	tPath := filepath.Join(*outDir, res.Pack.Name+".openface.torrent")
-	mPath := filepath.Join(*outDir, res.Pack.Name+".manifest.v1.json")
-	if err := os.WriteFile(tPath, res.Pack.TorrentBytes, 0o644); err != nil {
-		return err
-	}
-	mBytes, _ := json.MarshalIndent(res.Manifest, "", "  ")
-	if err := os.WriteFile(mPath, mBytes, 0o644); err != nil {
-		return err
-	}
-
-	fmt.Printf("[OK] indexed %s@%s -> infohash_v2=%s\n", res.Manifest.RepoID, res.Manifest.Revision, res.Pack.InfoHashV2)
-	fmt.Printf("     torrent  : %s\n", tPath)
-	fmt.Printf("     manifest : %s\n", mPath)
-	fmt.Printf("     magnet   : %s\n", res.Pack.MagnetURI)
-
-	if *publishURL != "" {
-		if err := publishToCatalog(*publishURL, *publishToken, res.Manifest, res.Pack.TorrentBytes); err != nil {
-			return err
-		}
-		fmt.Printf("     published to %s\n", *publishURL)
-	}
-	return nil
+	return err
 }
 
 func cmdSeedHFCache(args []string) error {

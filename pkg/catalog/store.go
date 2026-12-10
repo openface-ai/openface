@@ -50,6 +50,7 @@ type Entry struct {
 	Health          HealthStatus      `json:"health"`
 	VerifiedWitness int               `json:"verified_witnesses"`
 	HasTorrentBlob  bool              `json:"has_torrent_blob"`
+	SliceHealth     *SliceHealth      `json:"slice_health,omitempty"`
 	UpdatedAt       time.Time         `json:"updated_at"`
 }
 
@@ -85,35 +86,40 @@ type Stats struct {
 
 // QueryFilters controls catalog search and filtering.
 type QueryFilters struct {
-	Query    string
-	RepoType string // "", "model", "dataset"
-	Health   string // "", "endangered", "vulnerable", "immortal"
-	Tier     int    // -1 = all
-	License  string
-	SortBy   string // "endangered", "size_desc", "size_asc", "seeders_desc", "recent"
-	Limit    int
+	Query        string
+	RepoType     string // "", "model", "dataset"
+	Health       string // "", "endangered", "vulnerable", "immortal"
+	Tier         int    // -1 = all
+	License      string
+	VerifiedOnly bool   // if true, return only entries with a verified .torrent blob
+	SortBy       string // "endangered", "size_desc", "size_asc", "seeders_desc", "recent"
+	Limit        int
 }
 
 type peerRecord struct {
-	PeerID    string
-	Region    string
-	LastSeen  time.Time
-	InfoHash2 string
+	PeerID    string    `json:"peer_id"`
+	Region    string    `json:"region"`
+	LastSeen  time.Time `json:"last_seen"`
+	InfoHash2 string    `json:"infohash_v2"`
 }
 
 type persistedState struct {
-	Entries map[string]*Entry      `json:"entries"`
-	Jobs    map[string]*ArchiveJob `json:"jobs"`
+	Entries         map[string]*Entry                                `json:"entries"`
+	Jobs            map[string]*ArchiveJob                           `json:"jobs"`
+	Heartbeats      map[string]map[string]peerRecord                 `json:"heartbeats,omitempty"`
+	SliceHeartbeats map[string]map[string]map[string]peerRecord      `json:"slice_heartbeats,omitempty"`
 }
 
 // Store is a thread-safe, file-backed catalog and Swarm Health engine.
 type Store struct {
-	mu         sync.RWMutex
-	dataDir    string
-	entries    map[string]*Entry      // key: repoType + ":" + repoID
-	jobs       map[string]*ArchiveJob // key: job ID
-	heartbeats map[string]map[string]peerRecord // infoHashV2 -> peerID -> record
-	peerTTL    time.Duration
+	mu               sync.RWMutex
+	dataDir          string
+	entries          map[string]*Entry                           // key: repoType + ":" + repoID ["::" + subset]
+	jobs             map[string]*ArchiveJob                      // key: job ID
+	heartbeats       map[string]map[string]peerRecord            // infoHashV2 -> peerID -> record (full archive)
+	sliceHeartbeats  map[string]map[string]map[string]peerRecord // infoHashV2 -> sliceID -> peerID -> record (partial slice)
+	peerTTL          time.Duration
+	sliceTargetBytes int64 // 0 = DefaultSliceTargetBytes; overrideable for deterministic tests
 }
 
 // NewStore opens or initializes an OpenFace catalog directory.
@@ -122,11 +128,12 @@ func NewStore(dataDir string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{
-		dataDir:    dataDir,
-		entries:    make(map[string]*Entry),
-		jobs:       make(map[string]*ArchiveJob),
-		heartbeats: make(map[string]map[string]peerRecord),
-		peerTTL:    30 * time.Minute,
+		dataDir:         dataDir,
+		entries:         make(map[string]*Entry),
+		jobs:            make(map[string]*ArchiveJob),
+		heartbeats:      make(map[string]map[string]peerRecord),
+		sliceHeartbeats: make(map[string]map[string]map[string]peerRecord),
+		peerTTL:         30 * time.Minute,
 	}
 	if err := s.load(); err != nil {
 		return nil, err
@@ -135,10 +142,19 @@ func NewStore(dataDir string) (*Store, error) {
 }
 
 func entryKey(repoType, repoID string) string {
+	return entrySubsetKey(repoType, repoID, "")
+}
+
+func entrySubsetKey(repoType, repoID, subset string) string {
 	if repoType == "" {
 		repoType = "model"
 	}
-	return strings.ToLower(repoType + ":" + strings.Trim(repoID, "/"))
+	base := strings.ToLower(repoType + ":" + strings.Trim(repoID, "/"))
+	sub := strings.ToLower(strings.TrimSpace(subset))
+	if sub == "" {
+		return base
+	}
+	return base + "::" + sub
 }
 
 // SeedFromFile loads curated Noah's Ark entries when the store is empty.
@@ -241,7 +257,7 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 	if m.SchemaVersion == "" {
 		m.SchemaVersion = manifest.SchemaVersion
 	}
-	if m.CreatedAt.IsZero() {
+	if m.CreatedAt.IsZero() && len(m.Attestations) == 0 {
 		m.CreatedAt = time.Now().UTC().Truncate(time.Second)
 	}
 
@@ -262,37 +278,36 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	k := entryKey(m.RepoType, m.RepoID)
+	k := entrySubsetKey(m.RepoType, m.RepoID, m.Subset)
 	existing, exists := s.entries[k]
-	seeders := 1
 	hasTorrent := len(torrentBytes) > 0
 	if exists {
-		// Preserve existing human summary and tier when a fresh HF index replaces a curated Ark target.
+		// Preserve existing editorial summary without invalidating Ed25519 attestations.
 		if m.Summary == "" {
 			m.Summary = existing.Manifest.Summary
 		}
-		if existing.Manifest.Tier == 0 {
+		if existing.Manifest.Tier == 0 && len(m.Attestations) == 0 {
 			m.Tier = 0
-		}
-		seeders = existing.SeederCount
-		if seeders == 0 {
-			seeders = 0 // Truthful until real seeder heartbeats or tracker scrapes report peers.
 		}
 		if !hasTorrent {
 			hasTorrent = existing.HasTorrentBlob
 		}
-	} else {
-		seeders = 0
+	} else if m.Subset != "" && m.Summary == "" {
+		if parent, ok := s.entries[entryKey(m.RepoType, m.RepoID)]; ok && parent.Manifest.Summary != "" {
+			m.Summary = fmt.Sprintf("Subset %s — %s", m.Subset, parent.Manifest.Summary)
+		}
 	}
 
+	now := time.Now().UTC()
 	entry := &Entry{
 		Manifest:        m,
-		SeederCount:     seeders,
-		Health:          ClassifyHealth(seeders),
+		SeederCount:     0,
+		Health:          HealthEndangered,
 		VerifiedWitness: m.VerifiedWitnessCount(),
 		HasTorrentBlob:  hasTorrent,
-		UpdatedAt:       time.Now().UTC().Truncate(time.Second),
+		UpdatedAt:       now.Truncate(time.Second),
 	}
+	s.recomputeEntryHealthLocked(entry, now)
 	s.entries[k] = entry
 
 	if err := s.saveLocked(); err != nil {
@@ -301,11 +316,16 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 	return cloneEntry(entry), nil
 }
 
-// Get retrieves a catalog entry by repoType and repoID.
+// Get retrieves a catalog entry by repoType and repoID (main unsliced/full entry).
 func (s *Store) Get(repoType, repoID string) (*Entry, bool) {
+	return s.GetSubset(repoType, repoID, "")
+}
+
+// GetSubset retrieves a catalog entry by repoType, repoID, and optional v0.2 subset label.
+func (s *Store) GetSubset(repoType, repoID, subset string) (*Entry, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	e, ok := s.entries[entryKey(repoType, repoID)]
+	e, ok := s.entries[entrySubsetKey(repoType, repoID, subset)]
 	if !ok {
 		return nil, false
 	}
@@ -340,6 +360,9 @@ func (s *Store) Search(f QueryFilters) []*Entry {
 	var out []*Entry
 
 	for _, e := range s.entries {
+		if f.VerifiedOnly && !e.HasTorrentBlob {
+			continue
+		}
 		if f.RepoType != "" && !strings.EqualFold(e.Manifest.RepoType, f.RepoType) {
 			continue
 		}
@@ -368,7 +391,8 @@ func (s *Store) Search(f QueryFilters) []*Entry {
 	case "recent":
 		sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
 	default:
-		// Default "endangered": Verified real archives first, then Tier-0 lowest seeder count first.
+		// Default "endangered": Verified archives first, then Tier-0, then lowest bottleneck replication,
+		// then lowest slice coverage percentage so volunteers rescue endangered slices first.
 		sort.Slice(out, func(i, j int) bool {
 			if out[i].HasTorrentBlob != out[j].HasTorrentBlob {
 				return out[i].HasTorrentBlob
@@ -379,7 +403,14 @@ func (s *Store) Search(f QueryFilters) []*Entry {
 			if out[i].SeederCount != out[j].SeederCount {
 				return out[i].SeederCount < out[j].SeederCount
 			}
-			return out[i].Manifest.RepoID < out[j].Manifest.RepoID
+			ci, cj := entryCoveragePct(out[i]), entryCoveragePct(out[j])
+			if ci != cj {
+				return ci < cj
+			}
+			if out[i].Manifest.RepoID != out[j].Manifest.RepoID {
+				return out[i].Manifest.RepoID < out[j].Manifest.RepoID
+			}
+			return out[i].Manifest.Subset < out[j].Manifest.Subset
 		})
 	}
 
@@ -389,16 +420,34 @@ func (s *Store) Search(f QueryFilters) []*Entry {
 	return out
 }
 
-// RecordHeartbeat updates live swarm health when a volunteer openface-seeder reports active infohashes.
-// Only infohashes present in the catalog are tracked (preventing unbounded memory flooding), and
-// expired peers are pruned so SeederCount accurately reflects live redundancy for self-healing.
+func entryCoveragePct(e *Entry) int {
+	if e.SliceHealth != nil {
+		return e.SliceHealth.CoveragePct
+	}
+	if e.SeederCount > 0 {
+		return 100
+	}
+	return 0
+}
+
+// RecordHeartbeat updates live swarm health for v0.1 full-archive heartbeats.
 func (s *Store) RecordHeartbeat(peerID, region string, infoHashes []string) int {
+	return s.RecordHeartbeatV2(peerID, region, infoHashes, nil)
+}
+
+// RecordHeartbeatV2 updates live swarm health for both full-archive seeders (v0.1/v0.2) and
+// partial slice seeders (v0.2). Only verified catalog infohashes and valid deterministic slice IDs
+// are tracked, preventing unbounded memory flooding while decaying expired peers via peerTTL.
+func (s *Store) RecordHeartbeatV2(peerID, region string, infoHashes []string, sliceReports []SliceReport) int {
 	peerID = strings.TrimSpace(peerID)
-	if peerID == "" || len(peerID) > 128 || len(infoHashes) == 0 {
+	if peerID == "" || len(peerID) > 128 || (len(infoHashes) == 0 && len(sliceReports) == 0) {
 		return 0
 	}
 	if len(infoHashes) > 500 {
 		infoHashes = infoHashes[:500]
+	}
+	if len(sliceReports) > 500 {
+		sliceReports = sliceReports[:500]
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -412,15 +461,14 @@ func (s *Store) RecordHeartbeat(peerID, region string, infoHashes []string) int 
 			e.SeederCount = 0
 			e.Health = ClassifyHealth(0)
 			if e.Manifest.InfoHashV2 != "" {
-				delete(s.heartbeats, strings.ToLower(e.Manifest.InfoHashV2))
+				lh := strings.ToLower(e.Manifest.InfoHashV2)
+				delete(s.heartbeats, lh)
+				delete(s.sliceHeartbeats, lh)
 			}
 		}
 	}
 
 	now := time.Now().UTC()
-	cutoff := now.Add(-s.peerTTL)
-	updated := 0
-
 	for _, ih := range infoHashes {
 		h := strings.ToLower(strings.TrimSpace(ih))
 		if _, exists := known[h]; !exists {
@@ -437,34 +485,203 @@ func (s *Store) RecordHeartbeat(peerID, region string, infoHashes []string) int 
 		}
 	}
 
-	// Recompute live counts and prune expired peers across tracked entries.
-	for h, e := range known {
-		peers, ok := s.heartbeats[h]
-		if !ok {
+	for _, rep := range sliceReports {
+		h := strings.ToLower(strings.TrimSpace(rep.InfoHash))
+		entry, exists := known[h]
+		if !exists || len(rep.SliceIDs) == 0 {
 			continue
 		}
-		active := 0
-		for pid, rec := range peers {
-			if rec.LastSeen.Before(cutoff) {
-				delete(peers, pid)
-			} else {
-				active++
+		validSlices := s.validSliceIDsLocked(entry)
+		if len(validSlices) == 0 {
+			continue
+		}
+		ids := rep.SliceIDs
+		if len(ids) > 256 {
+			ids = ids[:256]
+		}
+		if s.sliceHeartbeats[h] == nil {
+			s.sliceHeartbeats[h] = make(map[string]map[string]peerRecord)
+		}
+		for _, rawID := range ids {
+			sid := strings.TrimSpace(rawID)
+			if !validSlices[sid] {
+				continue
+			}
+			if s.sliceHeartbeats[h][sid] == nil {
+				s.sliceHeartbeats[h][sid] = make(map[string]peerRecord)
+			}
+			s.sliceHeartbeats[h][sid][peerID] = peerRecord{
+				PeerID:    peerID,
+				Region:    region,
+				LastSeen:  now,
+				InfoHash2: h,
 			}
 		}
-		if len(peers) == 0 {
-			delete(s.heartbeats, h)
+	}
+
+	updated := 0
+	for _, e := range known {
+		prevSeeders := e.SeederCount
+		prevCovered := 0
+		if e.SliceHealth != nil {
+			prevCovered = e.SliceHealth.CoveredSlices
 		}
-		if e.SeederCount != active {
-			e.SeederCount = active
-			e.Health = ClassifyHealth(e.SeederCount)
+		s.recomputeEntryHealthLocked(e, now)
+		if e.SeederCount != prevSeeders || (e.SliceHealth != nil && e.SliceHealth.CoveredSlices != prevCovered) {
 			e.UpdatedAt = now.Truncate(time.Second)
 		}
-		if active > 0 {
+		if e.SeederCount > 0 || (e.SliceHealth != nil && e.SliceHealth.CoveredSlices > 0) {
 			updated++
 		}
 	}
 	_ = s.saveLocked()
 	return updated
+}
+
+func (s *Store) validSliceIDsLocked(e *Entry) map[string]bool {
+	slices, _ := s.computeEntrySlicesLocked(e)
+	out := make(map[string]bool, len(slices))
+	for _, sl := range slices {
+		out[sl.SliceID] = true
+	}
+	return out
+}
+
+func (s *Store) computeEntrySlicesLocked(e *Entry) ([]SliceSpec, int64) {
+	if len(e.Manifest.Files) == 0 {
+		return nil, 0
+	}
+	if s.sliceTargetBytes > 0 {
+		return ComputeSlicesWithTarget(e.Manifest.Files, s.sliceTargetBytes), s.sliceTargetBytes
+	}
+	return ComputeSlices(e.Manifest.Files)
+}
+
+// recomputeEntryHealthLocked prunes expired peers for entry e and computes truthful full + slice-level replication.
+func (s *Store) recomputeEntryHealthLocked(e *Entry, now time.Time) {
+	if !e.HasTorrentBlob {
+		e.SeederCount = 0
+		e.Health = ClassifyHealth(0)
+		e.SliceHealth = nil
+		return
+	}
+	h := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
+	cutoff := now.Add(-s.peerTTL)
+
+	// 1. Prune and count full-archive peers.
+	fullPeers := make(map[string]bool)
+	if peers, ok := s.heartbeats[h]; ok {
+		for pid, rec := range peers {
+			if rec.LastSeen.Before(cutoff) {
+				delete(peers, pid)
+			} else {
+				fullPeers[pid] = true
+			}
+		}
+		if len(peers) == 0 {
+			delete(s.heartbeats, h)
+		}
+	}
+
+	// 2. Prune slice peers and compute per-slice replication.
+	slices, sliceTarget := s.computeEntrySlicesLocked(e)
+	partialPeers := make(map[string]bool)
+	sliceMap := s.sliceHeartbeats[h]
+	if sliceMap != nil {
+		for sid, peers := range sliceMap {
+			for pid, rec := range peers {
+				if rec.LastSeen.Before(cutoff) {
+					delete(peers, pid)
+				}
+			}
+			if len(peers) == 0 {
+				delete(sliceMap, sid)
+			}
+		}
+		if len(sliceMap) == 0 {
+			delete(s.sliceHeartbeats, h)
+		}
+	}
+
+	if len(slices) == 0 {
+		e.SeederCount = len(fullPeers)
+		e.Health = ClassifyHealth(e.SeederCount)
+		e.SliceHealth = &SliceHealth{
+			SliceSizeBytes:  e.Manifest.TotalSizeBytes,
+			TotalSlices:     1,
+			CoveredSlices:   boolToInt(len(fullPeers) > 0),
+			CoveragePct:     boolToInt(len(fullPeers) > 0) * 100,
+			CoveredBytes:    int64(boolToInt(len(fullPeers) > 0)) * e.Manifest.TotalSizeBytes,
+			FullSeeders:     len(fullPeers),
+			MinSliceSeeders: len(fullPeers),
+			MaxSliceSeeders: len(fullPeers),
+		}
+		return
+	}
+
+	sh := &SliceHealth{
+		SliceSizeBytes: sliceTarget,
+		TotalSlices:    len(slices),
+		FullSeeders:    len(fullPeers),
+		Slices:         slices,
+	}
+
+	var totalBytes int64
+	minRep := -1
+	maxRep := 0
+	for i := range sh.Slices {
+		sl := &sh.Slices[i]
+		totalBytes += sl.SizeBytes
+
+		// Deduplicate peers covering this slice (full peers + slice-specific peers).
+		count := len(fullPeers)
+		if sliceMap != nil {
+			for pid := range sliceMap[sl.SliceID] {
+				if !fullPeers[pid] {
+					count++
+					partialPeers[pid] = true
+				}
+			}
+		}
+		sl.SeederCount = count
+		if count > 0 {
+			sh.CoveredSlices++
+			sh.CoveredBytes += sl.SizeBytes
+		}
+		if minRep < 0 || count < minRep {
+			minRep = count
+		}
+		if count > maxRep {
+			maxRep = count
+		}
+	}
+	if minRep < 0 {
+		minRep = 0
+	}
+	sh.PartialSeeders = len(partialPeers)
+	sh.MinSliceSeeders = minRep
+	sh.MaxSliceSeeders = maxRep
+	if totalBytes > 0 {
+		sh.CoveragePct = int((sh.CoveredBytes * 100) / totalBytes)
+		if sh.CoveredSlices == sh.TotalSlices {
+			sh.CoveragePct = 100
+		}
+	} else if sh.CoveredSlices == sh.TotalSlices && sh.TotalSlices > 0 {
+		sh.CoveragePct = 100
+	}
+
+	e.SliceHealth = sh
+	// Effective archive replication equals the bottleneck (minimum slice replication):
+	// an archive is only fully surviving at N× when EVERY slice has >= N active replicas!
+	e.SeederCount = sh.MinSliceSeeders
+	e.Health = ClassifyHealth(e.SeederCount)
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // SubmitArchiveJob enqueues a user-submitted Hugging Face repo for distributed streaming indexing.
@@ -580,6 +797,15 @@ func (s *Store) Stats() Stats {
 			}
 		}
 	}
+	for _, sliceMap := range s.sliceHeartbeats {
+		for _, peers := range sliceMap {
+			for pid, rec := range peers {
+				if rec.LastSeen.After(cutoff) {
+					uniquePeers[pid] = true
+				}
+			}
+		}
+	}
 	st.ActiveSeedNodes = len(uniquePeers)
 
 	for _, j := range s.jobs {
@@ -635,7 +861,7 @@ func (s *Store) ImportSnapshotJSONL(jsonlData []byte) (int, error) {
 		if incoming.Manifest.RepoID == "" || incoming.Manifest.InfoHashV2 == "" {
 			continue
 		}
-		k := entryKey(incoming.Manifest.RepoType, incoming.Manifest.RepoID)
+		k := entrySubsetKey(incoming.Manifest.RepoType, incoming.Manifest.RepoID, incoming.Manifest.Subset)
 		if existing, ok := s.entries[k]; ok {
 			if incoming.SeederCount < existing.SeederCount {
 				incoming.SeederCount = existing.SeederCount
@@ -647,6 +873,9 @@ func (s *Store) ImportSnapshotJSONL(jsonlData []byte) (int, error) {
 		incoming.Health = ClassifyHealth(incoming.SeederCount)
 		incoming.VerifiedWitness = incoming.Manifest.VerifiedWitnessCount()
 		cp := incoming
+		if cp.HasTorrentBlob && cp.SliceHealth == nil {
+			s.recomputeEntryHealthLocked(&cp, time.Now().UTC())
+		}
 		s.entries[k] = &cp
 		imported++
 	}
@@ -805,13 +1034,35 @@ func (s *Store) load() error {
 	if st.Jobs != nil {
 		s.jobs = st.Jobs
 	}
+	if st.Heartbeats != nil {
+		s.heartbeats = st.Heartbeats
+	}
+	if st.SliceHeartbeats != nil {
+		s.sliceHeartbeats = st.SliceHeartbeats
+	}
+	now := time.Now().UTC()
+	for _, e := range s.entries {
+		e.VerifiedWitness = e.Manifest.VerifiedWitnessCount()
+		if e.HasTorrentBlob {
+			// Ensure verified entries always have up-to-date SliceHealth and witness counts after upgrades/restarts.
+			if len(s.heartbeats) > 0 || len(s.sliceHeartbeats) > 0 || e.SliceHealth == nil {
+				s.recomputeEntryHealthLocked(e, now)
+			}
+		} else {
+			e.SeederCount = 0
+			e.Health = ClassifyHealth(0)
+			e.SliceHealth = nil
+		}
+	}
 	return nil
 }
 
 func (s *Store) saveLocked() error {
 	st := persistedState{
-		Entries: s.entries,
-		Jobs:    s.jobs,
+		Entries:         s.entries,
+		Jobs:            s.jobs,
+		Heartbeats:      s.heartbeats,
+		SliceHeartbeats: s.sliceHeartbeats,
 	}
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -826,6 +1077,7 @@ func (s *Store) saveLocked() error {
 
 func matchesQuery(e *Entry, q string) bool {
 	if strings.Contains(strings.ToLower(e.Manifest.RepoID), q) ||
+		strings.Contains(strings.ToLower(e.Manifest.Subset), q) ||
 		strings.Contains(strings.ToLower(e.Manifest.Summary), q) ||
 		strings.Contains(strings.ToLower(e.Manifest.License), q) ||
 		strings.Contains(strings.ToLower(e.Manifest.InfoHashV2), q) {
@@ -841,5 +1093,6 @@ func matchesQuery(e *Entry, q string) bool {
 
 func cloneEntry(e *Entry) *Entry {
 	cp := *e
+	cp.SliceHealth = cloneSliceHealth(e.SliceHealth)
 	return &cp
 }

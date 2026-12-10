@@ -306,9 +306,33 @@ function renderStatusBadge(entry) {
   if (!entry.has_torrent_blob) {
     return `<span class="health-badge hb-vulnerable"><span class="dot dot-warn"></span>Needs Index</span>`;
   }
+  const sh = entry.slice_health;
+  // v0.2 truthful partial vs. full archive coverage readout
+  if (sh && sh.total_slices > 1) {
+    if (sh.full_seeders === 0 && sh.covered_slices > 0) {
+      const fullCoverage = sh.covered_slices >= sh.total_slices;
+      const hb = fullCoverage && sh.min_slice_seeders >= 3 ? "hb-vulnerable" : fullCoverage ? "hb-vulnerable" : "hb-endangered";
+      const dot = fullCoverage ? "dot-warn" : "dot-danger";
+      const txt = fullCoverage
+        ? `${sh.covered_slices}/${sh.total_slices} slices · 100% (${sh.min_slice_seeders}x min)`
+        : `${sh.covered_slices}/${sh.total_slices} slices (${sh.coverage_pct}%)`;
+      return `<span class="health-badge ${hb}" title="Partial slice coverage: ${sh.partial_seeders} slice nodes, 0 full nodes"><span class="dot ${dot}"></span>${escapeHTML(txt)}</span>`;
+    }
+    if (sh.full_seeders > 0 && sh.partial_seeders > 0) {
+      const hb = entry.health === "immortal" ? "hb-immortal" : entry.health === "vulnerable" ? "hb-vulnerable" : "hb-endangered";
+      const dot = entry.health === "immortal" ? "dot-safe" : entry.health === "vulnerable" ? "dot-warn" : "dot-danger";
+      return `<span class="health-badge ${hb}" title="${sh.full_seeders} full nodes + ${sh.partial_seeders} partial slice nodes"><span class="dot ${dot}"></span>${sh.full_seeders} full · +${sh.partial_seeders} slice</span>`;
+    }
+  }
   const hb = entry.health === "immortal" ? "hb-immortal" : entry.health === "vulnerable" ? "hb-vulnerable" : "hb-endangered";
   const dot = entry.health === "immortal" ? "dot-safe" : entry.health === "vulnerable" ? "dot-warn" : "dot-danger";
   return `<span class="health-badge ${hb}"><span class="dot ${dot}"></span>${escapeHTML(seederLabel(entry.seeder_count))}</span>`;
+}
+
+function renderSubsetChip(m) {
+  if (!m.subset) return "";
+  const extra = m.part_total > 1 ? ` (${m.part_index}/${m.part_total})` : "";
+  return `<span class="tag-chip tag-subset">subset: ${escapeHTML(m.subset)}${extra}</span>`;
 }
 
 function renderRowActions(entry, idx) {
@@ -345,6 +369,7 @@ function renderCatalog() {
         <article class="repo-card" data-open-idx="${idx}">
           <div class="repo-row-title">
             <span class="repo-name">${escapeHTML(m.repo_id)}</span>
+            ${renderSubsetChip(m)}
           </div>
           <p class="repo-card-desc">${escapeHTML(m.summary || "Open-source AI repository tracked in OpenFace.")}</p>
           <div class="repo-card-meta">
@@ -376,6 +401,7 @@ function renderCatalog() {
         <div class="repo-row-main">
           <div class="repo-row-title">
             <span class="repo-name">${escapeHTML(m.repo_id)}</span>
+            ${renderSubsetChip(m)}
             <span class="tag-chip">${escapeHTML(m.repo_type)}</span>
             ${tierChip}
             ${verifiedChip}
@@ -393,22 +419,75 @@ function renderCatalog() {
   }).join("");
 }
 
+function renderSliceCoveragePanel(entry) {
+  const sh = entry.slice_health;
+  if (!entry.has_torrent_blob || !sh || sh.total_slices <= 1) return "";
+
+  const cells = (sh.slices || []).map((sl) => {
+    const cls = sl.seeder_count >= 3 ? "sc-ok" : sl.seeder_count >= 1 ? "sc-low" : "sc-zero";
+    const title = `${sl.slice_id}: ${sl.file_count} files (${formatBytes(sl.size_bytes)}) — ${seederLabel(sl.seeder_count)}`;
+    return `<div class="slice-cell ${cls}" title="${escapeHTML(title)}"></div>`;
+  }).join("");
+
+  const rows = (sh.slices || []).slice(0, 24).map((sl) => `
+    <tr>
+      <td class="mono">${escapeHTML(sl.slice_id)}</td>
+      <td class="mono">${sl.file_count} files</td>
+      <td class="mono">${formatBytes(sl.size_bytes)}</td>
+      <td class="mono right">${escapeHTML(seederLabel(sl.seeder_count))}</td>
+    </tr>
+  `).join("");
+  const truncatedNote = (sh.slices || []).length > 24
+    ? `<div class="subcopy-sm" style="margin-top:8px;">Showing first 24 of ${sh.total_slices} slices.</div>`
+    : "";
+
+  return `
+    <div class="surface-card" style="padding:14px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <h4 style="margin:0;">Swarm Slice Coverage (BEP-47/52)</h4>
+        <span class="mono-pill">${sh.covered_slices}/${sh.total_slices} slices · ${sh.coverage_pct}%</span>
+      </div>
+      <div class="slice-strip">${cells}</div>
+      <div class="slice-meta-row">
+        <span>Full nodes: <strong>${sh.full_seeders}</strong></span>
+        <span>Partial slice nodes: <strong>${sh.partial_seeders}</strong></span>
+        <span>Min slice: <strong>${sh.min_slice_seeders}x</strong></span>
+      </div>
+      <details class="manifest-fold" style="margin-top:10px;">
+        <summary>Inspect per-slice replication (${sh.total_slices} piece-aligned slices)</summary>
+        <table class="ledger-table" style="font-size:0.75rem;margin-top:8px;">
+          <tbody>${rows}</tbody>
+        </table>
+        ${truncatedNote}
+      </details>
+    </div>
+  `;
+}
+
 /* ================= SLIDE-OVER ASSET INSPECTOR DRAWER ================= */
 function openAssetDrawer(entry) {
   const m = entry.manifest;
   const origin = window.location.origin;
 
+  const subsetSuffix = m.subset ? ` · SUBSET ${m.subset}` : "";
   $("#drawer-kicker").textContent = entry.has_torrent_blob
-    ? `VERIFIED ${m.repo_type.toUpperCase()} · TIER ${m.tier} · COMMIT ${m.revision.slice(0, 12)}`
+    ? `VERIFIED ${m.repo_type.toUpperCase()}${subsetSuffix} · TIER ${m.tier} · COMMIT ${m.revision.slice(0, 12)}`
     : `ARK TARGET (${m.repo_type.toUpperCase()}) · TIER ${m.tier} · AWAITING FIRST INDEX`;
-  $("#drawer-title").textContent = m.repo_id;
+  $("#drawer-title").textContent = m.subset ? `${m.repo_id} [${m.subset}]` : m.repo_id;
 
-  const pullCmd = `openface pull --type ${m.repo_type} --repo ${m.repo_id} --catalog ${origin}`;
+  const subsetFlag = m.subset ? ` --subset ${m.subset}` : "";
+  const pullCmd = `openface pull --type ${m.repo_type} --repo ${m.repo_id}${subsetFlag} --catalog ${origin}`;
   const hfCmd = `openface serve --addr 127.0.0.1:8081 --catalog ${origin}\nexport HF_ENDPOINT=http://127.0.0.1:8081`;
-  const indexCmd = `openface index-hf --type ${m.repo_type} --repo ${m.repo_id} --tier ${m.tier} --publish ${origin}`;
+  const isMultiTB = (m.total_size_bytes || 0) > 250e9;
+  const indexCmd = isMultiTB
+    ? `openface index-hf --type ${m.repo_type} --repo ${m.repo_id} --tier ${m.tier} --max-archive-size 250GB --publish ${origin}`
+    : `openface index-hf --type ${m.repo_type} --repo ${m.repo_id} --tier ${m.tier} --publish ${origin}`;
 
   let mainPanel = "";
   if (entry.has_torrent_blob) {
+    const subsetRow = m.subset
+      ? `<tr><td>Archive Subset</td><td class="mono right">${escapeHTML(m.subset)}${m.part_total > 1 ? ` (part ${m.part_index}/${m.part_total})` : ""}</td></tr>`
+      : "";
     mainPanel = `
       <div>
         <div class="drawer-tabs" id="drawer-cmd-tabs">
@@ -445,10 +524,13 @@ function openAssetDrawer(entry) {
         </div>
       </div>
 
+      ${renderSliceCoveragePanel(entry)}
+
       <div class="surface-card" style="padding:14px;">
         <h4 style="margin-bottom:10px;">Cryptographic Provenance</h4>
         <table class="ledger-table" style="font-size:0.78rem;">
           <tbody>
+            ${subsetRow}
             <tr><td>Pinned Commit</td><td class="mono right">${escapeHTML(m.revision.slice(0, 16))}…</td></tr>
             <tr><td>BEP-52 InfoHash v2</td><td class="mono right" title="${escapeHTML(m.infohash_v2)}">${escapeHTML(m.infohash_v2.slice(0, 22))}…</td></tr>
             <tr><td>Hybrid InfoHash v1</td><td class="mono right">${escapeHTML(m.infohash_v1.slice(0, 22))}…</td></tr>
@@ -467,13 +549,13 @@ function openAssetDrawer(entry) {
     mainPanel = `
       <div class="surface-card" style="padding:16px;">
         <h4>Not Yet Cryptographically Indexed</h4>
-        <p class="subcopy" style="margin-bottom:14px;">This repository is on the curated Tier-${m.tier} Noah's Ark target list. No fake hashes or seeders are shown—queue it for a distributed witness worker or stream-index it directly in RAM with the CLI.</p>
+        <p class="subcopy" style="margin-bottom:14px;">This repository is on the curated Tier-${m.tier} Noah's Ark target list. ${isMultiTB ? "Because it exceeds 250 GB, you can index a language/prefix subset (--include-prefix) or auto-partition into <=250 GB sub-archives (--max-archive-size 250GB)." : "No fake hashes or seeders are shown—queue it for a distributed witness worker or stream-index it directly in RAM with the CLI."}</p>
         <button class="btn-primary-sm" id="drawer-queue-btn">Queue for Witness Indexing</button>
       </div>
 
       <div class="code-surface">
         <div class="code-surface-head">
-          <span>Zero-Disk Streaming Index Command</span>
+          <span>${isMultiTB ? "Chunked Zero-Disk Streaming Index (<=250GB Parts)" : "Zero-Disk Streaming Index Command"}</span>
           <button class="copy-chip" data-copy="${escapeHTML(indexCmd)}">Copy</button>
         </div>
         <pre>${escapeHTML(indexCmd)}</pre>
@@ -580,14 +662,32 @@ function renderRescuePlanner() {
   for (const entry of state.allEntries) {
     if (strategy === "tier0-only" && entry.manifest.tier !== 0) continue;
     const sz = entry.manifest.total_size_bytes || 0;
-    if (used + sz <= budgetBytes) {
-      picked.push(entry);
+    const rem = budgetBytes - used;
+    if (sz > 0 && sz <= rem) {
+      picked.push({ entry, mode: "full", bytes: sz, sliceCount: 0, totalSlices: entry.slice_health?.total_slices || 1 });
       used += sz;
+    } else if (entry.has_torrent_blob && entry.slice_health?.slices?.length > 1 && rem > 0) {
+      // Simulate v0.2 endangered-first partial slice adoption!
+      const sortedSlices = [...entry.slice_health.slices].sort((a, b) => (a.seeder_count || 0) - (b.seeder_count || 0));
+      let sliceBytes = 0;
+      let count = 0;
+      for (const sl of sortedSlices) {
+        if (sl.size_bytes > 0 && sliceBytes + sl.size_bytes <= rem) {
+          sliceBytes += sl.size_bytes;
+          count++;
+        }
+      }
+      if (count > 0) {
+        picked.push({ entry, mode: "slice", bytes: sliceBytes, sliceCount: count, totalSlices: entry.slice_health.total_slices });
+        used += sliceBytes;
+      }
     }
   }
 
-  const verifiedCount = picked.filter((e) => e.has_torrent_blob).length;
-  $("#planner-summary").innerHTML = `A <strong>${state.budget}</strong> pledge fits <strong>${picked.length} priority repositories</strong> (${verifiedCount} verified and ready to seed immediately) using <strong>${formatBytes(used)}</strong> of disk.`;
+  const verifiedFull = picked.filter((p) => p.entry.has_torrent_blob && p.mode === "full").length;
+  const verifiedSlices = picked.filter((p) => p.entry.has_torrent_blob && p.mode === "slice").length;
+  const sliceNote = verifiedSlices > 0 ? ` + ${verifiedSlices} partial-slice` : "";
+  $("#planner-summary").innerHTML = `A <strong>${state.budget}</strong> pledge fits <strong>${picked.length} priority archives</strong> (${verifiedFull} full verified${sliceNote} ready to seed immediately) using <strong>${formatBytes(used)}</strong> of disk. Multi-TB archives exceeding remaining budget automatically adopt piece-aligned slices.`;
   $("#planner-utilization").textContent = `${formatBytes(used)} / ${state.budget}`;
 
   if (!picked.length) {
@@ -595,16 +695,21 @@ function renderRescuePlanner() {
     return;
   }
 
-  $("#planner-rescue-list").innerHTML = picked.map((e) => {
+  $("#planner-rescue-list").innerHTML = picked.map(({ entry: e, mode, bytes, sliceCount, totalSlices }) => {
     const dot = e.has_torrent_blob ? "dot-safe" : "dot-warn";
-    const statusTxt = e.has_torrent_blob ? seederLabel(e.seeder_count) : "needs index";
+    const statusTxt = !e.has_torrent_blob
+      ? "needs index"
+      : mode === "slice"
+      ? `${sliceCount}/${totalSlices} slices`
+      : seederLabel(e.seeder_count);
+    const label = e.manifest.subset ? `${e.manifest.repo_id} [${e.manifest.subset}]` : e.manifest.repo_id;
     return `
       <div class="rescue-item">
         <div style="display:flex;align-items:center;gap:8px;min-width:0;">
           <span class="dot ${dot}"></span>
-          <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHTML(e.manifest.repo_id)}</strong>
+          <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHTML(label)}</strong>
         </div>
-        <span class="mono-meta">${formatBytes(e.manifest.total_size_bytes)} · ${statusTxt}</span>
+        <span class="mono-meta">${formatBytes(bytes)} · ${statusTxt}</span>
       </div>
     `;
   }).join("");
@@ -730,12 +835,14 @@ function wireEvents() {
       if (action === "magnet") {
         copyText(entry.manifest.magnet_uri, `Copied Magnet URI for ${entry.manifest.repo_id}`);
       } else if (action === "pull") {
-        const cmd = `openface pull --type ${entry.manifest.repo_type} --repo ${entry.manifest.repo_id} --catalog ${window.location.origin}`;
+        const subFlag = entry.manifest.subset ? ` --subset ${entry.manifest.subset}` : "";
+        const cmd = `openface pull --type ${entry.manifest.repo_type} --repo ${entry.manifest.repo_id}${subFlag} --catalog ${window.location.origin}`;
         copyText(cmd, `Copied pull command for ${entry.manifest.repo_id}`);
       } else if (action === "queue") {
         queueRepoForIndexing(entry);
       } else if (action === "cli-index") {
-        const cmd = `openface index-hf --type ${entry.manifest.repo_type} --repo ${entry.manifest.repo_id} --tier ${entry.manifest.tier} --publish ${window.location.origin}`;
+        const chunkFlag = (entry.manifest.total_size_bytes || 0) > 250e9 ? " --max-archive-size 250GB" : "";
+        const cmd = `openface index-hf --type ${entry.manifest.repo_type} --repo ${entry.manifest.repo_id} --tier ${entry.manifest.tier}${chunkFlag} --publish ${window.location.origin}`;
         copyText(cmd, `Copied CLI index command for ${entry.manifest.repo_id}`);
       }
       return;

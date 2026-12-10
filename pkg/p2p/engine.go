@@ -91,6 +91,15 @@ func (e *Engine) AddMagnet(magnetURI string) (*torrent.Torrent, error) {
 // SeedArchive adds an OpenFace archive (preferring raw .torrent bytes over magnet) and starts
 // downloading/seeding it continuously via Mainline DHT + PEX + BEP-19 WebSeeds.
 func (e *Engine) SeedArchive(torrentBytes []byte, magnetURI string) (*torrent.Torrent, error) {
+	return e.SeedArchiveSlice(torrentBytes, magnetURI, nil)
+}
+
+// SeedArchiveSlice adds an OpenFace archive and selectively downloads/seeds ONLY the files
+// listed in allowedPaths (normalized repo-relative paths) using per-file piece priorities
+// (PiecePriorityNone on non-assigned files). Because canonical OpenFace .torrent files are
+// BEP-47/BEP-52 piece-aligned, partial slice seeding wastes zero boundary bytes.
+// When allowedPaths is empty, all files are downloaded and seeded (v0.1 full-archive mode).
+func (e *Engine) SeedArchiveSlice(torrentBytes []byte, magnetURI string, allowedPaths map[string]bool) (*torrent.Torrent, error) {
 	var t *torrent.Torrent
 	var err error
 	if len(torrentBytes) > 0 {
@@ -101,11 +110,55 @@ func (e *Engine) SeedArchive(torrentBytes []byte, magnetURI string) (*torrent.To
 	if err != nil {
 		return nil, err
 	}
+	// Copy allowedPaths so caller mutations never race with the info-ready goroutine.
+	var allowCopy map[string]bool
+	if len(allowedPaths) > 0 {
+		allowCopy = make(map[string]bool, len(allowedPaths))
+		for k, v := range allowedPaths {
+			if v {
+				allowCopy[strings.TrimPrefix(filepath.ToSlash(k), "/")] = true
+			}
+		}
+	}
 	go func() {
 		<-t.GotInfo()
-		t.DownloadAll()
+		if len(allowCopy) == 0 {
+			t.DownloadAll()
+			return
+		}
+		applySlicePriorities(t, allowCopy)
 	}()
 	return t, nil
+}
+
+// applySlicePriorities enables Normal priority on assigned slice files and None on all others
+// (including BEP-47 .pad alignment files).
+func applySlicePriorities(t *torrent.Torrent, allowed map[string]bool) int {
+	selected := 0
+	rootPrefix := strings.Trim(filepath.ToSlash(t.Name()), "/")
+	for _, f := range t.Files() {
+		dp := normalizeTorrentRelPath(rootPrefix, f.DisplayPath())
+		if isPadPath(dp) || !allowed[dp] {
+			f.SetPriority(torrent.PiecePriorityNone)
+			continue
+		}
+		f.SetPriority(torrent.PiecePriorityNormal)
+		f.Download()
+		selected++
+	}
+	return selected
+}
+
+func normalizeTorrentRelPath(rootName, displayPath string) string {
+	dp := strings.TrimPrefix(filepath.ToSlash(displayPath), "/")
+	if rootName != "" && strings.HasPrefix(dp, rootName+"/") {
+		dp = strings.TrimPrefix(dp, rootName+"/")
+	}
+	return dp
+}
+
+func isPadPath(rel string) bool {
+	return rel == ".pad" || strings.HasPrefix(rel, ".pad/") || strings.Contains(rel, "/.pad/")
 }
 
 // FetchFile implements hfproxy.P2PFileFetcher: selectively downloads ONLY relPath from a
@@ -131,14 +184,11 @@ func (e *Engine) FetchFile(ctx context.Context, entry *catalog.Entry, relPath, d
 	}
 
 	normTarget := strings.TrimPrefix(filepath.ToSlash(relPath), "/")
+	rootPrefix := strings.Trim(filepath.ToSlash(t.Name()), "/")
 	var matched *torrent.File
 	for _, f := range t.Files() {
-		// DisplayPath includes torrent root dir; strip leading root segment to compare relative path.
-		dp := filepath.ToSlash(f.DisplayPath())
-		if idx := strings.Index(dp, "/"); idx >= 0 {
-			dp = dp[idx+1:]
-		}
-		if dp == normTarget || filepath.ToSlash(f.DisplayPath()) == normTarget {
+		dp := normalizeTorrentRelPath(rootPrefix, f.DisplayPath())
+		if dp == normTarget || strings.TrimPrefix(filepath.ToSlash(f.DisplayPath()), "/") == normTarget {
 			matched = f
 		} else {
 			f.SetPriority(torrent.PiecePriorityNone)

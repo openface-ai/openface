@@ -336,7 +336,17 @@ func BuildMagnetURI(infoHashV1, infoHashV2, displayName string, trackers, webSee
 
 // CanonicalRepoName creates a deterministic filesystem-safe torrent root name for a repo commit.
 func CanonicalRepoName(repoID, revision string) string {
+	return CanonicalSubsetName(repoID, "", revision)
+}
+
+// CanonicalSubsetName creates a deterministic filesystem-safe torrent root name for a repo commit
+// and optional v0.2 logical subset/partition label. When subset is empty it is bit-identical to v0.1.
+func CanonicalSubsetName(repoID, subset, revision string) string {
 	safeRepo := strings.ReplaceAll(strings.Trim(repoID, "/"), "/", "--")
+	cleanSub := SanitizeSubsetLabel(subset)
+	if cleanSub != "" {
+		safeRepo = safeRepo + "--" + cleanSub
+	}
 	rev := strings.TrimSpace(revision)
 	if len(rev) > 12 {
 		rev = rev[:12]
@@ -345,6 +355,26 @@ func CanonicalRepoName(repoID, revision string) string {
 		return safeRepo
 	}
 	return safeRepo + "@" + rev
+}
+
+// SanitizeSubsetLabel normalizes a subset label into a deterministic, filesystem-safe token.
+func SanitizeSubsetLabel(subset string) string {
+	s := strings.Trim(strings.TrimSpace(subset), "/")
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	prevDash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-.")
 }
 
 // VerifyTorrentInfoHashes parses a .torrent blob and computes its exact v1 and v2 infohashes.

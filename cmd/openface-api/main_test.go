@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
 func TestBEP19WebSeedRedirector(t *testing.T) {
@@ -128,5 +130,93 @@ func TestWorkerAuthAndTorrentHashValidation(t *testing.T) {
 	h.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/v1/torrents/not-a-valid-hex64.torrent", nil))
 	if rec3.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid torrent hash, got %d", rec3.Code)
+	}
+}
+
+func TestV02SubsetEndpointAndSliceHeartbeat(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "data/eng_Latn/000.parquet",
+			Size:    16,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("a"), 16))), nil },
+		},
+	}, torrentpack.PackOptions{Name: "HuggingFaceFW--fineweb-2--eng_Latn@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "HuggingFaceFW/fineweb-2",
+		RepoType:       "dataset",
+		Revision:       "rev1",
+		Subset:         "eng_Latn",
+		Tier:           0,
+		TotalSizeBytes: 24_000_000_000,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+		Files: []manifest.FileEntry{
+			{Path: "data/eng_Latn/000.parquet", SizeBytes: 12_000_000_000},
+			{Path: "data/eng_Latn/001.parquet", SizeBytes: 12_000_000_000},
+		},
+	}, pack.TorrentBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := buildRouter(store, "", apiConfig{upstreamHF: "https://huggingface.co"})
+
+	// Post v0.2 slice heartbeat covering only s00 (50% coverage).
+	hbPayload, _ := json.Marshal(map[string]any{
+		"peer_id":    "node-slice-1",
+		"region":     "eu",
+		"infohashes": []string{},
+		"slices": []map[string]any{
+			{"infohash": pack.InfoHashV2, "slice_ids": []string{"s00"}},
+		},
+	})
+	recHB := httptest.NewRecorder()
+	h.ServeHTTP(recHB, httptest.NewRequest(http.MethodPost, "/api/v1/swarm/heartbeat", bytes.NewReader(hbPayload)))
+	if recHB.Code != http.StatusOK {
+		t.Fatalf("slice heartbeat failed: %d %s", recHB.Code, recHB.Body.String())
+	}
+
+	// Fetch subset via /api/v1/repos/dataset/HuggingFaceFW/fineweb-2?subset=eng_Latn
+	recGet := httptest.NewRecorder()
+	h.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/api/v1/repos/dataset/HuggingFaceFW/fineweb-2?subset=eng_Latn", nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("GET subset failed: %d %s", recGet.Code, recGet.Body.String())
+	}
+	var got catalog.Entry
+	if err := json.NewDecoder(recGet.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Manifest.Subset != "eng_Latn" {
+		t.Fatalf("expected subset=eng_Latn, got %q", got.Manifest.Subset)
+	}
+	if got.SliceHealth == nil || got.SliceHealth.TotalSlices != 2 || got.SliceHealth.CoveredSlices != 1 || got.SliceHealth.CoveragePct != 50 || got.SliceHealth.PartialSeeders != 1 {
+		t.Fatalf("unexpected API slice_health: %+v", got.SliceHealth)
+	}
+
+	// Check /api/v1/swarm/endangered?verified=true returns the verified subset with slice_health.
+	recEnd := httptest.NewRecorder()
+	h.ServeHTTP(recEnd, httptest.NewRequest(http.MethodGet, "/api/v1/swarm/endangered?verified=true", nil))
+	if recEnd.Code != http.StatusOK {
+		t.Fatalf("GET endangered failed: %d", recEnd.Code)
+	}
+	var endResp struct {
+		Count int             `json:"count"`
+		Items []catalog.Entry `json:"items"`
+	}
+	if err := json.NewDecoder(recEnd.Body).Decode(&endResp); err != nil {
+		t.Fatal(err)
+	}
+	if endResp.Count != 1 || endResp.Items[0].SliceHealth == nil || len(endResp.Items[0].SliceHealth.Slices) != 2 {
+		t.Fatalf("unexpected endangered response: %+v", endResp)
 	}
 }

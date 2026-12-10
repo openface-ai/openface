@@ -1,4 +1,4 @@
-# Zero-config automatic Let's Encrypt HTTPS for openface.co (runs on a $25/mo VPS)
+# Automatic Let's Encrypt HTTPS reverse proxy (replace with your own domain if self-hosting a mirror)
 openface.co, www.openface.co {
     encode zstd gzip
 

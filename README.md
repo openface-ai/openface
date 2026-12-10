@@ -1,100 +1,178 @@
-# OpenFace (`openface.co`) — The Unstoppable Archive for Open-Source AI
+# OpenFace
 
-OpenFace is an open-source, decentralized archival protocol, CLI, self-healing P2P seeder network, and forkable web gateway designed to guarantee the permanent survival of open-weight AI models and datasets.
+**The permanent, censorship-resistant archival layer for open-source AI.**
 
-## Why OpenFace Cannot Be Shut Down or Bankrupted
+Live catalog & gateway: **[https://openface.co](https://openface.co)**
 
-1. **Zero Central Model Storage:** `openface.co` hosts **only** lightweight JSON manifests, search indexes, and ~50 KB `.torrent` metadata files (~$50–$105/month fixed infra). Multi-terabyte weights never touch our servers.
-2. **Canonical BitTorrent v2 (BEP-52) + HTTP WebSeeds (BEP-19):** Every repository commit is packed deterministically into a Hybrid BitTorrent v1+v2 `.torrent` with per-file SHA-256 Merkle trees and HTTP WebSeeds. Downloads work at full speed on Day 1 (even with 0 community seeders) and automatically survive if upstream hubs go offline.
-3. **Coordinator-Free Determinism:** Any two strangers independently running `openface pack` on the same model commit derive the **exact same `infohash_v2`** and join the same Mainline DHT swarm—even if `openface.co` is offline.
-4. **Zero-Copy HF Cache Seeding:** Developers can run `openface seed-hf-cache` to seed models already sitting in `~/.cache/huggingface/hub/` without duplicating a single byte on disk.
-5. **Drop-In `HF_ENDPOINT` Compatibility:** Run `openface serve` and set `export HF_ENDPOINT=http://127.0.0.1:8081` so `transformers`, `vllm`, `diffusers`, and `huggingface_hub` pull SHA-256-verified models via OpenFace with zero code changes.
-6. **100% Forkable Catalog:** Export the entire OpenFace catalog anytime via `/api/v1/snapshot/catalog.jsonl` and launch an independent mirror on any domain, Tor `.onion`, or IPFS.
+OpenFace is an open-source archival protocol, CLI, self-healing BitTorrent v2 seeder network, and drop-in `HF_ENDPOINT` proxy built to guarantee that open-weight models and datasets remain permanently verifiable and downloadable—even if centralized hubs go offline, delist repositories, or face sudden takedowns.
 
 ---
 
-## Repository Structure
+## How It Works
 
-```text
-openface/
-├── spec/                  # OpenFace Canonical Packing Spec v1, Manifest JSON Schema, Tier-0 Noah's Ark seed list
-├── pkg/
-│   ├── bencode/           # Deterministic RFC-compliant Bencode encoder/decoder (zero dependencies)
-│   ├── torrentpack/       # Streaming O(numPieces) BEP-52 SHA-256 Merkle tree + Hybrid v1+v2 + BEP-19 WebSeeds
-│   ├── manifest/          # Immutable Manifest v1, pickle safety auditor, Ed25519 multi-witness signing
-│   ├── hfclient/          # Zero-disk streaming Hugging Face indexer + ~/.cache/huggingface/hub scanner
-│   ├── catalog/           # Persistent Catalog, Swarm Health classification, Archive queue, JSONL snapshot export
-│   ├── hfproxy/           # Drop-in HF_ENDPOINT local compatibility HTTP proxy
-│   └── seeder/            # Self-healing "Endangered First" community seeder engine
-├── cmd/
-│   ├── openface/          # Unified CLI (pack, verify, index-hf, seed-hf-cache, serve, keygen)
-│   ├── openface-api/      # openface.co Catalog API + Web Gateway server
-│   └── openface-seeder/   # Standalone Docker community seeder daemon
-├── web/                   # Zero-build-dependency openface.co frontend (IPFS & Tor mirror ready)
-└── deploy/                # Dockerfiles + zero-config Caddy HTTPS config for openface.co
-```
+- **Zero Central Weight Storage:** `openface.co` stores only lightweight JSON manifests, search indexes, and tiny `.torrent` metadata files. Multi-terabyte weights live across community seeders and upstream WebSeeds—never on a single billable server.
+- **Deterministic Hybrid BitTorrent v1+v2 (BEP-52) + HTTP WebSeeds (BEP-19):** Every repository commit is packed canonically with piece-aligned files (BEP-47) and per-file SHA-256 Merkle trees. Downloads work at full speed on Day 1 via HTTP WebSeeds (even with 0 P2P seeders) and seamlessly shift to Mainline DHT + community peers as the swarm grows.
+- **Coordinator-Free Determinism:** Any two people running `openface pack` on the same repository commit independently derive the **exact same `infohash_v2`** and join the exact same DHT swarm—even if `openface.co` disappears.
+- **Multi-TB Dataset Survival (v0.2):** Huge datasets (like `HuggingFaceFW/fineweb-2`) never require a single 20 TB volunteer node. Indexers can split repositories cleanly by `--include-prefix` / `--subset` / `--max-archive-size`, and seeders automatically adopt piece-aligned slices when an archive exceeds their remaining `STORAGE_BUDGET`.
+- **Zero-Copy HF Cache Seeding:** Turn models already sitting in `~/.cache/huggingface/hub/` into live swarm seeders without duplicating a single byte on disk.
+- **100% Forkable Catalog:** Anyone can clone the full catalog snapshot at [`https://openface.co/api/v1/snapshot/catalog.jsonl`](https://openface.co/api/v1/snapshot/catalog.jsonl) and launch an independent mirror on any domain, Tor `.onion`, or IPFS gateway.
 
 ---
 
-## Quickstart (Local Development)
-
-### 1. Build & Run All Tests (Zero External Go Dependencies)
+## Install the CLI
 
 ```bash
-make test
-make build
+curl -fsSL https://openface.co/install.sh | sh
 ```
 
-### 2. Launch `openface.co` Locally (Catalog API + Web Portal)
+Or download pre-built static binaries (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`) with `SHA256SUMS.txt` from [GitHub Releases](https://github.com/openface-ai/openface/releases).
+
+---
+
+## Quickstart for Users
+
+### 1. Download a Verified Model or Dataset
 
 ```bash
-make run-api
-# Open http://localhost:8080 in your browser!
+# Multi-source parallel WebSeed pull with mandatory SHA-256 verification
+openface pull Qwen/Qwen3-0.6B-FP8
+
+# Or join the live BitTorrent v2 + DHT + WebSeed swarm directly
+openface pull --p2p black-forest-labs/FLUX.2-klein-4B
 ```
 
-### 3. Pack Any Local Model Directory into a Canonical Hybrid BT v2 Archive
+### 2. Drop-In `HF_ENDPOINT` Proxy (`transformers`, `vllm`, `diffusers`)
+
+Use OpenFace with existing Python ML tooling with zero code changes:
 
 ```bash
-./bin/openface keygen --out witness.key
-./bin/openface pack \
-  --dir ./my-model \
-  --repo myorg/my-open-model \
-  --rev abc1234 \
-  --license Apache-2.0 \
-  --sign-key witness.key \
-  --witness-id founder-node \
-  --publish http://127.0.0.1:8080
-```
-
-### 4. Zero-Disk Streaming Index Directly from Hugging Face
-
-Hashes a remote Hugging Face model in fixed RAM (0 bytes stored on disk!), verifies LFS SHA-256 digests, emits `.torrent` + manifest, and publishes directly to OpenFace:
-
-```bash
-./bin/openface index-hf \
-  --repo Qwen/Qwen2.5-0.5B-Instruct \
-  --publish http://127.0.0.1:8080
-```
-
-### 5. Use Drop-In `HF_ENDPOINT` Proxy
-
-```bash
-./bin/openface serve --addr 127.0.0.1:8081 --catalog http://127.0.0.1:8080
+openface serve --addr 127.0.0.1:8081 --catalog https://openface.co
 export HF_ENDPOINT=http://127.0.0.1:8081
 ```
 
-### 6. Deploy `openface.co` to Production (Single $25/mo VPS)
-
-Point `openface.co` DNS `A` record to your VPS and run:
+### 3. Seed Models You Already Downloaded (Zero Extra Disk)
 
 ```bash
-docker compose --profile prod up -d --build
+openface seed-hf-cache
 ```
 
-Caddy automatically provisions Let's Encrypt TLS certificates for `openface.co`.
+Scans `~/.cache/huggingface/hub/` and generates canonical `.torrent` files referencing your existing snapshots without copying weights.
 
 ---
 
-## Contributing & Mission
+## Contribute Storage: Run a Community Seeder
 
-Open-source AI is a shared civilizational resource. Run a seeder node, mirror the catalog snapshot, witness model hashes, or submit pull requests. Licensed under MIT.
+Help keep endangered open-weight models and datasets permanently alive with whatever spare disk space you choose. The seeder enforces your strict `STORAGE_BUDGET`, prioritizes the least-replicated Tier-0 archives first, and automatically adopts piece-aligned slices for multi-TB archives that exceed your remaining budget:
+
+```bash
+docker run -d --name openface-seeder --restart unless-stopped \
+  -p 6881:6881/tcp -p 6881:6881/udp \
+  -v openface_seeder_data:/data \
+  -e OPENFACE_API=https://openface.co \
+  -e STORAGE_BUDGET=250GB \
+  -e STRATEGY=endangered-first \
+  -e ENABLE_P2P=true \
+  ghcr.io/openface-ai/openface-seeder:latest
+```
+
+Prefer qBittorrent, Transmission, or `aria2c`? Mount your client's watch directory at `-v /path/to/watch:/data/watch` and set `-e ENABLE_P2P=false`.
+
+---
+
+## Zero-Disk Streaming Indexer (Hash Without Storing Weights)
+
+Generate a canonical `.torrent` + SHA-256 manifest straight from Hugging Face in fixed RAM (~64 MB, zero disk writes):
+
+```bash
+# Index a complete model or dataset
+openface index-hf --repo Qwen/Qwen3-0.6B-FP8
+
+# Index a specific language/prefix subset of a multi-TB dataset (v0.2)
+openface index-hf \
+  --type dataset \
+  --repo HuggingFaceFW/fineweb-2 \
+  --include-prefix data/eng_Latn/ \
+  --subset eng_Latn
+
+# Automatically partition a large dataset into <=250GB canonical sub-archives (v0.2)
+openface index-hf \
+  --type dataset \
+  --repo HuggingFaceFW/fineweb-2 \
+  --include-prefix data/eng_Latn/ \
+  --max-archive-size 250GB
+```
+
+Verify any downloaded archive, `.torrent`, manifest, and Ed25519 witness attestation offline:
+
+```bash
+openface verify --torrent archive.openface.torrent --manifest archive.manifest.v1.json --dir ./weights
+```
+
+---
+
+## Run an Independent Mirror (Fork the Archive)
+
+OpenFace is designed so no single operator or domain is a single point of failure.
+
+### Clone the Public Catalog Snapshot
+
+```bash
+openface mirror-sync --source https://openface.co --out ./openface-mirror --with-torrents
+```
+
+### Self-Host a Mirror on Your Own Domain
+
+Configure your own `.env` (copy from `.env.example`), set `OPENFACE_DOMAIN=mirror.yourdomain.org` in your reverse proxy, and launch with Docker Compose:
+
+```bash
+cp .env.example .env
+# Edit .env with your own domain, witness keys, and optional publish token
+docker compose up -d --build
+```
+
+---
+
+## Repository Layout
+
+```text
+openface/
+├── spec/                  # Canonical Packing Spec v1, Manifest JSON Schema, Tier-0 Noah's Ark targets
+├── pkg/
+│   ├── bencode/           # Deterministic Bencode encoder/decoder with depth & memory bounds
+│   ├── torrentpack/       # Streaming O(numPieces) BEP-52 SHA-256 Merkle tree + Hybrid v1+v2 + BEP-47 padding
+│   ├── manifest/          # Immutable Manifest v1, pickle safety auditor, Ed25519 multi-witness signing
+│   ├── hfclient/          # Zero-disk streaming Hugging Face indexer (prefix/subset/chunking) + local HF cache scanner
+│   ├── fastfetch/         # Parallel multi-range HTTP/WebSeed fetcher with mandatory SHA-256 verification
+│   ├── p2p/               # Pure-Go BitTorrent/DHT/WebSeed engine with full & piece-aligned slice seeding
+│   ├── catalog/           # Persistent Catalog, full & slice-level Swarm Health, job queue, JSONL snapshot export
+│   ├── hfproxy/           # Drop-in HF_ENDPOINT local HTTP proxy
+│   ├── tracker/           # Native BEP-15 UDP tracker scraper
+│   ├── worker/            # Distributed zero-disk witness indexer worker
+│   └── seeder/            # Self-healing "Endangered First" community seeder (full + partial slice adoption)
+├── cmd/
+│   ├── openface/          # Unified CLI
+│   ├── openface-api/      # Catalog API, BEP-19 WebSeed redirector & Web UI server
+│   └── openface-seeder/   # Standalone community seeder daemon
+├── web/                   # Zero-build-dependency frontend (static-mirror, IPFS & Tor friendly)
+└── deploy/                # Non-root multi-arch Dockerfiles & Caddy reverse-proxy config
+```
+
+---
+
+## Local Development & Testing
+
+Requires Go 1.24+ (zero CGO dependencies):
+
+```bash
+go vet ./...
+go test -race -count=1 ./...
+make build
+```
+
+---
+
+## Contributing & License
+
+Open-source AI is a shared public good. Contributions are welcome—run a seeder node, mirror the catalog snapshot, witness model hashes, or open a pull request on [GitHub](https://github.com/openface-ai/openface).
+
+Released under the [MIT License](LICENSE).
