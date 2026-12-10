@@ -131,6 +131,29 @@ func (e *Engine) SeedArchiveSlice(torrentBytes []byte, magnetURI string, allowed
 	return t, nil
 }
 
+// DropArchive stops seeding/downloading an active torrent cleanly and releases its handles.
+// Matches by v1/v2 infohash or canonical torrent root name, returning the torrent root name if dropped.
+func (e *Engine) DropArchive(infoHashV2, infoHashV1, torrentName string) (string, bool) {
+	if e == nil || e.client == nil {
+		return "", false
+	}
+	wantV2 := strings.ToLower(strings.TrimSpace(infoHashV2))
+	wantV1 := strings.ToLower(strings.TrimSpace(infoHashV1))
+	wantName := strings.TrimSpace(torrentName)
+	for _, t := range e.client.Torrents() {
+		ih := strings.ToLower(t.InfoHash().HexString())
+		name := t.Name()
+		matched := (wantV1 != "" && ih == wantV1) ||
+			(wantV2 != "" && len(ih) == 40 && strings.HasPrefix(wantV2, ih)) ||
+			(wantName != "" && name == wantName)
+		if matched {
+			t.Drop()
+			return name, true
+		}
+	}
+	return "", false
+}
+
 // applySlicePriorities enables Normal priority on assigned slice files and None on all others
 // (including BEP-47 .pad alignment files).
 func applySlicePriorities(t *torrent.Torrent, allowed map[string]bool) int {

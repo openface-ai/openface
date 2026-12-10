@@ -251,6 +251,24 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 	if m.RepoID == "" || m.InfoHashV2 == "" {
 		return nil, errors.New("catalog: manifest requires repo_id and infohash_v2")
 	}
+	if strings.Contains(m.RepoID, "..") || strings.ContainsAny(m.RepoID, "\\\r\n") {
+		return nil, errors.New("catalog: invalid repo_id")
+	}
+	if m.Subset != "" {
+		cleanSub := torrentpack.SanitizeSubsetLabel(m.Subset)
+		if cleanSub == "" || len(cleanSub) > 80 {
+			return nil, errors.New("catalog: invalid subset label")
+		}
+		m.Subset = cleanSub
+	}
+	if len(m.Files) > 250_000 {
+		return nil, errors.New("catalog: manifest exceeds maximum 250,000 files")
+	}
+	for _, f := range m.Files {
+		if strings.Contains(f.Path, "..") || strings.ContainsAny(f.Path, "\r\n") {
+			return nil, fmt.Errorf("catalog: unsafe file path %q", f.Path)
+		}
+	}
 	if m.RepoType == "" {
 		m.RepoType = "model"
 	}
@@ -330,6 +348,105 @@ func (s *Store) GetSubset(repoType, repoID, subset string) (*Entry, bool) {
 		return nil, false
 	}
 	return cloneEntry(e), true
+}
+
+// HasVerifiedRepo returns true if the catalog currently lists at least one verified entry
+// (main archive or any subset) matching (repoType, repoID) and optional revision.
+// Used by /ws/... WebSeed redirector so unindexed or delisted/takedown repos return 404.
+func (s *Store) HasVerifiedRepo(repoType, repoID, rev string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	wantType := strings.ToLower(strings.TrimSpace(repoType))
+	if wantType == "" {
+		wantType = "model"
+	}
+	wantRepo := strings.ToLower(strings.Trim(strings.TrimSpace(repoID), "/"))
+	wantRev := strings.TrimSpace(rev)
+	for _, e := range s.entries {
+		if !e.HasTorrentBlob {
+			continue
+		}
+		if !strings.EqualFold(e.Manifest.RepoType, wantType) {
+			continue
+		}
+		if strings.ToLower(strings.Trim(e.Manifest.RepoID, "/")) != wantRepo {
+			continue
+		}
+		if wantRev == "" || strings.EqualFold(e.Manifest.Revision, wantRev) {
+			return true
+		}
+	}
+	return false
+}
+
+// UpdateMetadata updates editorial curation fields (tier and/or summary) on an existing catalog entry
+// without invalidating cryptographic Ed25519 witness attestations.
+func (s *Store) UpdateMetadata(repoType, repoID, subset string, tier *int, summary *string) (*Entry, error) {
+	if tier != nil && (*tier < 0 || *tier > 2) {
+		return nil, errors.New("catalog: tier must be 0, 1, or 2")
+	}
+	if summary != nil && len(*summary) > 1000 {
+		return nil, errors.New("catalog: summary exceeds 1000 bytes")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	k := entrySubsetKey(repoType, repoID, subset)
+	e, ok := s.entries[k]
+	if !ok {
+		return nil, nil
+	}
+	if tier != nil {
+		e.Manifest.Tier = *tier
+	}
+	if summary != nil {
+		e.Manifest.Summary = strings.TrimSpace(*summary)
+	}
+	e.VerifiedWitness = e.Manifest.VerifiedWitnessCount()
+	e.UpdatedAt = time.Now().UTC().Truncate(time.Second)
+
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return cloneEntry(e), nil
+}
+
+// Delete removes a catalog entry, its heartbeat tracking, and its local .torrent metadata blob
+// (if unreferenced by any other entry). Only affects this gateway's editorial index; independent
+// P2P swarms and volunteer disks are unaffected.
+func (s *Store) Delete(repoType, repoID, subset string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	k := entrySubsetKey(repoType, repoID, subset)
+	e, ok := s.entries[k]
+	if !ok {
+		return false, nil
+	}
+	ih := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
+	delete(s.entries, k)
+
+	// Check if another catalog entry still references the same infohash before deleting shared blobs/heartbeats.
+	stillReferenced := false
+	if ih != "" {
+		for _, other := range s.entries {
+			if strings.EqualFold(other.Manifest.InfoHashV2, ih) {
+				stillReferenced = true
+				break
+			}
+		}
+	}
+	if ih != "" && !stillReferenced {
+		delete(s.heartbeats, ih)
+		delete(s.sliceHeartbeats, ih)
+		_ = os.Remove(s.torrentPath(ih))
+	}
+
+	if err := s.saveLocked(); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 // GetByInfoHash finds a catalog entry by infohash_v2 or infohash_v1.
@@ -468,7 +585,12 @@ func (s *Store) RecordHeartbeatV2(peerID, region string, infoHashes []string, sl
 		}
 	}
 
+	const (
+		maxPeersPerHash  = 5000
+		maxPeersPerSlice = 2000
+	)
 	now := time.Now().UTC()
+	cutoff := now.Add(-s.peerTTL)
 	for _, ih := range infoHashes {
 		h := strings.ToLower(strings.TrimSpace(ih))
 		if _, exists := known[h]; !exists {
@@ -476,6 +598,17 @@ func (s *Store) RecordHeartbeatV2(peerID, region string, infoHashes []string, sl
 		}
 		if s.heartbeats[h] == nil {
 			s.heartbeats[h] = make(map[string]peerRecord)
+		}
+		if _, existingPeer := s.heartbeats[h][peerID]; !existingPeer && len(s.heartbeats[h]) >= maxPeersPerHash {
+			// Prune expired peers first before refusing new peer IDs under saturation.
+			for pid, rec := range s.heartbeats[h] {
+				if rec.LastSeen.Before(cutoff) {
+					delete(s.heartbeats[h], pid)
+				}
+			}
+			if len(s.heartbeats[h]) >= maxPeersPerHash {
+				continue
+			}
 		}
 		s.heartbeats[h][peerID] = peerRecord{
 			PeerID:    peerID,
@@ -509,6 +642,16 @@ func (s *Store) RecordHeartbeatV2(peerID, region string, infoHashes []string, sl
 			}
 			if s.sliceHeartbeats[h][sid] == nil {
 				s.sliceHeartbeats[h][sid] = make(map[string]peerRecord)
+			}
+			if _, existingPeer := s.sliceHeartbeats[h][sid][peerID]; !existingPeer && len(s.sliceHeartbeats[h][sid]) >= maxPeersPerSlice {
+				for pid, rec := range s.sliceHeartbeats[h][sid] {
+					if rec.LastSeen.Before(cutoff) {
+						delete(s.sliceHeartbeats[h][sid], pid)
+					}
+				}
+				if len(s.sliceHeartbeats[h][sid]) >= maxPeersPerSlice {
+					continue
+				}
 			}
 			s.sliceHeartbeats[h][sid][peerID] = peerRecord{
 				PeerID:    peerID,

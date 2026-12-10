@@ -1,8 +1,9 @@
 // Package seeder implements OpenFace's self-healing "Endangered First" community seeder.
 // It queries the Swarm Health API for under-replicated high-priority AI models and datasets,
 // enforces the operator's STORAGE_BUDGET, adopts whole repos when they fit (v0.1 compatible),
-// and automatically adopts piece-aligned endangered slices when large multi-TB archives exceed
-// remaining budget (v0.2), reporting both full and slice-level swarm heartbeats.
+// adopts piece-aligned endangered slices when large multi-TB archives exceed remaining budget (v0.2),
+// and automatically swaps heavily over-replicated repos (>25 seeders) to rescue endangered Tier-0
+// archives (<3 seeders)—without ever remotely wiping delisted archives from volunteer disks.
 package seeder
 
 import (
@@ -24,21 +25,32 @@ import (
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/p2p"
+	"github.com/openface-ai/openface/pkg/torrentpack"
+)
+
+const (
+	DefaultOverReplicatedThreshold = 25
+	DefaultEndangeredThreshold     = 3
+	DefaultMinHoldDuration         = 30 * time.Minute
 )
 
 // Config controls how a volunteer node participates in the OpenFace survival swarm.
 type Config struct {
-	PeerID            string
-	Region            string
-	CatalogAPI        string        // e.g. "https://openface.co" or "http://openface-api:8080"
-	DataDir           string        // Local storage directory for archived repos & manifests
-	WatchDir          string        // Optional BitTorrent client watch directory for .torrent auto-load
-	StorageBudget     int64         // Max bytes this volunteer node commits to seeding
-	Strategy          string        // "endangered-first" (default) or "tier0-only"
-	PollInterval      time.Duration // How often to rebalance and send swarm heartbeats
-	EnableEmbeddedP2P bool          // Run native BitTorrent/DHT/WebSeed engine directly in-process
-	ListenPort        int           // BitTorrent listen port (0 = ephemeral)
-	DryRun            bool
+	PeerID                  string
+	Region                  string
+	CatalogAPI              string        // e.g. "https://openface.co" or "http://openface-api:8080"
+	DataDir                 string        // Local storage directory for archived repos & manifests
+	WatchDir                string        // Optional BitTorrent client watch directory for .torrent auto-load
+	StorageBudget           int64         // Max bytes this volunteer node commits to seeding
+	Strategy                string        // "endangered-first" (default) or "tier0-only"
+	PollInterval            time.Duration // How often to rebalance and send swarm heartbeats
+	EnableEmbeddedP2P       bool          // Run native BitTorrent/DHT/WebSeed engine directly in-process
+	ListenPort              int           // BitTorrent listen port (0 = ephemeral)
+	DisableRebalance        bool          // Set true to disable automatic over-replicated -> endangered Tier-0 swaps
+	OverReplicatedThreshold int           // Eviction eligibility threshold (default 25 active seeders)
+	EndangeredThreshold     int           // Rescue trigger threshold for Tier-0 repos (default 3 active seeders)
+	MinHoldDuration         time.Duration // Minimum hold time before an adopted repo can be swapped (0 = 30m default; <0 = no hold)
+	DryRun                  bool
 }
 
 // Daemon runs the self-healing replication loop.
@@ -51,16 +63,18 @@ type Daemon struct {
 }
 
 type adoptedRepo struct {
-	RepoID     string    `json:"repo_id"`
-	RepoType   string    `json:"repo_type"`
-	Subset     string    `json:"subset,omitempty"`
-	InfoHashV2 string    `json:"infohash_v2"`
-	MagnetURI  string    `json:"magnet_uri,omitempty"`
-	SizeBytes  int64     `json:"size_bytes"`            // Bytes committed by this node (full or slice sum)
-	Full       bool      `json:"full"`                  // true = seeding whole archive (v0.1 default); false = seeding Slices only
-	Slices     []string  `json:"slices,omitempty"`      // Deterministic slice IDs seeded when Full == false
-	SliceFiles []string  `json:"slice_files,omitempty"` // Repo-relative file paths for restart recovery
-	AdoptedAt  time.Time `json:"adopted_at"`
+	RepoID      string    `json:"repo_id"`
+	RepoType    string    `json:"repo_type"`
+	Subset      string    `json:"subset,omitempty"`
+	InfoHashV1  string    `json:"infohash_v1,omitempty"`
+	InfoHashV2  string    `json:"infohash_v2"`
+	TorrentName string    `json:"torrent_name,omitempty"`
+	MagnetURI   string    `json:"magnet_uri,omitempty"`
+	SizeBytes   int64     `json:"size_bytes"`            // Bytes committed by this node (full or slice sum)
+	Full        bool      `json:"full"`                  // true = seeding whole archive (v0.1 default); false = seeding Slices only
+	Slices      []string  `json:"slices,omitempty"`      // Deterministic slice IDs seeded when Full == false
+	SliceFiles  []string  `json:"slice_files,omitempty"` // Repo-relative file paths for restart recovery
+	AdoptedAt   time.Time `json:"adopted_at"`
 }
 
 // ParseByteSize parses human-friendly budget strings like "500GB", "2TB", "50GiB", "100MB".
@@ -109,6 +123,15 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 5 * time.Minute
 	}
+	if cfg.OverReplicatedThreshold <= 0 {
+		cfg.OverReplicatedThreshold = DefaultOverReplicatedThreshold
+	}
+	if cfg.EndangeredThreshold <= 0 {
+		cfg.EndangeredThreshold = DefaultEndangeredThreshold
+	}
+	if cfg.MinHoldDuration == 0 {
+		cfg.MinHoldDuration = DefaultMinHoldDuration
+	}
 	if cfg.PeerID == "" {
 		host, _ := os.Hostname()
 		cfg.PeerID = fmt.Sprintf("openface-node-%s", host)
@@ -151,8 +174,9 @@ func (d *Daemon) Close() {
 
 // Run executes one immediate sync cycle and then loops on PollInterval until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
-	log.Printf("[openface-seeder] starting peer=%s budget=%d bytes strategy=%s api=%s",
-		d.cfg.PeerID, d.cfg.StorageBudget, d.cfg.Strategy, d.cfg.CatalogAPI)
+	log.Printf("[openface-seeder] starting peer=%s budget=%d bytes strategy=%s rebalance=%v (>%d -> <%d) api=%s",
+		d.cfg.PeerID, d.cfg.StorageBudget, d.cfg.Strategy, !d.cfg.DisableRebalance,
+		d.cfg.OverReplicatedThreshold, d.cfg.EndangeredThreshold, d.cfg.CatalogAPI)
 
 	if err := d.SyncOnce(ctx); err != nil {
 		log.Printf("[openface-seeder] initial sync warning: %v", err)
@@ -186,166 +210,36 @@ func (d *Daemon) remainingBudget() int64 {
 
 // SyncOnce fetches the current Endangered Priority List, adopts whole repos that fit within
 // STORAGE_BUDGET (v0.1 behavior), adopts deterministic piece-aligned slices for verified archives
-// exceeding remaining budget (v0.2 behavior), and sends full + slice swarm heartbeats.
+// exceeding remaining budget (v0.2 behavior), rebalances over-replicated (>25) repos when Tier-0
+// archives drop below <3 seeders, and sends full + slice swarm heartbeats.
 func (d *Daemon) SyncOnce(ctx context.Context) error {
 	entries, err := d.fetchEndangeredList(ctx)
 	if err != nil {
 		return err
 	}
 
-	stateDirty := false
+	catalogByHash := make(map[string]catalog.Entry, len(entries))
 	for _, entry := range entries {
-		ih := strings.TrimSpace(entry.Manifest.InfoHashV2)
-		if ih == "" || !entry.HasTorrentBlob {
-			// Skip unindexed catalog targets so we never burn storage budget on entries without a verified .torrent.
-			continue
+		ih := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
+		if isHex64(ih) && entry.HasTorrentBlob {
+			catalogByHash[ih] = entry
 		}
-		if d.cfg.Strategy == "tier0-only" && entry.Manifest.Tier != 0 {
-			continue
-		}
+	}
 
-		existing, already := d.adopted[ih]
-		if already && existing.Full {
-			continue
-		}
-
-		rem := d.remainingBudget()
-		if d.cfg.StorageBudget > 0 && rem <= 0 {
-			break
-		}
-
-		sz := entry.Manifest.TotalSizeBytes
-		// Path A (v0.1 compatible): Whole archive fits within remaining budget -> seed whole!
-		if !already && (d.cfg.StorageBudget == 0 || sz <= rem) {
-			if d.cfg.DryRun {
-				log.Printf("[openface-seeder] [dry-run] would adopt FULL %s (%s, seeders=%d, size=%dB)",
-					entryLabel(entry), entry.Health, entry.SeederCount, sz)
-				continue
-			}
-			if err := d.adoptEntry(ctx, entry, nil); err != nil {
-				log.Printf("[openface-seeder] failed to adopt %s: %v", entryLabel(entry), err)
-				continue
-			}
-			d.adopted[ih] = adoptedRepo{
-				RepoID:     entry.Manifest.RepoID,
-				RepoType:   entry.Manifest.RepoType,
-				Subset:     entry.Manifest.Subset,
-				InfoHashV2: ih,
-				MagnetURI:  entry.Manifest.MagnetURI,
-				SizeBytes:  sz,
-				Full:       true,
-				AdoptedAt:  time.Now().UTC(),
-			}
-			d.usedBytes += sz
+	stateDirty := false
+	// Pass 1: Adopt endangered verified archives (whole or sliced) that fit inside remaining budget.
+	for _, entry := range entries {
+		if d.tryAdoptEntry(ctx, entry) {
 			stateDirty = true
-			log.Printf("[openface-seeder] adopted FULL %s (tier=%d seeders=%d) -> budget used %d / %d bytes",
-				entryLabel(entry), entry.Manifest.Tier, entry.SeederCount, d.usedBytes, d.cfg.StorageBudget)
-			continue
 		}
+	}
 
-		// Path B (v0.2): Verified archive exceeds remaining budget -> adopt endangered piece-aligned slices!
-		slices := entrySlices(entry)
-		if len(slices) <= 1 {
-			// Single-slice/single-file archive doesn't fit remaining budget.
-			continue
-		}
-
-		alreadySlice := make(map[string]bool, len(existing.Slices))
-		for _, sid := range existing.Slices {
-			alreadySlice[sid] = true
-		}
-
-		candidates := make([]catalog.SliceSpec, 0, len(slices))
-		for _, sl := range slices {
-			if !alreadySlice[sl.SliceID] {
-				candidates = append(candidates, sl)
-			}
-		}
-		if len(candidates) == 0 {
-			continue
-		}
-
-		// Prioritize least-replicated endangered slices first; break ties deterministically
-		// by hash(peerID, infohash, sliceID) so concurrent volunteer nodes spread across slices!
-		sort.Slice(candidates, func(i, j int) bool {
-			if candidates[i].SeederCount != candidates[j].SeederCount {
-				return candidates[i].SeederCount < candidates[j].SeederCount
-			}
-			return d.sliceTieKey(ih, candidates[i].SliceID) < d.sliceTieKey(ih, candidates[j].SliceID)
-		})
-
-		var chosen []catalog.SliceSpec
-		var addedBytes int64
-		for _, sl := range candidates {
-			if sl.SizeBytes <= 0 {
-				continue
-			}
-			if d.cfg.StorageBudget > 0 && addedBytes+sl.SizeBytes > rem {
-				continue
-			}
-			chosen = append(chosen, sl)
-			addedBytes += sl.SizeBytes
-		}
-		if len(chosen) == 0 {
-			continue
-		}
-
-		// Combine previously adopted slices + newly chosen slices for this archive.
-		mergedSliceIDs := append([]string(nil), existing.Slices...)
-		for _, sl := range chosen {
-			mergedSliceIDs = append(mergedSliceIDs, sl.SliceID)
-		}
-		sort.Strings(mergedSliceIDs)
-
-		promotedFull := len(mergedSliceIDs) >= len(slices)
-		var allowedPaths map[string]bool
-		var sliceFileList []string
-		if !promotedFull {
-			allowedPaths = catalog.SliceFilePathSet(entry.Manifest.Files, slices, mergedSliceIDs)
-			sliceFileList = make([]string, 0, len(allowedPaths))
-			for p := range allowedPaths {
-				sliceFileList = append(sliceFileList, p)
-			}
-			sort.Strings(sliceFileList)
-		}
-
-		if d.cfg.DryRun {
-			log.Printf("[openface-seeder] [dry-run] would adopt SLICES %v of %s (added=%dB)",
-				mergedSliceIDs, entryLabel(entry), addedBytes)
-			continue
-		}
-
-		if err := d.adoptEntry(ctx, entry, allowedPaths); err != nil {
-			log.Printf("[openface-seeder] failed to adopt slices for %s: %v", entryLabel(entry), err)
-			continue
-		}
-
-		rec := adoptedRepo{
-			RepoID:     entry.Manifest.RepoID,
-			RepoType:   entry.Manifest.RepoType,
-			Subset:     entry.Manifest.Subset,
-			InfoHashV2: ih,
-			MagnetURI:  entry.Manifest.MagnetURI,
-			SizeBytes:  existing.SizeBytes + addedBytes,
-			Full:       promotedFull,
-			AdoptedAt:  time.Now().UTC(),
-		}
-		if !promotedFull {
-			rec.Slices = mergedSliceIDs
-			rec.SliceFiles = sliceFileList
-		} else {
-			rec.SizeBytes = sz
-			addedBytes = sz - existing.SizeBytes
-		}
-		d.adopted[ih] = rec
-		d.usedBytes += addedBytes
-		stateDirty = true
-		if promotedFull {
-			log.Printf("[openface-seeder] promoted %s to FULL coverage (%d/%d slices) -> budget used %d / %d bytes",
-				entryLabel(entry), len(slices), len(slices), d.usedBytes, d.cfg.StorageBudget)
-		} else {
-			log.Printf("[openface-seeder] adopted SLICES %v (%d/%d slices, +%dB) of %s -> budget used %d / %d bytes",
-				rec.Slices, len(rec.Slices), len(slices), addedBytes, entryLabel(entry), d.usedBytes, d.cfg.StorageBudget)
+	// Pass 2: Self-healing rebalance — if a Tier-0 archive is endangered (<3 seeders) and couldn't
+	// fit in remaining budget, swap out confirmed heavily over-replicated (>25 seeders) repos!
+	// Sovereignty rule: repos absent/delisted from the catalog are NEVER remotely wiped.
+	if !d.cfg.DisableRebalance && d.cfg.StorageBudget > 0 {
+		if d.rebalanceForEndangeredTier0(ctx, entries, catalogByHash) {
+			stateDirty = true
 		}
 	}
 
@@ -357,6 +251,320 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 		return fmt.Errorf("heartbeat failed: %w", err)
 	}
 	return nil
+}
+
+func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
+	ih := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
+	if !isHex64(ih) || !entry.HasTorrentBlob {
+		// Skip unindexed targets or malformed infohashes (protects budget and filesystem paths).
+		return false
+	}
+	if d.cfg.Strategy == "tier0-only" && entry.Manifest.Tier != 0 {
+		return false
+	}
+
+	existing, already := d.adopted[ih]
+	if already && existing.Full {
+		return false
+	}
+
+	rem := d.remainingBudget()
+	if d.cfg.StorageBudget > 0 && rem <= 0 {
+		return false
+	}
+
+	sz := entry.Manifest.TotalSizeBytes
+	// Path A (v0.1 compatible): Whole archive fits within remaining budget -> seed whole!
+	if !already && (d.cfg.StorageBudget == 0 || sz <= rem) {
+		if d.cfg.DryRun {
+			log.Printf("[openface-seeder] [dry-run] would adopt FULL %s (%s, seeders=%d, size=%dB)",
+				entryLabel(entry), entry.Health, entry.SeederCount, sz)
+			return false
+		}
+		if err := d.adoptEntry(ctx, entry, nil); err != nil {
+			log.Printf("[openface-seeder] failed to adopt %s: %v", entryLabel(entry), err)
+			return false
+		}
+		d.adopted[ih] = adoptedRepo{
+			RepoID:      entry.Manifest.RepoID,
+			RepoType:    entry.Manifest.RepoType,
+			Subset:      entry.Manifest.Subset,
+			InfoHashV1:  strings.ToLower(entry.Manifest.InfoHashV1),
+			InfoHashV2:  ih,
+			TorrentName: torrentpack.CanonicalSubsetName(entry.Manifest.RepoID, entry.Manifest.Subset, entry.Manifest.Revision),
+			MagnetURI:   entry.Manifest.MagnetURI,
+			SizeBytes:   sz,
+			Full:        true,
+			AdoptedAt:   time.Now().UTC(),
+		}
+		d.usedBytes += sz
+		log.Printf("[openface-seeder] adopted FULL %s (tier=%d seeders=%d) -> budget used %d / %d bytes",
+			entryLabel(entry), entry.Manifest.Tier, entry.SeederCount, d.usedBytes, d.cfg.StorageBudget)
+		return true
+	}
+
+	// Path B (v0.2): Verified archive exceeds remaining budget -> adopt endangered piece-aligned slices!
+	slices := entrySlices(entry)
+	if len(slices) <= 1 {
+		return false
+	}
+
+	alreadySlice := make(map[string]bool, len(existing.Slices))
+	for _, sid := range existing.Slices {
+		alreadySlice[sid] = true
+	}
+
+	candidates := make([]catalog.SliceSpec, 0, len(slices))
+	for _, sl := range slices {
+		if !alreadySlice[sl.SliceID] {
+			candidates = append(candidates, sl)
+		}
+	}
+	if len(candidates) == 0 {
+		return false
+	}
+
+	// Prioritize least-replicated endangered slices first; break ties deterministically
+	// by hash(peerID, infohash, sliceID) so concurrent volunteer nodes spread across slices.
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].SeederCount != candidates[j].SeederCount {
+			return candidates[i].SeederCount < candidates[j].SeederCount
+		}
+		return d.sliceTieKey(ih, candidates[i].SliceID) < d.sliceTieKey(ih, candidates[j].SliceID)
+	})
+
+	var chosen []catalog.SliceSpec
+	var addedBytes int64
+	for _, sl := range candidates {
+		if sl.SizeBytes <= 0 {
+			continue
+		}
+		if d.cfg.StorageBudget > 0 && addedBytes+sl.SizeBytes > rem {
+			continue
+		}
+		chosen = append(chosen, sl)
+		addedBytes += sl.SizeBytes
+	}
+	if len(chosen) == 0 {
+		return false
+	}
+
+	mergedSliceIDs := append([]string(nil), existing.Slices...)
+	for _, sl := range chosen {
+		mergedSliceIDs = append(mergedSliceIDs, sl.SliceID)
+	}
+	sort.Strings(mergedSliceIDs)
+
+	promotedFull := len(mergedSliceIDs) >= len(slices)
+	var allowedPaths map[string]bool
+	var sliceFileList []string
+	if !promotedFull {
+		allowedPaths = catalog.SliceFilePathSet(entry.Manifest.Files, slices, mergedSliceIDs)
+		sliceFileList = make([]string, 0, len(allowedPaths))
+		for p := range allowedPaths {
+			sliceFileList = append(sliceFileList, p)
+		}
+		sort.Strings(sliceFileList)
+	}
+
+	if d.cfg.DryRun {
+		log.Printf("[openface-seeder] [dry-run] would adopt SLICES %v of %s (added=%dB)",
+			mergedSliceIDs, entryLabel(entry), addedBytes)
+		return false
+	}
+
+	if err := d.adoptEntry(ctx, entry, allowedPaths); err != nil {
+		log.Printf("[openface-seeder] failed to adopt slices for %s: %v", entryLabel(entry), err)
+		return false
+	}
+
+	rec := adoptedRepo{
+		RepoID:      entry.Manifest.RepoID,
+		RepoType:    entry.Manifest.RepoType,
+		Subset:      entry.Manifest.Subset,
+		InfoHashV1:  strings.ToLower(entry.Manifest.InfoHashV1),
+		InfoHashV2:  ih,
+		TorrentName: torrentpack.CanonicalSubsetName(entry.Manifest.RepoID, entry.Manifest.Subset, entry.Manifest.Revision),
+		MagnetURI:   entry.Manifest.MagnetURI,
+		SizeBytes:   existing.SizeBytes + addedBytes,
+		Full:        promotedFull,
+		AdoptedAt:   time.Now().UTC(),
+	}
+	if !promotedFull {
+		rec.Slices = mergedSliceIDs
+		rec.SliceFiles = sliceFileList
+	} else {
+		rec.SizeBytes = sz
+		addedBytes = sz - existing.SizeBytes
+	}
+	d.adopted[ih] = rec
+	d.usedBytes += addedBytes
+	if promotedFull {
+		log.Printf("[openface-seeder] promoted %s to FULL coverage (%d/%d slices) -> budget used %d / %d bytes",
+			entryLabel(entry), len(slices), len(slices), d.usedBytes, d.cfg.StorageBudget)
+	} else {
+		log.Printf("[openface-seeder] adopted SLICES %v (%d/%d slices, +%dB) of %s -> budget used %d / %d bytes",
+			rec.Slices, len(rec.Slices), len(slices), addedBytes, entryLabel(entry), d.usedBytes, d.cfg.StorageBudget)
+	}
+	return true
+}
+
+// rebalanceForEndangeredTier0 swaps confirmed heavily over-replicated (>OverReplicatedThreshold)
+// archives out of local budget whenever an endangered Tier-0 archive (<EndangeredThreshold) needs rescue.
+// Archives absent from catalogByHash (e.g. delisted) are NEVER touched, preserving local sovereignty.
+func (d *Daemon) rebalanceForEndangeredTier0(ctx context.Context, entries []catalog.Entry, catalogByHash map[string]catalog.Entry) bool {
+	changed := false
+	now := time.Now().UTC()
+
+	for _, target := range entries {
+		ih := strings.ToLower(strings.TrimSpace(target.Manifest.InfoHashV2))
+		if !isHex64(ih) || !target.HasTorrentBlob || target.Manifest.Tier != 0 {
+			continue
+		}
+		if existing, ok := d.adopted[ih]; ok && existing.Full {
+			continue
+		}
+		neededBytes := d.endangeredRescueBytesNeeded(target)
+		if neededBytes <= 0 || neededBytes <= d.remainingBudget() || neededBytes > d.cfg.StorageBudget {
+			continue
+		}
+
+		// Gather confirmed over-replicated repos currently held by this node.
+		type evictCand struct {
+			ih      string
+			rec     adoptedRepo
+			tier    int
+			seeders int
+		}
+		var evictable []evictCand
+		for heldIH, rec := range d.adopted {
+			if heldIH == ih {
+				continue
+			}
+			live, inCatalog := catalogByHash[heldIH]
+			if !inCatalog {
+				// Never remotely wipe an archive just because a gateway delisted it!
+				continue
+			}
+			if live.SeederCount <= d.cfg.OverReplicatedThreshold {
+				continue
+			}
+			if d.cfg.MinHoldDuration > 0 && !rec.AdoptedAt.IsZero() && now.Sub(rec.AdoptedAt) < d.cfg.MinHoldDuration {
+				continue
+			}
+			evictable = append(evictable, evictCand{
+				ih:      heldIH,
+				rec:     rec,
+				tier:    live.Manifest.Tier,
+				seeders: live.SeederCount,
+			})
+		}
+		if len(evictable) == 0 {
+			break
+		}
+
+		// Evict non-Tier-0 before Tier-0, highest seeder count first, oldest first.
+		sort.Slice(evictable, func(i, j int) bool {
+			if evictable[i].tier != evictable[j].tier {
+				return evictable[i].tier > evictable[j].tier
+			}
+			if evictable[i].seeders != evictable[j].seeders {
+				return evictable[i].seeders > evictable[j].seeders
+			}
+			return evictable[i].rec.AdoptedAt.Before(evictable[j].rec.AdoptedAt)
+		})
+
+		var toEvict []evictCand
+		var freed int64
+		for _, cand := range evictable {
+			toEvict = append(toEvict, cand)
+			freed += cand.rec.SizeBytes
+			if d.remainingBudget()+freed >= neededBytes {
+				break
+			}
+		}
+		if d.remainingBudget()+freed < neededBytes {
+			continue
+		}
+
+		if d.cfg.DryRun {
+			log.Printf("[openface-seeder] [dry-run] rebalance would evict %d over-replicated archive(s) (%dB) to rescue Tier-0 %s",
+				len(toEvict), freed, entryLabel(target))
+			continue
+		}
+
+		for _, cand := range toEvict {
+			d.evictAdopted(cand.ih, cand.rec, cand.seeders, entryLabel(target))
+			changed = true
+		}
+		if d.tryAdoptEntry(ctx, target) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// endangeredRescueBytesNeeded returns the minimum bytes required to rescue target (either whole repo
+// or its smallest unadopted endangered slice), or 0 if target is not endangered below EndangeredThreshold.
+func (d *Daemon) endangeredRescueBytesNeeded(target catalog.Entry) int64 {
+	ih := strings.ToLower(strings.TrimSpace(target.Manifest.InfoHashV2))
+	existing, already := d.adopted[ih]
+	if target.SeederCount < d.cfg.EndangeredThreshold && !already {
+		if target.Manifest.TotalSizeBytes <= d.cfg.StorageBudget {
+			return target.Manifest.TotalSizeBytes
+		}
+	}
+	// Check endangered unadopted slices for large archives (or partially held archives).
+	slices := entrySlices(target)
+	if len(slices) <= 1 {
+		if target.SeederCount < d.cfg.EndangeredThreshold && !already {
+			return target.Manifest.TotalSizeBytes
+		}
+		return 0
+	}
+	held := make(map[string]bool, len(existing.Slices))
+	for _, sid := range existing.Slices {
+		held[sid] = true
+	}
+	var smallestEndangered int64
+	for _, sl := range slices {
+		if held[sl.SliceID] || sl.SizeBytes <= 0 {
+			continue
+		}
+		if sl.SeederCount < d.cfg.EndangeredThreshold {
+			if smallestEndangered == 0 || sl.SizeBytes < smallestEndangered {
+				smallestEndangered = sl.SizeBytes
+			}
+		}
+	}
+	return smallestEndangered
+}
+
+func (d *Daemon) evictAdopted(ih string, rec adoptedRepo, liveSeeders int, rescueTarget string) {
+	droppedName := rec.TorrentName
+	if d.p2pEngine != nil {
+		if name, ok := d.p2pEngine.DropArchive(ih, rec.InfoHashV1, rec.TorrentName); ok && name != "" {
+			droppedName = name
+		}
+	}
+
+	safeName := safeArtifactName(rec.RepoID, rec.Subset)
+	_ = os.Remove(filepath.Join(d.cfg.DataDir, "torrents", ih+".torrent"))
+	_ = os.Remove(filepath.Join(d.cfg.DataDir, "manifests", safeName+".manifest.json"))
+	if d.cfg.WatchDir != "" && rec.Full {
+		_ = os.Remove(filepath.Join(d.cfg.WatchDir, safeName+".torrent"))
+	}
+	if droppedName != "" {
+		safeRemoveUnder(filepath.Join(d.cfg.DataDir, "swarm"), droppedName)
+	}
+
+	delete(d.adopted, ih)
+	d.usedBytes -= rec.SizeBytes
+	if d.usedBytes < 0 {
+		d.usedBytes = 0
+	}
+	log.Printf("[openface-seeder] rebalanced: evicted over-replicated %s (seeders=%d, freed=%dB) to rescue endangered Tier-0 %s",
+		rec.RepoID, liveSeeders, rec.SizeBytes, rescueTarget)
 }
 
 func (d *Daemon) sliceTieKey(infoHash, sliceID string) string {
@@ -383,7 +591,7 @@ func entryLabel(entry catalog.Entry) string {
 }
 
 func (d *Daemon) fetchEndangeredList(ctx context.Context) ([]catalog.Entry, error) {
-	u := d.cfg.CatalogAPI + "/api/v1/swarm/endangered?limit=100&verified=true"
+	u := d.cfg.CatalogAPI + "/api/v1/swarm/endangered?limit=500&verified=true"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -399,17 +607,18 @@ func (d *Daemon) fetchEndangeredList(ctx context.Context) ([]catalog.Entry, erro
 	var payload struct {
 		Items []catalog.Entry `json:"items"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 50<<20)).Decode(&payload); err != nil {
 		return nil, err
 	}
 	return payload.Items, nil
 }
 
 func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPaths map[string]bool) error {
-	safeName := strings.ReplaceAll(entry.Manifest.RepoID, "/", "--")
-	if entry.Manifest.Subset != "" {
-		safeName += "--" + entry.Manifest.Subset
+	ih := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
+	if !isHex64(ih) {
+		return fmt.Errorf("invalid infohash_v2 %q", entry.Manifest.InfoHashV2)
 	}
+	safeName := safeArtifactName(entry.Manifest.RepoID, entry.Manifest.Subset)
 	manifestDir := filepath.Join(d.cfg.DataDir, "manifests")
 	if err := os.MkdirAll(manifestDir, 0o755); err != nil {
 		return err
@@ -434,15 +643,15 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 
 	// Load cached local .torrent blob first, or fetch from catalog API.
 	torrentDir := filepath.Join(d.cfg.DataDir, "torrents")
-	localTorrentPath := filepath.Join(torrentDir, entry.Manifest.InfoHashV2+".torrent")
+	localTorrentPath := filepath.Join(torrentDir, ih+".torrent")
 	tBytes, _ := os.ReadFile(localTorrentPath)
 	if len(tBytes) == 0 && entry.HasTorrentBlob {
-		tURL := fmt.Sprintf("%s/api/v1/torrents/%s.torrent", d.cfg.CatalogAPI, entry.Manifest.InfoHashV2)
+		tURL := fmt.Sprintf("%s/api/v1/torrents/%s.torrent", d.cfg.CatalogAPI, ih)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, tURL, nil)
 		if err == nil {
 			resp, err := d.httpClient.Do(req)
 			if err == nil && resp.StatusCode == http.StatusOK {
-				tBytes, _ = io.ReadAll(resp.Body)
+				tBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 				resp.Body.Close()
 			} else if resp != nil {
 				resp.Body.Close()
@@ -450,7 +659,7 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 		}
 	}
 	if len(tBytes) == 0 {
-		return fmt.Errorf("failed to download .torrent blob for %s (%s)", entryLabel(entry), entry.Manifest.InfoHashV2)
+		return fmt.Errorf("failed to download .torrent blob for %s (%s)", entryLabel(entry), ih)
 	}
 	if err := os.MkdirAll(torrentDir, 0o755); err == nil {
 		_ = os.WriteFile(localTorrentPath, tBytes, 0o644)
@@ -529,11 +738,12 @@ func (d *Daemon) loadState() {
 	}
 	dropped := false
 	for _, it := range items {
-		ih := strings.TrimSpace(it.InfoHashV2)
-		if ih == "" {
+		ih := strings.ToLower(strings.TrimSpace(it.InfoHashV2))
+		if !isHex64(ih) {
 			dropped = true
 			continue
 		}
+		it.InfoHashV2 = ih
 		// v0.1 backward compatibility: state files without "full" or "slices" represent whole archives!
 		if !it.Full && len(it.Slices) == 0 {
 			it.Full = true
@@ -570,5 +780,55 @@ func (d *Daemon) saveState() {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(d.statePath(), raw, 0o644)
+	tmp := d.statePath() + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err == nil {
+		_ = os.Rename(tmp, d.statePath())
+	}
+}
+
+func isHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func safeArtifactName(repoID, subset string) string {
+	raw := strings.ReplaceAll(strings.Trim(repoID, "/"), "/", "--")
+	if subset != "" {
+		raw += "--" + subset
+	}
+	clean := torrentpack.SanitizeSubsetLabel(raw)
+	if clean == "" {
+		return "archive"
+	}
+	if len(clean) > 160 {
+		clean = clean[:160]
+	}
+	return clean
+}
+
+// safeRemoveUnder deletes targetName ONLY if the resolved path sits strictly inside rootDir.
+func safeRemoveUnder(rootDir, targetName string) {
+	if targetName == "" || strings.Contains(targetName, "..") || strings.ContainsAny(targetName, "/\\") {
+		return
+	}
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		return
+	}
+	candidate, err := filepath.Abs(filepath.Join(absRoot, targetName))
+	if err != nil {
+		return
+	}
+	if candidate == absRoot || !strings.HasPrefix(candidate, absRoot+string(filepath.Separator)) {
+		return
+	}
+	_ = os.RemoveAll(candidate)
 }

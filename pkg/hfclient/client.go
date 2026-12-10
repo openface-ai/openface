@@ -126,7 +126,7 @@ func (c *Client) FetchRepoTreePrefix(ctx context.Context, repoType, repoID, revi
 		}
 		var pageEntries []TreeEntry
 		decErr := json.NewDecoder(resp.Body).Decode(&pageEntries)
-		nextURL := nextLinkURL(resp.Header.Get("Link"))
+		nextURL := nextLinkURL(resp.Header.Get("Link"), c.BaseURL)
 		resp.Body.Close()
 		if decErr != nil {
 			return nil, decErr
@@ -143,9 +143,14 @@ func (c *Client) FetchRepoTreePrefix(ctx context.Context, repoType, repoID, revi
 	return files, nil
 }
 
-// nextLinkURL parses an RFC 5988 Link header and returns the URL marked rel="next", if any.
-func nextLinkURL(linkHeader string) string {
+// nextLinkURL parses an RFC 5988 Link header and returns the URL marked rel="next" ONLY if it
+// stays on the exact same scheme and host as baseURL (preventing SSRF or HF_TOKEN exfiltration).
+func nextLinkURL(linkHeader, baseURL string) string {
 	if linkHeader == "" {
+		return ""
+	}
+	base, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || base.Host == "" {
 		return ""
 	}
 	for _, part := range strings.Split(linkHeader, ",") {
@@ -156,7 +161,14 @@ func nextLinkURL(linkHeader string) string {
 		lt := strings.IndexByte(part, '<')
 		gt := strings.IndexByte(part, '>')
 		if lt >= 0 && gt > lt+1 {
-			return strings.TrimSpace(part[lt+1 : gt])
+			cand := strings.TrimSpace(part[lt+1 : gt])
+			parsed, err := base.Parse(cand)
+			if err != nil {
+				continue
+			}
+			if strings.EqualFold(parsed.Scheme, base.Scheme) && strings.EqualFold(parsed.Host, base.Host) {
+				return parsed.String()
+			}
 		}
 	}
 	return ""

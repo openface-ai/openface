@@ -188,6 +188,9 @@ func (r *parallelRangeReader) resolveDirectURL(ctx context.Context) (string, err
 			if err != nil {
 				return cur, nil
 			}
+			if !strings.EqualFold(nextURL.Scheme, "https") && !strings.EqualFold(nextURL.Scheme, "http") {
+				return "", fmt.Errorf("disallowed redirect scheme %q", nextURL.Scheme)
+			}
 			cur = nextURL.String()
 			continue
 		}

@@ -304,3 +304,139 @@ func TestSeederV01StateMigration(t *testing.T) {
 		t.Fatalf("expected v0.1 state file to migrate cleanly to Full=true, got %+v (ok=%v)", rec, ok)
 	}
 }
+
+func TestSeederSelfHealingRebalanceAndNoRemoteWipe(t *testing.T) {
+	packOver := makeTestTorrent(t, "org--over-replicated@rev1", []byte("popular-weights"))
+	packDelisted := makeTestTorrent(t, "org--delisted-sovereign@rev1", []byte("sovereign-weights"))
+	packEndangered := makeTestTorrent(t, "org--tier0-endangered@rev1", []byte("rare-tier0-weights"))
+
+	dataDir := t.TempDir()
+	watchDir := t.TempDir()
+
+	// Pre-populate local swarm directory for over-replicated repo so we verify disk reclamation too.
+	overSwarmDir := filepath.Join(dataDir, "swarm", "org--over-replicated@rev1")
+	if err := os.MkdirAll(overSwarmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(overSwarmDir, "model.safetensors"), []byte("weights"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mock API returning ONLY the over-replicated repo (30 seeders) and the endangered Tier-0 repo (1 seeder).
+	// Notice packDelisted is ABSENT from the API (simulating a gateway delisting) — seeder must NOT wipe it!
+	mockEntries := []catalog.Entry{
+		{
+			Manifest: manifest.Manifest{
+				SchemaVersion:  manifest.SchemaVersion,
+				RepoID:         "org/tier0-endangered",
+				RepoType:       "model",
+				Revision:       "rev1",
+				Tier:           0,
+				TotalSizeBytes: 7_000_000_000, // 7 GB
+				InfoHashV1:     packEndangered.InfoHashV1,
+				InfoHashV2:     packEndangered.InfoHashV2,
+				MagnetURI:      packEndangered.MagnetURI,
+			},
+			SeederCount:    1, // < 3 -> triggers rescue!
+			Health:         catalog.HealthEndangered,
+			HasTorrentBlob: true,
+		},
+		{
+			Manifest: manifest.Manifest{
+				SchemaVersion:  manifest.SchemaVersion,
+				RepoID:         "org/over-replicated",
+				RepoType:       "model",
+				Revision:       "rev1",
+				Tier:           1,
+				TotalSizeBytes: 8_000_000_000, // 8 GB
+				InfoHashV1:     packOver.InfoHashV1,
+				InfoHashV2:     packOver.InfoHashV2,
+				MagnetURI:      packOver.MagnetURI,
+			},
+			SeederCount:    30, // > 25 -> eligible for swap!
+			Health:         catalog.HealthImmortal,
+			HasTorrentBlob: true,
+		},
+	}
+
+	mockHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/swarm/endangered":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": mockEntries})
+		case r.URL.Path == "/api/v1/torrents/"+packEndangered.InfoHashV2+".torrent":
+			_, _ = w.Write(packEndangered.TorrentBytes)
+		case r.URL.Path == "/api/v1/swarm/heartbeat":
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "recorded"})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	d, err := NewDaemon(Config{
+		PeerID:                  "rebalance-node-1",
+		CatalogAPI:              "https://openface.local",
+		DataDir:                 dataDir,
+		WatchDir:                watchDir,
+		StorageBudget:           10_000_000_000, // 10 GB total
+		Strategy:                "endangered-first",
+		OverReplicatedThreshold: 25,
+		EndangeredThreshold:     3,
+		MinHoldDuration:         -1, // Instant eligibility for unit test
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			mockHandler.ServeHTTP(rec, r)
+			return rec.Result(), nil
+		}),
+	}
+
+	// Pre-load node with 8GB over-replicated repo + 1GB delisted repo (9GB / 10GB used -> 1GB free, too small for 7GB Tier-0!).
+	d.adopted[packOver.InfoHashV2] = adoptedRepo{
+		RepoID:      "org/over-replicated",
+		RepoType:    "model",
+		InfoHashV1:  packOver.InfoHashV1,
+		InfoHashV2:  packOver.InfoHashV2,
+		TorrentName: "org--over-replicated@rev1",
+		SizeBytes:   8_000_000_000,
+		Full:        true,
+	}
+	d.adopted[packDelisted.InfoHashV2] = adoptedRepo{
+		RepoID:      "org/delisted-sovereign",
+		RepoType:    "model",
+		InfoHashV1:  packDelisted.InfoHashV1,
+		InfoHashV2:  packDelisted.InfoHashV2,
+		TorrentName: "org--delisted-sovereign@rev1",
+		SizeBytes:   1_000_000_000,
+		Full:        true,
+	}
+	d.usedBytes = 9_000_000_000
+
+	if err := d.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce failed: %v", err)
+	}
+
+	// 1. Over-replicated (30 seeders) repo must be evicted and its swarm dir cleaned!
+	if _, stillHeld := d.adopted[packOver.InfoHashV2]; stillHeld {
+		t.Fatal("expected over-replicated 30-seeder repo to be evicted during rebalance")
+	}
+	if _, err := os.Stat(overSwarmDir); !os.IsNotExist(err) {
+		t.Fatalf("expected evicted swarm directory to be removed, stat err=%v", err)
+	}
+
+	// 2. Delisted repo MUST still be preserved (zero remote kill switch / full volunteer sovereignty!).
+	if _, stillHeld := d.adopted[packDelisted.InfoHashV2]; !stillHeld {
+		t.Fatal("SOVEREIGNTY VIOLATION: delisted repo was remotely wiped from volunteer node!")
+	}
+
+	// 3. Endangered Tier-0 (1 seeder) repo MUST now be adopted within budget (1GB + 7GB = 8GB <= 10GB)!
+	if rec, ok := d.adopted[packEndangered.InfoHashV2]; !ok || !rec.Full {
+		t.Fatalf("expected endangered Tier-0 repo to be adopted after rebalance, got %+v (ok=%v)", rec, ok)
+	}
+	if d.usedBytes != 8_000_000_000 {
+		t.Fatalf("expected usedBytes=8GB after swap, got %d", d.usedBytes)
+	}
+}

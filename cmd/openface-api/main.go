@@ -129,9 +129,9 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	// BEP-19 Multi-File WebSeed 302 Redirector (0 bytes proxied through openface.co!).
 	// Standard BitTorrent clients (qBittorrent, Transmission, anacrolix/torrent) request:
 	//   GET /ws/{model|dataset}/{org}/{repo}/{rev}/{canonical_torrent_root}/{file_path...}
-	// We strip {canonical_torrent_root} and 302-redirect directly to Hugging Face (or mirrors).
+	// Only redirects actively verified catalog entries (returning 404 for unindexed or delisted repos).
 	mux.HandleFunc("/ws/", func(w http.ResponseWriter, r *http.Request) {
-		handleWebSeedRedirect(w, r, cfg.upstreamHF)
+		handleWebSeedRedirect(w, r, store, cfg.upstreamHF)
 	})
 
 	mux.HandleFunc("/api/v1/stats", func(w http.ResponseWriter, r *http.Request) {
@@ -236,13 +236,81 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeError(w, http.StatusBadRequest, "expected /api/v1/repos/{model|dataset}/{org/repo}")
 			return
 		}
+		repoType, repoID := parts[0], parts[1]
 		subset := strings.TrimSpace(r.URL.Query().Get("subset"))
-		entry, ok := store.GetSubset(parts[0], parts[1], subset)
-		if !ok {
-			writeError(w, http.StatusNotFound, "repository not found in OpenFace catalog")
-			return
+
+		switch r.Method {
+		case http.MethodGet:
+			entry, ok := store.GetSubset(repoType, repoID, subset)
+			if !ok {
+				writeError(w, http.StatusNotFound, "repository not found in OpenFace catalog")
+				return
+			}
+			writeJSON(w, http.StatusOK, entry)
+
+		case http.MethodPatch:
+			if !pubLimiter.allow(clientIP(r, cfg.trustProxy)) {
+				writeError(w, http.StatusTooManyRequests, "admin rate limit exceeded")
+				return
+			}
+			// Fail closed: PATCH always requires an explicit configured OPENFACE_PUBLISH_TOKEN.
+			if !checkBearerToken(r, cfg.publishToken) {
+				writeError(w, http.StatusForbidden, "PATCH requires valid Bearer OPENFACE_PUBLISH_TOKEN")
+				return
+			}
+			var req struct {
+				Tier    *int    `json:"tier"`
+				Summary *string `json:"summary"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid JSON payload")
+				return
+			}
+			if req.Tier == nil && req.Summary == nil {
+				writeError(w, http.StatusBadRequest, "provide at least one of tier or summary")
+				return
+			}
+			entry, err := store.UpdateMetadata(repoType, repoID, subset, req.Tier, req.Summary)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if entry == nil {
+				writeError(w, http.StatusNotFound, "repository not found in OpenFace catalog")
+				return
+			}
+			writeJSON(w, http.StatusOK, entry)
+
+		case http.MethodDelete:
+			if !pubLimiter.allow(clientIP(r, cfg.trustProxy)) {
+				writeError(w, http.StatusTooManyRequests, "admin rate limit exceeded")
+				return
+			}
+			// Fail closed: DELETE always requires an explicit configured OPENFACE_PUBLISH_TOKEN.
+			if !checkBearerToken(r, cfg.publishToken) {
+				writeError(w, http.StatusForbidden, "DELETE requires valid Bearer OPENFACE_PUBLISH_TOKEN")
+				return
+			}
+			deleted, err := store.Delete(repoType, repoID, subset)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if !deleted {
+				writeError(w, http.StatusNotFound, "repository not found in OpenFace catalog")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":    "delisted",
+				"repo_type": repoType,
+				"repo_id":   repoID,
+				"subset":    subset,
+				"note":      "Removed from this gateway's editorial index and WebSeed redirector only; independent P2P swarms and volunteer disks are unaffected.",
+			})
+
+		default:
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		}
-		writeJSON(w, http.StatusOK, entry)
 	})
 
 	mux.HandleFunc("/api/v1/torrents/", func(w http.ResponseWriter, r *http.Request) {
@@ -433,8 +501,9 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 
 // handleWebSeedRedirect translates standard BEP-19 multi-file WebSeed requests:
 //   GET /ws/{type}/{org}/{repo}/{rev}/{torrent_root}/{file_path...}
-// into a zero-bandwidth HTTP 302 redirect directly to Hugging Face's CDN resolve URL.
-func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, upstreamHF string) {
+// into a zero-bandwidth HTTP 302 redirect directly to Hugging Face's CDN resolve URL,
+// strictly gated on active verified catalog entries (prevents open redirects and honors takedowns).
+func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalog.Store, upstreamHF string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -450,13 +519,23 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, upstreamHF st
 		http.Error(w, "invalid repo type", http.StatusBadRequest)
 		return
 	}
-	if strings.Contains(filePath, "..") || filePath == "" {
+	if !isSafeSegment(org) || !isSafeSegment(repo) || !isSafeSegment(rev) {
+		http.Error(w, "invalid repository identifier", http.StatusBadRequest)
+		return
+	}
+	if strings.Contains(filePath, "..") || strings.ContainsAny(filePath, "\\\r\n?#") || filePath == "" {
 		http.Error(w, "invalid file path", http.StatusBadRequest)
 		return
 	}
 
 	// BEP-47/BEP-52 virtual alignment padding files do not exist on upstream HTTP servers.
 	if strings.HasPrefix(filePath, ".pad/") {
+		http.NotFound(w, r)
+		return
+	}
+
+	// Only redirect repositories currently active and verified in this gateway's catalog.
+	if store != nil && !store.HasVerifiedRepo(repoType, org+"/"+repo, rev) {
 		http.NotFound(w, r)
 		return
 	}
@@ -472,6 +551,13 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, upstreamHF st
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.Header().Set("X-OpenFace-WebSeed", "bep19-redirect")
 	http.Redirect(w, r, target, http.StatusFound)
+}
+
+func isSafeSegment(s string) bool {
+	if s == "" || len(s) > 200 || strings.Contains(s, "..") {
+		return false
+	}
+	return !strings.ContainsAny(s, "/\\?#@\r\n\t ")
 }
 
 func escapePathSegments(p string) string {

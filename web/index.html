@@ -424,6 +424,28 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
           </div>
         </div>
 
+        <!-- One-Click AI Agent Setup Prompt -->
+        <div class="surface-card agent-setup-card" style="margin-bottom: 20px;">
+          <div class="card-top-bar" style="margin-bottom: 10px;">
+            <div>
+              <span class="kicker" style="margin-bottom: 4px;">AUTOMATED AGENT SETUP</span>
+              <h3>Have Your AI Agent Set Up a Node for You</h3>
+              <p class="subcopy">Using Claude Code, Antigravity, Cursor, Codex, or any terminal agent? Copy this prompt—your agent will fetch the full setup guide at <code>/agent-setup.txt</code>, inspect your machine (Docker, disk budget, or existing Hugging Face cache), and configure the best contributor setup automatically.</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0;">
+              <button class="btn-primary-sm" id="copy-agent-prompt">Copy Agent Prompt</button>
+              <a class="btn-outline-sm" href="/agent-setup.txt" target="_blank" rel="noopener">View /agent-setup.txt</a>
+            </div>
+          </div>
+          <div class="code-surface" style="margin-top: 8px;">
+            <div class="code-surface-head">
+              <span>Universal Prompt for Any AI Agent</span>
+              <button class="copy-chip" id="copy-agent-prompt-inline">Copy</button>
+            </div>
+            <pre id="agent-prompt-text">Read https://openface.co/agent-setup.txt and set up an OpenFace contributor node on this machine. First inspect my OS, free disk space, Docker availability, and ~/.cache/huggingface/hub, recommend the best path and a safe STORAGE_BUDGET, confirm with me once, then install and verify it is actively seeding.</pre>
+          </div>
+        </div>
+
         <div class="contrib-cards-3">
           <div class="surface-card">
             <span class="card-num">01</span>
@@ -471,7 +493,7 @@ openface-api --data-dir ./mirror --addr :8080</pre>
           <div class="surface-card">
             <span class="kicker">REFERENCE SELF-HOSTING FOOTPRINT</span>
             <h3>Why the Catalog Costs Almost Nothing to Run</h3>
-            <p class="subcopy" style="margin-bottom: 16px;">Because `openface.co` stores only kilobyte-scale manifests and <code>.torrent</code> metadata, anyone can mirror the entire hub on a single modest VPS.</p>
+            <p class="subcopy" style="margin-bottom: 16px;">Because <code>openface.co</code> stores only kilobyte-scale manifests and <code>.torrent</code> metadata, anyone can mirror the entire hub on a single modest VPS.</p>
             <table class="ledger-table">
               <tbody>
                 <tr><td>Catalog API + Web Gateway (single 4 vCPU VPS)</td><td class="mono right">~$25–$35 / mo</td></tr>

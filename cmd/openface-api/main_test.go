@@ -20,9 +20,33 @@ func TestBEP19WebSeedRedirector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "weights/model-00001.safetensors",
+			Size:    16,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("x"), 16))), nil },
+		},
+	}, torrentpack.PackOptions{Name: "Qwen--Qwen4-35B-A3B@abc123def"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "Qwen/Qwen4-35B-A3B",
+		RepoType:       "model",
+		Revision:       "abc123def",
+		TotalSizeBytes: pack.TotalBytes,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+	}, pack.TorrentBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	h := buildRouter(store, "", apiConfig{upstreamHF: "https://huggingface.co"})
 
-	// Standard BitTorrent client requests <ws_base>/<torrent_root>/<file_path>
+	// Standard BitTorrent client requests <ws_base>/<torrent_root>/<file_path> for verified repo -> 302 Found.
 	req := httptest.NewRequest(http.MethodGet, "/ws/model/Qwen/Qwen4-35B-A3B/abc123def/Qwen--Qwen4-35B-A3B@abc123def/weights/model-00001.safetensors", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -33,6 +57,14 @@ func TestBEP19WebSeedRedirector(t *testing.T) {
 	wantLoc := "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/abc123def/weights/model-00001.safetensors"
 	if got := rec.Header().Get("Location"); got != wantLoc {
 		t.Fatalf("redirect location mismatch:\n got: %s\nwant: %s", got, wantLoc)
+	}
+
+	// Unindexed/unknown repo MUST return 404 (blocks open-redirector abuse).
+	unindexedReq := httptest.NewRequest(http.MethodGet, "/ws/model/evil/unindexed/abc123/root/file.bin", nil)
+	unindexedRec := httptest.NewRecorder()
+	h.ServeHTTP(unindexedRec, unindexedReq)
+	if unindexedRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unindexed repo on /ws/, got %d", unindexedRec.Code)
 	}
 
 	// BEP-47 padding files must return 404 cleanly.
@@ -218,5 +250,104 @@ func TestV02SubsetEndpointAndSliceHeartbeat(t *testing.T) {
 	}
 	if endResp.Count != 1 || endResp.Items[0].SliceHealth == nil || len(endResp.Items[0].SliceHealth.Slices) != 2 {
 		t.Fatalf("unexpected endangered response: %+v", endResp)
+	}
+}
+
+func TestAdminPatchDeleteAndTakedownDisablesWebSeed(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "model.safetensors",
+			Size:    16,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("z"), 16))), nil },
+		},
+	}, torrentpack.PackOptions{Name: "org--demo@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, priv, err := manifest.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "org/demo",
+		RepoType:       "model",
+		Revision:       "rev1",
+		Tier:           1,
+		TotalSizeBytes: pack.TotalBytes,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+		CreatedAt:      time.Now().UTC(),
+	}
+	if err := m.Sign("witness-1", priv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertManifest(m, pack.TorrentBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fail-closed check: even when publishToken is empty, PATCH and DELETE MUST return 403!
+	hNoToken := buildRouter(store, "", apiConfig{upstreamHF: "https://huggingface.co"})
+	recNoTok := httptest.NewRecorder()
+	hNoToken.ServeHTTP(recNoTok, httptest.NewRequest(http.MethodDelete, "/api/v1/repos/model/org/demo", nil))
+	if recNoTok.Code != http.StatusForbidden {
+		t.Fatalf("expected fail-closed 403 on DELETE when publishToken unset, got %d", recNoTok.Code)
+	}
+
+	h := buildRouter(store, "", apiConfig{publishToken: "admin-secret", upstreamHF: "https://huggingface.co"})
+
+	// 2. Unauthorized PATCH returns 403.
+	recUnauth := httptest.NewRecorder()
+	h.ServeHTTP(recUnauth, httptest.NewRequest(http.MethodPatch, "/api/v1/repos/model/org/demo", bytes.NewReader([]byte(`{"tier":0}`))))
+	if recUnauth.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unauthorized PATCH, got %d", recUnauth.Code)
+	}
+
+	// 3. Authorized PATCH flips Tier 1 -> Tier 0 and updates Summary while keeping Ed25519 witness valid!
+	reqPatch := httptest.NewRequest(http.MethodPatch, "/api/v1/repos/model/org/demo", bytes.NewReader([]byte(`{"tier":0,"summary":"Promoted to Noah's Ark Tier 0"}`)))
+	reqPatch.Header.Set("Authorization", "Bearer admin-secret")
+	recPatch := httptest.NewRecorder()
+	h.ServeHTTP(recPatch, reqPatch)
+	if recPatch.Code != http.StatusOK {
+		t.Fatalf("expected 200 on PATCH, got %d (%s)", recPatch.Code, recPatch.Body.String())
+	}
+	var patched catalog.Entry
+	if err := json.NewDecoder(recPatch.Body).Decode(&patched); err != nil {
+		t.Fatal(err)
+	}
+	if patched.Manifest.Tier != 0 || patched.Manifest.Summary != "Promoted to Noah's Ark Tier 0" || patched.VerifiedWitness != 1 {
+		t.Fatalf("unexpected PATCH result: tier=%d summary=%q witnesses=%d", patched.Manifest.Tier, patched.Manifest.Summary, patched.VerifiedWitness)
+	}
+
+	// 4. WebSeed redirect works BEFORE delete.
+	recWSBefore := httptest.NewRecorder()
+	h.ServeHTTP(recWSBefore, httptest.NewRequest(http.MethodGet, "/ws/model/org/demo/rev1/org--demo@rev1/model.safetensors", nil))
+	if recWSBefore.Code != http.StatusFound {
+		t.Fatalf("expected 302 before DELETE, got %d", recWSBefore.Code)
+	}
+
+	// 5. Authorized DELETE removes entry, deletes .torrent blob, and disables /ws/ redirect immediately!
+	reqDel := httptest.NewRequest(http.MethodDelete, "/api/v1/repos/model/org/demo", nil)
+	reqDel.Header.Set("Authorization", "Bearer admin-secret")
+	recDel := httptest.NewRecorder()
+	h.ServeHTTP(recDel, reqDel)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("expected 200 on DELETE, got %d (%s)", recDel.Code, recDel.Body.String())
+	}
+
+	recWSAfter := httptest.NewRecorder()
+	h.ServeHTTP(recWSAfter, httptest.NewRequest(http.MethodGet, "/ws/model/org/demo/rev1/org--demo@rev1/model.safetensors", nil))
+	if recWSAfter.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on /ws/ after DELETE takedown, got %d", recWSAfter.Code)
+	}
+	recTorAfter := httptest.NewRecorder()
+	h.ServeHTTP(recTorAfter, httptest.NewRequest(http.MethodGet, "/api/v1/torrents/"+pack.InfoHashV2+".torrent", nil))
+	if recTorAfter.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on .torrent after DELETE takedown, got %d", recTorAfter.Code)
 	}
 }

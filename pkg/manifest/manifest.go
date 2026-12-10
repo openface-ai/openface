@@ -115,12 +115,14 @@ func DetectFormat(path string) string {
 }
 
 // CanonicalDigest computes the deterministic SHA-256 digest of the manifest's immutable payload
-// (excluding Attestations and editorial Summary so multiple witnesses can independently sign
-// the exact same cryptographic digest and catalog descriptions never invalidate signatures).
+// (excluding Attestations and editorial curation fields Summary/Tier so multiple witnesses can
+// independently sign the exact same cryptographic digest and catalog tier/summary updates never
+// invalidate Ed25519 attestations).
 func (m *Manifest) CanonicalDigest() ([32]byte, error) {
 	clone := *m
 	clone.Attestations = nil
 	clone.Summary = ""
+	clone.Tier = 0
 	// Normalize CreatedAt to UTC RFC3339 for stable cross-platform signing.
 	clone.CreatedAt = clone.CreatedAt.UTC().Truncate(time.Second)
 	raw, err := json.Marshal(clone)

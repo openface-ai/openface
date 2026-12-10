@@ -62,7 +62,7 @@ Scans `~/.cache/huggingface/hub/` and generates canonical `.torrent` files refer
 
 ## Contribute Storage: Run a Community Seeder
 
-Help keep endangered open-weight models and datasets permanently alive with whatever spare disk space you choose. The seeder enforces your strict `STORAGE_BUDGET`, prioritizes the least-replicated Tier-0 archives first, and automatically adopts piece-aligned slices for multi-TB archives that exceed your remaining budget:
+Help keep endangered open-weight models and datasets permanently alive with whatever spare disk space you choose. The seeder enforces your strict `STORAGE_BUDGET`, prioritizes the least-replicated Tier-0 archives first, automatically adopts piece-aligned slices for multi-TB archives exceeding remaining budget, and automatically swaps confirmed over-replicated repos (>25 seeders) to rescue endangered Tier-0 archives (<3 seeders)—without any remote kill switch over volunteer disks:
 
 ```bash
 docker run -d --name openface-seeder --restart unless-stopped \
@@ -72,7 +72,14 @@ docker run -d --name openface-seeder --restart unless-stopped \
   -e STORAGE_BUDGET=250GB \
   -e STRATEGY=endangered-first \
   -e ENABLE_P2P=true \
+  -e ENABLE_REBALANCE=true \
   ghcr.io/openface-ai/openface-seeder:latest
+```
+
+**Using an AI coding/ops agent (Claude Code, Antigravity, Cursor, Codex, etc.)?** Paste this prompt and let your agent configure the best setup for your machine automatically:
+
+```text
+Read https://openface.co/agent-setup.txt and set up an OpenFace contributor node on this machine. First inspect my OS, free disk space, Docker availability, and ~/.cache/huggingface/hub, recommend the best path and a safe STORAGE_BUDGET, confirm with me once, then install and verify it is actively seeding.
 ```
 
 Prefer qBittorrent, Transmission, or `aria2c`? Mount your client's watch directory at `-v /path/to/watch:/data/watch` and set `-e ENABLE_P2P=false`.
@@ -117,7 +124,8 @@ OpenFace is designed so no single operator or domain is a single point of failur
 ### Clone the Public Catalog Snapshot
 
 ```bash
-openface mirror-sync --source https://openface.co --out ./openface-mirror --with-torrents
+openface mirror-sync --upstream https://openface.co --data-dir ./openface-mirror --with-torrents
+openface-api --data-dir ./openface-mirror --addr :8080
 ```
 
 ### Self-Host a Mirror on Your Own Domain

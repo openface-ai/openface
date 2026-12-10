@@ -325,8 +325,9 @@ func cmdMirrorSync(args []string) error {
 		return err
 	}
 
+	httpClient := &http.Client{Timeout: 60 * time.Second}
 	fmt.Printf("[openface] fetching catalog snapshot from %s/api/v1/snapshot/catalog.jsonl...\n", base)
-	resp, err := http.Get(base + "/api/v1/snapshot/catalog.jsonl")
+	resp, err := httpClient.Get(base + "/api/v1/snapshot/catalog.jsonl")
 	if err != nil {
 		return err
 	}
@@ -334,7 +335,7 @@ func cmdMirrorSync(args []string) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("snapshot HTTP %d", resp.StatusCode)
 	}
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 100<<20))
 	if err != nil {
 		return err
 	}
@@ -352,14 +353,14 @@ func cmdMirrorSync(args []string) error {
 				continue
 			}
 			tURL := fmt.Sprintf("%s/api/v1/torrents/%s.torrent", base, e.Manifest.InfoHashV2)
-			r, err := http.Get(tURL)
+			r, err := httpClient.Get(tURL)
 			if err != nil || r.StatusCode != http.StatusOK {
 				if r != nil {
 					r.Body.Close()
 				}
 				continue
 			}
-			tb, _ := io.ReadAll(r.Body)
+			tb, _ := io.ReadAll(io.LimitReader(r.Body, 32<<20))
 			r.Body.Close()
 			if _, err := store.UpsertManifest(e.Manifest, tb); err == nil {
 				downloaded++
@@ -374,7 +375,7 @@ func cmdMirrorSync(args []string) error {
 func cmdPack(args []string) error {
 	fs := flag.NewFlagSet("pack", flag.ExitOnError)
 	dir := fs.String("dir", ".", "Path to model or dataset directory to pack")
-	repoID := fs.String("repo", "", "Repository ID (e.g. Qwen/Qwen2.5-7B-Instruct)")
+	repoID := fs.String("repo", "", "Repository ID (e.g. Qwen/Qwen3-0.6B-FP8)")
 	repoType := fs.String("type", "model", "Repository type: model or dataset")
 	rev := fs.String("rev", "local", "Git commit revision hash")
 	lic := fs.String("license", "unknown", "License SPDX identifier (e.g. Apache-2.0, MIT)")
@@ -751,10 +752,10 @@ func cmdSeedHFCache(args []string) error {
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:8081", "Listen address for local HF_ENDPOINT proxy")
-	catalogAPI := fs.String("catalog", "http://127.0.0.1:8080", "OpenFace catalog API URL")
+	catalogAPI := fs.String("catalog", "https://openface.co", "OpenFace catalog API URL")
 	cacheDir := fs.String("cache-dir", filepath.Join(os.TempDir(), "openface-proxy-cache"), "Verified local cache directory")
 	concurrency := fs.Int("concurrency", fastfetch.DefaultConcurrency, "Parallel multi-range HTTP connections per file")
-	enableP2P := fs.Bool("p2p", false, "Enable embedded BitTorrent P2P + DHT selective file engine alongside 16x WebSeeds")
+	enableP2P := fs.Bool("p2p", false, "Enable embedded BitTorrent P2P + DHT selective file engine alongside parallel WebSeeds")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

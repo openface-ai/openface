@@ -26,6 +26,10 @@ func main() {
 	strategy := flag.String("strategy", envOr("STRATEGY", "endangered-first"), "Replication strategy: endangered-first or tier0-only")
 	enableP2P := flag.Bool("p2p", envOr("ENABLE_P2P", "true") == "true", "Run embedded BitTorrent + Mainline DHT + WebSeed engine")
 	listenPort := flag.Int("listen-port", envIntOr("TORRENT_PORT", 6881), "BitTorrent TCP/UDP listen port (0 = ephemeral)")
+	enableRebalance := flag.Bool("rebalance", envOr("ENABLE_REBALANCE", "true") == "true", "Automatically swap over-replicated repos (>25 seeders) to rescue endangered Tier-0 repos (<3 seeders)")
+	overSeeders := flag.Int("rebalance-over-seeders", envIntOr("REBALANCE_OVER_SEEDERS", seeder.DefaultOverReplicatedThreshold), "Over-replicated seeder count threshold for rebalancing eviction")
+	endangeredSeeders := flag.Int("rebalance-endangered-seeders", envIntOr("REBALANCE_ENDANGERED_SEEDERS", seeder.DefaultEndangeredThreshold), "Tier-0 seeder count threshold triggering rescue rebalancing")
+	minHoldStr := flag.String("rebalance-min-hold", envOr("REBALANCE_MIN_HOLD", "30m"), "Minimum duration to hold an adopted repo before eligible for rebalance swap")
 	pollSec := flag.Int("poll-seconds", 300, "Swarm rebalance & heartbeat interval in seconds")
 	dryRun := flag.Bool("dry-run", false, "Log planned adoptions without writing files or sending heartbeats")
 	once := flag.Bool("once", false, "Run a single sync cycle and exit")
@@ -35,19 +39,27 @@ func main() {
 	if err != nil {
 		log.Fatalf("invalid STORAGE_BUDGET %q: %v", *budgetStr, err)
 	}
+	minHold, err := time.ParseDuration(*minHoldStr)
+	if err != nil {
+		log.Fatalf("invalid REBALANCE_MIN_HOLD %q: %v", *minHoldStr, err)
+	}
 
 	d, err := seeder.NewDaemon(seeder.Config{
-		PeerID:            *peerID,
-		Region:            *region,
-		CatalogAPI:        *api,
-		DataDir:           *dataDir,
-		WatchDir:          *watchDir,
-		StorageBudget:     budgetBytes,
-		Strategy:          *strategy,
-		PollInterval:      time.Duration(*pollSec) * time.Second,
-		EnableEmbeddedP2P: *enableP2P,
-		ListenPort:        *listenPort,
-		DryRun:            *dryRun,
+		PeerID:                  *peerID,
+		Region:                  *region,
+		CatalogAPI:              *api,
+		DataDir:                 *dataDir,
+		WatchDir:                *watchDir,
+		StorageBudget:           budgetBytes,
+		Strategy:                *strategy,
+		PollInterval:            time.Duration(*pollSec) * time.Second,
+		EnableEmbeddedP2P:       *enableP2P,
+		ListenPort:              *listenPort,
+		DisableRebalance:        !*enableRebalance,
+		OverReplicatedThreshold: *overSeeders,
+		EndangeredThreshold:     *endangeredSeeders,
+		MinHoldDuration:         minHold,
+		DryRun:                  *dryRun,
 	})
 	if err != nil {
 		log.Fatalf("failed to initialize openface-seeder: %v", err)

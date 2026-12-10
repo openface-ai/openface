@@ -768,6 +768,9 @@ function wireEvents() {
   $("#copy-worker-cmd").addEventListener("click", () => copyText($("#worker-cmd").textContent, "Worker command copied"));
   $("#copy-mirror-cmd").addEventListener("click", () => copyText($("#mirror-cmd").textContent, "Mirror command copied"));
   $("#copy-install-cmd").addEventListener("click", () => copyText($("#install-cmd").textContent, "Installer command copied"));
+  const agentPromptText = () => ($("#agent-prompt-text")?.textContent || "").replace(/https:\/\/openface\.co/g, window.location.origin);
+  $("#copy-agent-prompt")?.addEventListener("click", () => copyText(agentPromptText(), "Agent setup prompt copied"));
+  $("#copy-agent-prompt-inline")?.addEventListener("click", () => copyText(agentPromptText(), "Agent setup prompt copied"));
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "/" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {

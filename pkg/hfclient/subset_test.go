@@ -156,3 +156,19 @@ func TestStreamIndexPartitionsPaginationAndParallelPart(t *testing.T) {
 		t.Fatalf("parallel --part 2 infohash mismatch: got=%s want=%s", part2Only[0].Pack.InfoHashV2, results[1].Pack.InfoHashV2)
 	}
 }
+
+func TestNextLinkURLBlocksCrossHostSSRF(t *testing.T) {
+	base := "https://huggingface.co"
+	sameHost := `<https://huggingface.co/api/datasets/org/repo/tree/main?cursor=abc>; rel="next"`
+	if got := nextLinkURL(sameHost, base); got == "" {
+		t.Fatal("expected same-host rel=next link to be allowed")
+	}
+	evilHost := `<http://169.254.169.254/latest/meta-data/>; rel="next"`
+	if got := nextLinkURL(evilHost, base); got != "" {
+		t.Fatalf("expected cross-host SSRF link to be rejected, got %q", got)
+	}
+	downgrade := `<http://huggingface.co/api/datasets/org/repo/tree/main?cursor=abc>; rel="next"`
+	if got := nextLinkURL(downgrade, base); got != "" {
+		t.Fatalf("expected scheme downgrade link to be rejected, got %q", got)
+	}
+}
