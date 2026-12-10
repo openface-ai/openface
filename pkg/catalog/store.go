@@ -5,12 +5,15 @@ package catalog
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -61,6 +64,7 @@ type ArchiveJob struct {
 	RepoType    string    `json:"repo_type"`
 	Revision    string    `json:"revision"`
 	SubmittedBy string    `json:"submitted_by,omitempty"`
+	SourceKey   string    `json:"-"` // Ephemeral salted subnet hash for per-source queue quotas (never persisted)
 	Status      string    `json:"status"` // "queued", "indexing", "completed", "failed"
 	Error       string    `json:"error,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
@@ -99,6 +103,7 @@ type QueryFilters struct {
 type peerRecord struct {
 	PeerID    string    `json:"peer_id"`
 	Region    string    `json:"region"`
+	SourceKey string    `json:"-"` // Ephemeral salted /24 (IPv4) or /48 (IPv6) hash for Sybil dedup (never persisted or exposed)
 	LastSeen  time.Time `json:"last_seen"`
 	InfoHash2 string    `json:"infohash_v2"`
 }
@@ -114,6 +119,7 @@ type persistedState struct {
 type Store struct {
 	mu               sync.RWMutex
 	dataDir          string
+	sourceSalt       [16]byte                                    // Ephemeral random salt for privacy-preserving subnet hashing
 	entries          map[string]*Entry                           // key: repoType + ":" + repoID ["::" + subset]
 	jobs             map[string]*ArchiveJob                      // key: job ID
 	heartbeats       map[string]map[string]peerRecord            // infoHashV2 -> peerID -> record (full archive)
@@ -135,6 +141,7 @@ func NewStore(dataDir string) (*Store, error) {
 		sliceHeartbeats: make(map[string]map[string]map[string]peerRecord),
 		peerTTL:         30 * time.Minute,
 	}
+	_, _ = rand.Read(s.sourceSalt[:])
 	if err := s.load(); err != nil {
 		return nil, err
 	}
@@ -264,10 +271,8 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 	if len(m.Files) > 250_000 {
 		return nil, errors.New("catalog: manifest exceeds maximum 250,000 files")
 	}
-	for _, f := range m.Files {
-		if strings.Contains(f.Path, "..") || strings.ContainsAny(f.Path, "\r\n") {
-			return nil, fmt.Errorf("catalog: unsafe file path %q", f.Path)
-		}
+	if err := validateAndSanitizeManifest(&m, len(torrentBytes) > 0); err != nil {
+		return nil, err
 	}
 	if m.RepoType == "" {
 		m.RepoType = "model"
@@ -621,6 +626,13 @@ func (s *Store) RecordHeartbeat(peerID, region string, infoHashes []string) int 
 // partial slice seeders (v0.2). Only verified catalog infohashes and valid deterministic slice IDs
 // are tracked, preventing unbounded memory flooding while decaying expired peers via peerTTL.
 func (s *Store) RecordHeartbeatV2(peerID, region string, infoHashes []string, sliceReports []SliceReport) int {
+	return s.RecordHeartbeatFromSource(peerID, region, "", infoHashes, sliceReports)
+}
+
+// RecordHeartbeatFromSource records a heartbeat while binding it to an ephemeral salted /24 (IPv4)
+// or /48 (IPv6) subnet key so a single IP or subnet cannot Sybil-inflate seeder_count to game
+// swarm health or trick volunteer seeders into evicting endangered archives.
+func (s *Store) RecordHeartbeatFromSource(peerID, region, sourceIP string, infoHashes []string, sliceReports []SliceReport) int {
 	peerID = strings.TrimSpace(peerID)
 	if peerID == "" || len(peerID) > 128 || (len(infoHashes) == 0 && len(sliceReports) == 0) {
 		return 0
@@ -635,6 +647,8 @@ func (s *Store) RecordHeartbeatV2(peerID, region string, infoHashes []string, sl
 	if len(sliceReports) > 500 {
 		sliceReports = sliceReports[:500]
 	}
+	sourceKey := hashSourceSubnet(s.sourceSalt, sourceIP)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -682,6 +696,7 @@ func (s *Store) RecordHeartbeatV2(peerID, region string, infoHashes []string, sl
 		s.heartbeats[h][peerID] = peerRecord{
 			PeerID:    peerID,
 			Region:    region,
+			SourceKey: sourceKey,
 			LastSeen:  now,
 			InfoHash2: h,
 		}
@@ -725,6 +740,7 @@ func (s *Store) RecordHeartbeatV2(peerID, region string, infoHashes []string, sl
 			s.sliceHeartbeats[h][sid][peerID] = peerRecord{
 				PeerID:    peerID,
 				Region:    region,
+				SourceKey: sourceKey,
 				LastSeen:  now,
 				InfoHash2: h,
 			}
@@ -780,14 +796,14 @@ func (s *Store) recomputeEntryHealthLocked(e *Entry, now time.Time) {
 	h := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
 	cutoff := now.Add(-s.peerTTL)
 
-	// 1. Prune and count full-archive peers.
+	// 1. Prune and count full-archive peers (deduplicated by ephemeral /24 or /48 SourceKey to resist Sybil spoofing).
 	fullPeers := make(map[string]bool)
 	if peers, ok := s.heartbeats[h]; ok {
 		for pid, rec := range peers {
 			if rec.LastSeen.Before(cutoff) {
 				delete(peers, pid)
 			} else {
-				fullPeers[pid] = true
+				fullPeers[peerCountKey(pid, rec)] = true
 			}
 		}
 		if len(peers) == 0 {
@@ -845,16 +861,21 @@ func (s *Store) recomputeEntryHealthLocked(e *Entry, now time.Time) {
 		sl := &sh.Slices[i]
 		totalBytes += sl.SizeBytes
 
-		// Deduplicate peers covering this slice (full peers + slice-specific peers).
-		count := len(fullPeers)
+		// Deduplicate peers covering this slice by Sybil-resistant subnet key (full peers + slice peers).
+		seenSlice := make(map[string]bool, len(fullPeers))
+		for k := range fullPeers {
+			seenSlice[k] = true
+		}
 		if sliceMap != nil {
-			for pid := range sliceMap[sl.SliceID] {
-				if !fullPeers[pid] {
-					count++
-					partialPeers[pid] = true
+			for pid, rec := range sliceMap[sl.SliceID] {
+				ck := peerCountKey(pid, rec)
+				if !seenSlice[ck] {
+					seenSlice[ck] = true
+					partialPeers[ck] = true
 				}
 			}
 		}
+		count := len(seenSlice)
 		sl.SeederCount = count
 		if count > 0 {
 			sh.CoveredSlices++
@@ -898,6 +919,12 @@ func boolToInt(b bool) int {
 
 // SubmitArchiveJob enqueues a user-submitted Hugging Face repo for distributed streaming indexing.
 func (s *Store) SubmitArchiveJob(repoType, repoID, revision, submittedBy string) (*ArchiveJob, error) {
+	return s.SubmitArchiveJobFromSource(repoType, repoID, revision, submittedBy, "")
+}
+
+// SubmitArchiveJobFromSource enforces per-subnet active job quotas (max 5 active jobs per /24 or /48),
+// deduplicates active jobs, and rejects repositories already verified at the same revision.
+func (s *Store) SubmitArchiveJobFromSource(repoType, repoID, revision, submittedBy, sourceIP string) (*ArchiveJob, error) {
 	repoID = strings.Trim(strings.TrimSpace(repoID), "/")
 	parts := strings.Split(repoID, "/")
 	if len(parts) != 2 || !isSafeRepoPart(parts[0]) || !isSafeRepoPart(parts[1]) {
@@ -917,15 +944,28 @@ func (s *Store) SubmitArchiveJob(repoType, repoID, revision, submittedBy string)
 	if len(submittedBy) > 64 {
 		submittedBy = submittedBy[:64]
 	}
+	sourceKey := hashSourceSubnet(s.sourceSalt, sourceIP)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// Reject redundant submissions for repositories already verified at the exact same revision.
+	if existingEntry, ok := s.entries[entryKey(repoType, repoID)]; ok && existingEntry.HasTorrentBlob {
+		if revision == "main" || strings.EqualFold(existingEntry.Manifest.Revision, revision) {
+			return nil, fmt.Errorf("catalog: %s is already cryptographically indexed and verified (rev=%s)",
+				repoID, existingEntry.Manifest.Revision)
+		}
+	}
+
 	activeQueued := 0
+	sourceQueued := 0
 	// Deduplicate active queued/indexing submissions for the exact same repo@revision.
 	for _, existing := range s.jobs {
 		if existing.Status == "queued" || existing.Status == "indexing" {
 			activeQueued++
+			if sourceKey != "" && existing.SourceKey == sourceKey {
+				sourceQueued++
+			}
 			if strings.EqualFold(existing.RepoType, repoType) &&
 				strings.EqualFold(existing.RepoID, repoID) &&
 				strings.EqualFold(existing.Revision, revision) {
@@ -933,6 +973,9 @@ func (s *Store) SubmitArchiveJob(repoType, repoID, revision, submittedBy string)
 				return &cp, nil
 			}
 		}
+	}
+	if sourceKey != "" && sourceQueued >= 5 {
+		return nil, errors.New("catalog: too many active archive jobs from your network (max 5 concurrent); wait for queued jobs to finish")
 	}
 	if activeQueued >= 200 {
 		return nil, errors.New("catalog: archive queue is temporarily full (200 active jobs); please retry later")
@@ -960,6 +1003,7 @@ func (s *Store) SubmitArchiveJob(repoType, repoID, revision, submittedBy string)
 		RepoType:    repoType,
 		Revision:    revision,
 		SubmittedBy: submittedBy,
+		SourceKey:   sourceKey,
 		Status:      "queued",
 		CreatedAt:   now,
 		UpdatedAt:   now,
@@ -1048,7 +1092,7 @@ func (s *Store) Stats() Stats {
 	for _, peers := range s.heartbeats {
 		for pid, rec := range peers {
 			if rec.LastSeen.After(cutoff) {
-				uniquePeers[pid] = true
+				uniquePeers[peerCountKey(pid, rec)] = true
 			}
 		}
 	}
@@ -1056,7 +1100,7 @@ func (s *Store) Stats() Stats {
 		for _, peers := range sliceMap {
 			for pid, rec := range peers {
 				if rec.LastSeen.After(cutoff) {
-					uniquePeers[pid] = true
+					uniquePeers[peerCountKey(pid, rec)] = true
 				}
 			}
 		}
@@ -1114,6 +1158,9 @@ func (s *Store) ImportSnapshotJSONL(jsonlData []byte) (int, error) {
 			continue
 		}
 		if incoming.Manifest.RepoID == "" || incoming.Manifest.InfoHashV2 == "" {
+			continue
+		}
+		if err := validateAndSanitizeManifest(&incoming.Manifest, incoming.HasTorrentBlob); err != nil {
 			continue
 		}
 		k := entrySubsetKey(incoming.Manifest.RepoType, incoming.Manifest.RepoID, incoming.Manifest.Subset)
@@ -1353,4 +1400,127 @@ func cloneEntry(e *Entry) *Entry {
 	cp := *e
 	cp.SliceHealth = cloneSliceHealth(e.SliceHealth)
 	return &cp
+}
+
+func peerCountKey(pid string, rec peerRecord) string {
+	if rec.SourceKey != "" {
+		return "sub:" + rec.SourceKey
+	}
+	return "peer:" + pid
+}
+
+// hashSourceSubnet hashes the /24 (IPv4) or /48 (IPv6) prefix of ipStr using an ephemeral
+// random per-boot salt so Sybil deduplication works without ever persisting or exposing raw IPs.
+func hashSourceSubnet(salt [16]byte, ipStr string) string {
+	ipStr = strings.TrimSpace(ipStr)
+	if ipStr == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(ipStr); err == nil {
+		ipStr = host
+	}
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return ""
+	}
+	var prefix []byte
+	if ip4 := ip.To4(); ip4 != nil {
+		prefix = []byte{4, ip4[0], ip4[1], ip4[2], 0}
+	} else if ip16 := ip.To16(); ip16 != nil {
+		prefix = make([]byte, 7)
+		prefix[0] = 6
+		copy(prefix[1:], ip16[:6])
+	} else {
+		return ""
+	}
+	h := sha256.New()
+	h.Write(salt[:])
+	h.Write(prefix)
+	return hex.EncodeToString(h.Sum(nil)[:12])
+}
+
+// validateAndSanitizeManifest rejects poisoned manifests (bad file paths, SSRF/non-HTTPS WebSeeds,
+// mismatched magnets, negative sizes, invalid SHA-256 digests) and strips forged Ed25519 attestations.
+func validateAndSanitizeManifest(m *manifest.Manifest, hasTorrent bool) error {
+	if m.TotalSizeBytes < 0 {
+		return errors.New("catalog: negative total_size_bytes")
+	}
+	if hasTorrent {
+		ih := strings.ToLower(strings.TrimSpace(m.InfoHashV2))
+		if !isHex64Lower(ih) {
+			return errors.New("catalog: verified manifest requires 64-hex infohash_v2")
+		}
+		m.InfoHashV2 = ih
+		if m.MagnetURI != "" {
+			if !strings.HasPrefix(m.MagnetURI, "magnet:?") || !strings.Contains(strings.ToLower(m.MagnetURI), ih) {
+				return errors.New("catalog: magnet_uri does not match manifest infohash_v2")
+			}
+		}
+	}
+	if len(m.WebSeeds) > 16 {
+		return errors.New("catalog: manifest exceeds maximum 16 webseeds")
+	}
+	for _, ws := range m.WebSeeds {
+		if !isSafePublicWebSeedURL(ws) {
+			return fmt.Errorf("catalog: unsafe or non-HTTPS webseed URL %q", ws)
+		}
+	}
+	if len(m.Trackers) > 32 {
+		return errors.New("catalog: manifest exceeds maximum 32 trackers")
+	}
+	for _, f := range m.Files {
+		if f.Path == "" || strings.Contains(f.Path, "..") || strings.ContainsAny(f.Path, "\\\r\n") {
+			return fmt.Errorf("catalog: unsafe file path %q", f.Path)
+		}
+		if f.SizeBytes < 0 {
+			return fmt.Errorf("catalog: negative size for file %q", f.Path)
+		}
+		if f.SHA256 != "" && !isHex64Lower(strings.ToLower(f.SHA256)) {
+			return fmt.Errorf("catalog: invalid SHA-256 digest for file %q", f.Path)
+		}
+	}
+	// Strip any forged or invalid Ed25519 attestations so tampered signatures never enter the catalog.
+	if len(m.Attestations) > 0 {
+		valid := make([]manifest.Attestation, 0, len(m.Attestations))
+		for _, att := range m.Attestations {
+			if m.VerifyAttestation(att) {
+				valid = append(valid, att)
+			}
+		}
+		m.Attestations = valid
+	}
+	return nil
+}
+
+func isSafePublicWebSeedURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && isPrivateOrReservedIP(ip) {
+		return false
+	}
+	return true
+}
+
+func isPrivateOrReservedIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+}
+
+func isHex64Lower(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }

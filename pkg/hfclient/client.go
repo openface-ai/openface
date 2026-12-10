@@ -204,6 +204,7 @@ type IndexOptions struct {
 	MaxArchiveSize      int64    // optional v0.2 max bytes per generated sub-archive (e.g. 250GB); 0 = single archive
 	PartNumber          int      // optional v0.2 1-based partition index to index alone (for parallel workers)
 	MaxTotalSize        int64    // optional safety cap in bytes (0 = unlimited)
+	MaxFiles            int      // optional safety cap on file count (0 = unlimited)
 	WebSeedGateway      string   // e.g. "https://openface.co" for BEP-19 multi-file 302 WebSeed redirect
 	ExtraSeeds          []string
 	OnPartitionStart    func(partIdx, partTotal int, subsetName string, fileCount int, totalBytes int64)
@@ -377,6 +378,9 @@ func (c *Client) StreamIndexPartitions(ctx context.Context, opts IndexOptions) (
 		return nil, fmt.Errorf("hfclient: repository %s@%s has no files", opts.RepoID, rev)
 	}
 
+	if opts.MaxFiles > 0 && len(entries) > opts.MaxFiles {
+		return nil, fmt.Errorf("hfclient: repo file count %d exceeds max limit %d", len(entries), opts.MaxFiles)
+	}
 	var totalSize int64
 	for _, e := range entries {
 		totalSize += EntrySize(e)
@@ -475,9 +479,13 @@ func (c *Client) streamIndexEntries(
 	opts IndexOptions,
 ) (*IndexResult, error) {
 	expectedLFS := make(map[string]string, len(entries))
+	expectedSize := make(map[string]int64, len(entries))
 	for _, e := range entries {
 		if e.LFS != nil && e.LFS.OID != "" {
 			expectedLFS[e.Path] = strings.ToLower(e.LFS.OID)
+		}
+		if sz := EntrySize(e); sz >= 0 {
+			expectedSize[e.Path] = sz
 		}
 	}
 
@@ -541,9 +549,12 @@ func (c *Client) streamIndexEntries(
 		return nil, err
 	}
 
-	// Verify LFS/Xet SHA-256 digests reported by Hugging Face against streamed bytes.
+	// Verify both exact file size (every file) and LFS/Xet SHA-256 digests reported by Hugging Face.
 	manifestFiles := make([]manifest.FileEntry, 0, len(packRes.Files))
 	for _, f := range packRes.Files {
+		if wantSz, ok := expectedSize[f.Path]; ok && wantSz > 0 && f.SizeBytes != wantSz {
+			return nil, fmt.Errorf("hfclient: size mismatch for %s: streamed=%d upstream=%d (aborted to prevent corrupted archive)", f.Path, f.SizeBytes, wantSz)
+		}
 		if wantSHA, ok := expectedLFS[f.Path]; ok && wantSHA != "" && f.SHA256Hex != wantSHA {
 			return nil, fmt.Errorf("hfclient: SHA-256 mismatch for %s: streamed=%s upstream_lfs=%s", f.Path, f.SHA256Hex, wantSHA)
 		}

@@ -50,17 +50,23 @@ openface serve --addr 127.0.0.1:8081 --catalog https://openface.co
 export HF_ENDPOINT=http://127.0.0.1:8081
 ```
 
-### 3. Seed Models You Already Downloaded (Zero Extra Disk)
+### 3. Seed Models You Already Downloaded (Zero Extra Disk, Multi-Cache Supported)
 
 ```bash
-# Scan ~/.cache/huggingface/hub, match verified swarms, and seed live via zero-copy symlinks
+# Scan ~/.cache/huggingface/hub, verify blob integrity, match verified swarms, and seed live
 openface seed-hf-cache --seed
 
-# Or preview what snapshots are discovered first without hashing
+# Seed across multiple HF cache folders on different drives in ONE node (deduplicated automatically)
+openface seed-hf-cache \
+  --cache-dir ~/.cache/huggingface/hub \
+  --cache-dir /mnt/nvme2/hf-cache \
+  --seed
+
+# Preview discovered snapshots first without hashing
 openface seed-hf-cache --dry-run
 ```
 
-Dereferences existing Hugging Face blobs through a lightweight symlink tree without copying weights or mutating `~/.cache/huggingface/hub/`, automatically joins matching `openface.co` swarms, and sends live Swarm Health heartbeats.
+Dereferences existing Hugging Face blobs through a lightweight symlink tree without copying weights or mutating `~/.cache/huggingface/hub/`, verifies HF content-addressed LFS blob SHA-256 digests to automatically reject corrupted/partial caches, joins matching `openface.co` swarms, and sends live Swarm Health heartbeats.
 
 ---
 

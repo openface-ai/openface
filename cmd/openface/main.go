@@ -34,7 +34,7 @@ import (
 	"github.com/openface-ai/openface/pkg/worker"
 )
 
-const version = "0.2.2"
+const version = "0.2.3"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -153,6 +153,11 @@ func cmdPull(args []string) error {
 		}
 	}
 
+	if entry != nil && entry.Manifest.Security.HasPickleFiles {
+		fmt.Fprintf(os.Stderr, "[SECURITY WARNING] %s contains Python pickle weight files (%s). Inspect before loading with PyTorch or prefer safetensors.\n",
+			entry.Manifest.RepoID, entry.Manifest.Security.Status)
+	}
+
 	// Mode A: Native embedded BitTorrent P2P + WebSeed swarm pull
 	if *useP2P && entry != nil && entry.HasTorrentBlob {
 		fmt.Printf("[openface] joining P2P swarm for %s (seeders=%d, health=%s)...\n", *repoID, entry.SeederCount, entry.Health)
@@ -175,7 +180,7 @@ func cmdPull(args []string) error {
 		defer eng.Close()
 
 		t0 := time.Now()
-		_, err = eng.DownloadRepo(ctx, tBytes, entry.Manifest.MagnetURI, func(done, total int64, peers int) {
+		tor, err := eng.DownloadRepo(ctx, tBytes, entry.Manifest.MagnetURI, func(done, total int64, peers int) {
 			pct := 0.0
 			if total > 0 {
 				pct = float64(done) * 100 / float64(total)
@@ -187,7 +192,30 @@ func cmdPull(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("[OK] P2P download complete into %s\n", *outDir)
+		// Defense in depth: verify every downloaded file's exact SHA-256 against the immutable manifest.
+		if len(entry.Manifest.Files) > 0 {
+			downloadBase := filepath.Join(*outDir, tor.Name())
+			if _, statErr := os.Stat(downloadBase); statErr != nil {
+				downloadBase = *outDir
+			}
+			for _, f := range entry.Manifest.Files {
+				if f.SHA256 == "" {
+					continue
+				}
+				fp, jErr := safeJoinUnder(downloadBase, f.Path)
+				if jErr != nil {
+					return fmt.Errorf("unsafe manifest file path %q: %w", f.Path, jErr)
+				}
+				got, hErr := sha256File(fp)
+				if hErr != nil {
+					return fmt.Errorf("post-P2P verify read %s: %w", f.Path, hErr)
+				}
+				if !strings.EqualFold(got, f.SHA256) {
+					return fmt.Errorf("post-P2P SHA-256 mismatch for %s (got=%s want=%s)", f.Path, got, f.SHA256)
+				}
+			}
+		}
+		fmt.Printf("[OK] P2P download complete & SHA-256 verified into %s\n", *outDir)
 		return nil
 	}
 	if *useP2P {
@@ -711,13 +739,25 @@ func cmdIndexHF(args []string) error {
 	return err
 }
 
+type multiStringFlag []string
+
+func (m *multiStringFlag) String() string { return strings.Join(*m, ",") }
+func (m *multiStringFlag) Set(v string) error {
+	if s := strings.TrimSpace(v); s != "" {
+		*m = append(*m, s)
+	}
+	return nil
+}
+
 func cmdSeedHFCache(args []string) error {
 	fs := flag.NewFlagSet("seed-hf-cache", flag.ExitOnError)
-	cacheDir := fs.String("cache-dir", hfclient.DefaultHFCacheDir(), "Hugging Face hub cache path")
+	var cacheDirs multiStringFlag
+	fs.Var(&cacheDirs, "cache-dir", "Hugging Face hub cache path (repeatable or comma-separated for multiple disks; defaults to HF_HUB_CACHE / ~/.cache/huggingface/hub)")
 	outDir := fs.String("out", "./openface-cache-torrents", "Output directory for generated .torrent files and zero-copy symlink tree")
 	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL for swarm matching and heartbeats")
 	webseedGW := fs.String("webseed-gateway", "https://openface.co", "BEP-19 WebSeed redirector gateway URL")
 	seedLive := fs.Bool("seed", false, "Start zero-copy embedded BitTorrent/DHT seeder + live swarm heartbeats (Ctrl+C to stop)")
+	includeUnverified := fs.Bool("include-unverified", false, "Also seed local snapshots that do not match a verified openface.co archive (off by default to prevent seeding partial/unindexed copies)")
 	listenPort := fs.Int("listen-port", 6881, "BitTorrent TCP/UDP listen port when --seed is enabled (0 = ephemeral)")
 	peerID := fs.String("peer-id", os.Getenv("OPENFACE_PEER_ID"), "Optional seeder node identifier for heartbeats")
 	region := fs.String("region", "global", "Geographic region label for heartbeats (e.g. us-east, eu-central)")
@@ -730,16 +770,18 @@ func cmdSeedHFCache(args []string) error {
 		return err
 	}
 
-	snaps, err := hfclient.ScanLocalCache(*cacheDir)
+	resolvedDirs := hfclient.ExpandCacheDirs(cacheDirs)
+	snaps, err := hfclient.ScanLocalCaches(resolvedDirs)
 	if err != nil {
 		return err
 	}
 	if len(snaps) == 0 {
-		fmt.Printf("[openface] no cached Hugging Face snapshots found in %s\n", *cacheDir)
+		fmt.Printf("[openface] no cached Hugging Face snapshots found in %s\n", strings.Join(resolvedDirs, ", "))
 		return nil
 	}
 
-	fmt.Printf("[openface] discovered %d cached Hugging Face snapshots in %s\n", len(snaps), *cacheDir)
+	fmt.Printf("[openface] discovered %d cached Hugging Face snapshots across %d cache dir(s) (%s)\n",
+		len(snaps), len(resolvedDirs), strings.Join(resolvedDirs, ", "))
 	if *dryRun {
 		for _, s := range snaps {
 			fmt.Printf("  - [%s] %s @ %s (%s)\n", s.RepoType, s.RepoID, s.Revision, s.SnapshotPath)
@@ -773,6 +815,8 @@ func cmdSeedHFCache(args []string) error {
 		matchedSwarm bool
 	}
 	var ready []packedCacheItem
+	seenHashes := make(map[string]bool)
+	corruptedCount := 0
 
 	for i, s := range snaps {
 		fmt.Printf("[%d/%d] packing cached %s@%s (zero-copy dereferenced)...\n", i+1, len(snaps), s.RepoID, s.Revision)
@@ -790,31 +834,53 @@ func cmdSeedHFCache(args []string) error {
 			fmt.Printf("  skipped (%v)\n", err)
 			continue
 		}
-		tPath := filepath.Join(*outDir, packRes.Name+".openface.torrent")
-		if err := os.WriteFile(tPath, packRes.TorrentBytes, 0o644); err != nil {
-			return err
+
+		// Offline corruption check: verify every LFS blob's SHA-256 matches its HF content-addressed blob filename!
+		if blobProblems := hfclient.VerifySnapshotBlobIntegrity(s.SnapshotPath, packRes.Files); len(blobProblems) > 0 {
+			corruptedCount++
+			fmt.Printf("  [CORRUPTED BLOB DETECTED — SKIPPED] %s has damaged/tampered local shards: %s\n",
+				s.RepoID, strings.Join(blobProblems, "; "))
+			continue
 		}
 
-		// Check if our local HF cache produces the exact canonical infohash_v2 on openface.co.
+		if seenHashes[packRes.InfoHashV2] {
+			fmt.Printf("  [DUPLICATE ACROSS CACHES — SKIPPED] identical infohash_v2=%s already staged\n", packRes.InfoHashV2[:16]+"...")
+			continue
+		}
+
+		// Cross-check against OpenFace catalog to verify bit-identical swarm match vs partial/mismatched cache.
 		matched := false
+		statusLabel := "UNINDEXED LOCAL"
+		corruptedAgainstCatalog := false
 		if apiBase != "" {
 			lookupURL := fmt.Sprintf("%s/api/v1/repos/%s/%s", apiBase, s.RepoType, s.RepoID)
 			if req, err := http.NewRequestWithContext(ctx, http.MethodGet, lookupURL, nil); err == nil {
 				if resp, err := httpClient.Do(req); err == nil {
 					if resp.StatusCode == http.StatusOK {
 						var e catalog.Entry
-						if json.NewDecoder(io.LimitReader(resp.Body, 25<<20)).Decode(&e) == nil &&
-							e.HasTorrentBlob && strings.EqualFold(e.Manifest.InfoHashV2, packRes.InfoHashV2) {
-							matched = true
+						if json.NewDecoder(io.LimitReader(resp.Body, 25<<20)).Decode(&e) == nil && e.HasTorrentBlob {
+							if strings.EqualFold(e.Manifest.InfoHashV2, packRes.InfoHashV2) {
+								matched = true
+								statusLabel = "SWARM MATCH"
+							} else {
+								statusLabel, corruptedAgainstCatalog = diagnoseCacheMismatch(s.Revision, packRes.Files, e.Manifest)
+							}
 						}
 					}
 					resp.Body.Close()
 				}
 			}
 		}
-		statusLabel := "LOCAL ONLY"
-		if matched {
-			statusLabel = "SWARM MATCH"
+		if corruptedAgainstCatalog {
+			corruptedCount++
+			fmt.Printf("  [%s — SKIPPED] refusing to seed or export corrupted/tampered cache for %s\n", statusLabel, s.RepoID)
+			continue
+		}
+
+		seenHashes[packRes.InfoHashV2] = true
+		tPath := filepath.Join(*outDir, packRes.Name+".openface.torrent")
+		if err := os.WriteFile(tPath, packRes.TorrentBytes, 0o644); err != nil {
+			return err
 		}
 		fmt.Printf("  -> %s [%s] (%.1f MB, infohash_v2=%s)\n", tPath, statusLabel, float64(packRes.TotalBytes)/1e6, packRes.InfoHashV2[:16]+"...")
 		ready = append(ready, packedCacheItem{snap: s, pack: packRes, matchedSwarm: matched})
@@ -857,16 +923,25 @@ func cmdSeedHFCache(args []string) error {
 			}
 		}
 	}
-	fmt.Printf("[OK] wrote %d canonical torrents to %s\n", len(ready), *outDir)
+	fmt.Printf("[OK] wrote %d canonical torrents to %s (skipped corrupted=%d)\n", len(ready), *outDir, corruptedCount)
 
 	if !*seedLive {
 		if len(ready) > 0 {
-			fmt.Printf("Tip: re-run with --seed to actively seed these %d cached repos with 0 extra disk bytes:\n  openface seed-hf-cache --cache-dir %s --out %s --seed\n",
-				len(ready), *cacheDir, *outDir)
+			fmt.Printf("Tip: re-run with --seed to actively seed verified cached repos with 0 extra disk bytes:\n  openface seed-hf-cache --out %s --seed\n", *outDir)
 		}
 		return nil
 	}
-	if len(ready) == 0 {
+
+	// By default when connected to a catalog API, seed ONLY cryptographically matched OpenFace
+	// archives so partial/unindexed local caches never waste upload bandwidth or pollute DHT.
+	var toSeed []packedCacheItem
+	for _, item := range ready {
+		if item.matchedSwarm || *includeUnverified || apiBase == "" {
+			toSeed = append(toSeed, item)
+		}
+	}
+	if len(toSeed) == 0 {
+		fmt.Printf("[openface-hf-seeder] 0 local snapshots matched verified archives on %s (pass --include-unverified to seed unindexed local caches anyway)\n", apiBase)
 		return nil
 	}
 
@@ -876,7 +951,7 @@ func cmdSeedHFCache(args []string) error {
 	if err := os.MkdirAll(seedRoot, 0o755); err != nil {
 		return err
 	}
-	for _, item := range ready {
+	for _, item := range toSeed {
 		if err := stageZeroCopySymlinkTree(item.snap.SnapshotPath, filepath.Join(seedRoot, item.pack.Name), item.pack.Files); err != nil {
 			return fmt.Errorf("stage zero-copy tree for %s: %w", item.snap.RepoID, err)
 		}
@@ -894,7 +969,7 @@ func cmdSeedHFCache(args []string) error {
 
 	var matchedHashes []string
 	activeCount := 0
-	for _, item := range ready {
+	for _, item := range toSeed {
 		t, err := eng.SeedExistingLocal(item.pack.TorrentBytes)
 		if err != nil {
 			fmt.Printf("  [seed] skipped %s: %v\n", item.snap.RepoID, err)
@@ -943,7 +1018,7 @@ func cmdSeedHFCache(args []string) error {
 	}
 
 	sendHB()
-	fmt.Printf("[openface-hf-seeder] live zero-copy seeding %d cached repos (%d matched on %s) on port %d — press Ctrl+C to stop\n",
+	fmt.Printf("[openface-hf-seeder] live zero-copy seeding %d cached repos (%d verified swarm matches on %s) on port %d — press Ctrl+C to stop\n",
 		activeCount, len(matchedHashes), apiBase, *listenPort)
 
 	ticker := time.NewTicker(3 * time.Minute)
@@ -960,6 +1035,29 @@ func cmdSeedHFCache(args []string) error {
 				st.ActiveTorrents, st.ConnectedPeers, float64(st.BytesWritten)/1e6)
 		}
 	}
+}
+
+func diagnoseCacheMismatch(localRev string, localFiles []torrentpack.PackedFile, verified manifest.Manifest) (string, bool) {
+	if verified.Revision != "" && localRev != "" && !strings.EqualFold(localRev, verified.Revision) {
+		return fmt.Sprintf("DIFFERENT REVISION (local=%s vs verified=%s)", localRev[:min(12, len(localRev))], verified.Revision[:min(12, len(verified.Revision))]), false
+	}
+	wantByPath := make(map[string]string, len(verified.Files))
+	for _, f := range verified.Files {
+		wantByPath[f.Path] = strings.ToLower(f.SHA256)
+	}
+	var badFiles []string
+	for _, lf := range localFiles {
+		if wantSHA, ok := wantByPath[lf.Path]; ok && wantSHA != "" && !strings.EqualFold(lf.SHA256Hex, wantSHA) {
+			badFiles = append(badFiles, lf.Path)
+		}
+	}
+	if len(badFiles) > 0 {
+		return fmt.Sprintf("CORRUPTED / MODIFIED FILE (%s)", strings.Join(badFiles[:min(3, len(badFiles))], ", ")), true
+	}
+	if len(localFiles) != len(verified.Files) {
+		return fmt.Sprintf("INCOMPLETE CACHE (%d/%d files)", len(localFiles), len(verified.Files)), false
+	}
+	return "HASH MISMATCH", false
 }
 
 // stageZeroCopySymlinkTree constructs <targetRoot>/<file> symlinks pointing directly to each

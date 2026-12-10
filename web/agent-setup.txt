@@ -151,11 +151,19 @@ Ideal when `~/.cache/huggingface/hub/` already contains downloaded models!
 2. Dry-run scan to see discovered local snapshots (writes nothing):
      openface seed-hf-cache --dry-run
 
-3. Start live zero-copy seeding directly from ~/.cache/huggingface/hub (creates
-   lightweight symlinks in ~/openface-cache-torrents/seed-links — 0 extra weight
-   bytes copied, never mutates ~/.cache/huggingface/hub, matches verified swarms,
+3. Start live zero-copy seeding directly from one or more Hugging Face caches
+   (creates lightweight symlinks in ~/openface-cache-torrents/seed-links — 0
+   extra weight bytes copied, never mutates ~/.cache/huggingface/hub, verifies
+   HF LFS blob SHA-256 integrity, refuses to seed corrupted/partial snapshots,
    and sends live heartbeats to https://openface.co):
      openface seed-hf-cache --api https://openface.co --out ~/openface-cache-torrents --seed
+
+   Have multiple HF cache folders across drives? Pass `--cache-dir` repeatedly
+   (or comma-separated) in ONE single node (deduplicated automatically):
+     openface seed-hf-cache \
+       --cache-dir ~/.cache/huggingface/hub \
+       --cache-dir /mnt/nvme2/hf-cache \
+       --api https://openface.co --seed
 
    (Omit `--seed` if you only want to export `.openface.torrent` files for an
    external BitTorrent client.)

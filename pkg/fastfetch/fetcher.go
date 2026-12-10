@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -95,6 +96,24 @@ func Download(ctx context.Context, opts Options) (*Result, error) {
 		client = &http.Client{
 			Transport: transport,
 			Timeout:   0,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return errors.New("fastfetch: stopped after 10 redirects")
+				}
+				scheme := strings.ToLower(req.URL.Scheme)
+				if scheme != "http" && scheme != "https" {
+					return fmt.Errorf("fastfetch: blocked redirect to unsupported scheme %q", req.URL.Scheme)
+				}
+				if ip := net.ParseIP(req.URL.Hostname()); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+					return fmt.Errorf("fastfetch: blocked redirect to link-local/metadata IP %s", ip)
+				}
+				// Never carry HF_TOKEN across redirects to non-HuggingFace hosts.
+				host := strings.ToLower(req.URL.Hostname())
+				if host != "huggingface.co" && !strings.HasSuffix(host, ".huggingface.co") {
+					req.Header.Del("Authorization")
+				}
+				return nil
+			},
 		}
 	}
 

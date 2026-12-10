@@ -446,7 +446,12 @@ func (d *Daemon) rebalanceForEndangeredTier0(ctx context.Context, entries []cata
 				// Never remotely wipe an archive just because a gateway delisted it!
 				continue
 			}
-			if live.SeederCount <= d.cfg.OverReplicatedThreshold {
+			// Require higher replication safety margin (2x) before ever swapping out a held Tier-0 archive.
+			evictThreshold := d.cfg.OverReplicatedThreshold
+			if live.Manifest.Tier == 0 {
+				evictThreshold = d.cfg.OverReplicatedThreshold * 2
+			}
+			if live.SeederCount <= evictThreshold {
 				continue
 			}
 			if d.cfg.MinHoldDuration > 0 && !rec.AdoptedAt.IsZero() && now.Sub(rec.AdoptedAt) < d.cfg.MinHoldDuration {
@@ -641,10 +646,18 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 		}
 	}
 
-	// Load cached local .torrent blob first, or fetch from catalog API.
+	// Load cached local .torrent blob first (re-verifying its infohash), or fetch from catalog API.
 	torrentDir := filepath.Join(d.cfg.DataDir, "torrents")
 	localTorrentPath := filepath.Join(torrentDir, ih+".torrent")
 	tBytes, _ := os.ReadFile(localTorrentPath)
+	if len(tBytes) > 0 {
+		if v1, v2, err := torrentpack.VerifyTorrentInfoHashes(tBytes); err != nil || !strings.EqualFold(v2, ih) ||
+			(entry.Manifest.InfoHashV1 != "" && !strings.EqualFold(v1, entry.Manifest.InfoHashV1)) {
+			log.Printf("[openface-seeder] discarding corrupted local torrent cache %s; refetching...", localTorrentPath)
+			_ = os.Remove(localTorrentPath)
+			tBytes = nil
+		}
+	}
 	if len(tBytes) == 0 && entry.HasTorrentBlob {
 		tURL := fmt.Sprintf("%s/api/v1/torrents/%s.torrent", d.cfg.CatalogAPI, ih)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, tURL, nil)
@@ -660,6 +673,15 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 	}
 	if len(tBytes) == 0 {
 		return fmt.Errorf("failed to download .torrent blob for %s (%s)", entryLabel(entry), ih)
+	}
+	// Cryptographically verify downloaded .torrent against manifest infohash_v2 + infohash_v1
+	// so a compromised mirror or MITM can never poison volunteer seeders!
+	v1, v2, err := torrentpack.VerifyTorrentInfoHashes(tBytes)
+	if err != nil {
+		return fmt.Errorf("invalid .torrent blob for %s: %w", entryLabel(entry), err)
+	}
+	if !strings.EqualFold(v2, ih) || (entry.Manifest.InfoHashV1 != "" && !strings.EqualFold(v1, entry.Manifest.InfoHashV1)) {
+		return fmt.Errorf("SECURITY: rejected poisoned .torrent for %s (blob v2=%s != manifest v2=%s)", entryLabel(entry), v2, ih)
 	}
 	if err := os.MkdirAll(torrentDir, 0o755); err == nil {
 		_ = os.WriteFile(localTorrentPath, tBytes, 0o644)

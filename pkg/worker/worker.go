@@ -20,7 +20,10 @@ import (
 	"github.com/openface-ai/openface/pkg/hfclient"
 )
 
-const DefaultMaxWorkerRepoBytes int64 = 250_000_000_000 // 250 GB safety cap against multi-TB queue DoS
+const (
+	DefaultMaxWorkerRepoBytes int64 = 250_000_000_000 // 250 GB safety cap against multi-TB queue DoS
+	DefaultMaxWorkerFiles     int   = 25_000          // Cap file count per queued repo against tiny-file flood DoS
+)
 
 // Config controls a distributed OpenFace streaming indexer worker.
 type Config struct {
@@ -116,6 +119,7 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		Revision:       job.Revision,
 		Tier:           2,
 		MaxTotalSize:   maxBytes,
+		MaxFiles:       DefaultMaxWorkerFiles,
 		WebSeedGateway: w.cfg.WebSeedGateway,
 		OnFileStart: func(path string, size int64, idx, total int) {
 			log.Printf("[openface-worker] job #%s [%d/%d] streaming %s (%d bytes)", job.ID, idx, total, path, size)

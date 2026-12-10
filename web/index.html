@@ -481,9 +481,10 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
           <div class="surface-card">
             <span class="card-num">01</span>
             <h3>Seed Your Existing HF Cache</h3>
-            <p class="subcopy">Already downloaded open weights via Hugging Face? Seed them directly from <code>~/.cache/huggingface/hub</code> via zero-copy symlinks using <strong>zero extra disk space</strong> — matches verified OpenFace swarms and reports live health automatically.</p>
+            <p class="subcopy">Already downloaded open weights via Hugging Face across one or multiple disks? Seed them via zero-copy symlinks using <strong>zero extra disk space</strong> — automatically verifies LFS blob integrity, skips corrupted/partial caches, and reports live health.</p>
             <div class="drawer-tabs" id="cache-mode-tabs" style="margin-top:12px;margin-bottom:8px;">
               <button class="dtab active" data-cache-mode="seed">Live Zero-Copy Seed</button>
+              <button class="dtab" data-cache-mode="multi">Multiple Caches</button>
               <button class="dtab" data-cache-mode="dryrun">Dry-Run Scan</button>
             </div>
             <div class="code-surface" style="margin-top:0;">

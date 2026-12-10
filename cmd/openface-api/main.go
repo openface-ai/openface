@@ -119,7 +119,7 @@ func main() {
 
 func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handler {
 	mux := http.NewServeMux()
-	jobsLimiter := newRateLimiter(15, time.Minute)
+	jobsLimiter := newRateLimiter(5, time.Minute)
 	hbLimiter := newRateLimiter(60, time.Minute)
 	pubLimiter := newRateLimiter(60, time.Minute)
 
@@ -363,7 +363,8 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		if !hbLimiter.allow(clientIP(r, cfg)) {
+		srcIP := clientIP(r, cfg)
+		if !hbLimiter.allow(srcIP) {
 			writeError(w, http.StatusTooManyRequests, "heartbeat rate limit exceeded")
 			return
 		}
@@ -377,7 +378,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeError(w, http.StatusBadRequest, "invalid heartbeat payload")
 			return
 		}
-		updated := store.RecordHeartbeatV2(req.PeerID, req.Region, req.InfoHashes, req.Slices)
+		updated := store.RecordHeartbeatFromSource(req.PeerID, req.Region, srcIP, req.InfoHashes, req.Slices)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":          "recorded",
 			"peer_id":         req.PeerID,
@@ -457,7 +458,8 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				"items": jobs,
 			})
 		case http.MethodPost:
-			if !jobsLimiter.allow(clientIP(r, cfg)) {
+			srcIP := clientIP(r, cfg)
+			if !jobsLimiter.allow(srcIP) {
 				writeError(w, http.StatusTooManyRequests, "archive submission rate limit exceeded; please retry in a minute")
 				return
 			}
@@ -473,7 +475,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				return
 			}
 			repoType, repoID := normalizeHFInput(req.RepoType, req.RepoID, req.RepoURL)
-			job, err := store.SubmitArchiveJob(repoType, repoID, req.Revision, req.SubmittedBy)
+			job, err := store.SubmitArchiveJobFromSource(repoType, repoID, req.Revision, req.SubmittedBy, srcIP)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return

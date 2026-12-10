@@ -685,6 +685,13 @@ function renderContributeCommands() {
     if (state.cacheMode === "dryrun") {
       cacheLbl.textContent = "Preview Discovered Local HF Snapshots";
       cacheEl.textContent = `openface seed-hf-cache --dry-run`;
+    } else if (state.cacheMode === "multi") {
+      cacheLbl.textContent = "One Node Across Multiple HF Cache Folders";
+      cacheEl.textContent =
+`openface seed-hf-cache \\
+  --cache-dir ~/.cache/huggingface/hub \\
+  --cache-dir /mnt/nvme2/hf-cache \\
+  --api ${origin} --seed`;
     } else {
       cacheLbl.textContent = "Zero-Copy Live HF Cache Seeder";
       cacheEl.textContent = `openface seed-hf-cache --api ${origin} --seed`;
