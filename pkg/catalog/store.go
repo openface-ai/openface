@@ -164,14 +164,13 @@ func entrySubsetKey(repoType, repoID, subset string) string {
 	return base + "::" + sub
 }
 
-// SeedFromFile loads curated Noah's Ark entries when the store is empty.
+// SeedFromFile non-destructively merges curated Noah's Ark targets into the store.
+// Already-verified archives (HasTorrentBlob == true) and their live heartbeats are never modified;
+// new frontier targets are added and unindexed placeholders refresh their metadata.
 func (s *Store) SeedFromFile(seedJSONPath string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if len(s.entries) > 0 {
-		return 0, nil
-	}
 	raw, err := os.ReadFile(seedJSONPath)
 	if err != nil {
 		return 0, err
@@ -195,7 +194,35 @@ func (s *Store) SeedFromFile(seedJSONPath string) (int, error) {
 
 	now := time.Now().UTC().Truncate(time.Second)
 	added := 0
+	updated := 0
 	for _, item := range seeds {
+		k := entryKey(item.RepoType, item.RepoID)
+		if existing, exists := s.entries[k]; exists {
+			if existing.HasTorrentBlob {
+				// Never alter cryptographically verified archives, witness signatures, or heartbeats.
+				continue
+			}
+			// Refresh unindexed placeholder metadata (real byte sizes, summaries, tags, tier) when updated.
+			changed := existing.Manifest.TotalSizeBytes != item.TotalSizeBytes ||
+				existing.Manifest.Summary != item.Summary ||
+				existing.Manifest.License != item.License ||
+				existing.Manifest.Tier != item.Tier
+			if changed {
+				existing.Manifest.TotalSizeBytes = item.TotalSizeBytes
+				existing.Manifest.PieceLength = torrentpack.CanonicalPieceLength(item.TotalSizeBytes)
+				existing.Manifest.Summary = item.Summary
+				existing.Manifest.License = item.License
+				existing.Manifest.Tier = item.Tier
+				existing.Manifest.Tags = item.Tags
+				if item.WebSeedBase != "" {
+					existing.Manifest.WebSeeds = []string{item.WebSeedBase}
+				}
+				existing.UpdatedAt = now
+				updated++
+			}
+			continue
+		}
+
 		canonicalName := torrentpack.CanonicalRepoName(item.RepoID, item.Revision)
 		// Deterministic placeholder hashes for pre-indexed Tier-0 entries until a worker runs `openface index-hf`.
 		v1Sum := sha1.Sum([]byte("openface:seed:" + item.RepoType + ":" + item.RepoID + "@" + item.Revision))
@@ -237,7 +264,7 @@ func (s *Store) SeedFromFile(seedJSONPath string) (int, error) {
 			CreatedAt: now,
 		}
 
-		s.entries[entryKey(item.RepoType, item.RepoID)] = &Entry{
+		s.entries[k] = &Entry{
 			Manifest:        m,
 			SeederCount:     item.InitialSeeders,
 			Health:          ClassifyHealth(item.InitialSeeders),
@@ -247,8 +274,10 @@ func (s *Store) SeedFromFile(seedJSONPath string) (int, error) {
 		}
 		added++
 	}
-	if err := s.saveLocked(); err != nil {
-		return 0, err
+	if added > 0 || updated > 0 {
+		if err := s.saveLocked(); err != nil {
+			return 0, err
+		}
 	}
 	return added, nil
 }
@@ -305,12 +334,27 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 	existing, exists := s.entries[k]
 	hasTorrent := len(torrentBytes) > 0
 	if exists {
-		// Preserve existing editorial summary without invalidating Ed25519 attestations.
+		// Preserve existing editorial summary and Tier-0 Noah's Ark status without
+		// invalidating Ed25519 attestations (both Summary and Tier are excluded from CanonicalDigest).
 		if m.Summary == "" {
 			m.Summary = existing.Manifest.Summary
 		}
-		if existing.Manifest.Tier == 0 && len(m.Attestations) == 0 {
+		if existing.Manifest.Tier == 0 && m.Tier > 0 {
 			m.Tier = 0
+		}
+		// Stack unique verified Ed25519 attestations across multiple witnesses signing the exact same archive.
+		if existing.HasTorrentBlob && strings.EqualFold(existing.Manifest.InfoHashV2, m.InfoHashV2) && len(existing.Manifest.Attestations) > 0 {
+			seenKey := make(map[string]bool, len(m.Attestations))
+			for _, att := range m.Attestations {
+				seenKey[strings.ToLower(att.PublicKeyHex)] = true
+			}
+			for _, oldAtt := range existing.Manifest.Attestations {
+				pk := strings.ToLower(oldAtt.PublicKeyHex)
+				if !seenKey[pk] && m.VerifyAttestation(oldAtt) {
+					m.Attestations = append(m.Attestations, oldAtt)
+					seenKey[pk] = true
+				}
+			}
 		}
 		if !hasTorrent {
 			hasTorrent = existing.HasTorrentBlob

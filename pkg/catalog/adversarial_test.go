@@ -174,3 +174,102 @@ func TestAdversarialManifestPoisoningAndQueueQuotas(t *testing.T) {
 		t.Fatal("expected 6th active archive job from same /24 subnet to be rejected")
 	}
 }
+
+func TestTier0PreservationMultiWitnessAndNonDestructiveSeed(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedPath := "../../spec/seed_tier0_noahs_ark.json"
+	added, err := store.SeedFromFile(seedPath)
+	if err != nil {
+		t.Fatalf("SeedFromFile failed: %v", err)
+	}
+	if added < 30 {
+		t.Fatalf("expected >= 30 frontier Noah's Ark entries, got %d", added)
+	}
+	// Spot-check late-2026 frontier lineup is present as Tier 0.
+	for _, repo := range []string{
+		"thinkingmachines/Inkling",
+		"meta-models/Muse-Glimmer-30B",
+		"zai-org/GLM-5.3",
+		"MiniMaxAI/MiniMax-H3",
+		"Qwen/Qwen4-35B-A3B",
+		"google/gemma-4-31B-it",
+		"openai/gpt-oss-120b",
+		"hexgrad/Kokoro-82M",
+	} {
+		e, ok := store.Get("model", repo)
+		if !ok || e.Manifest.Tier != 0 {
+			t.Fatalf("expected %s to be seeded at Tier 0, got ok=%v entry=%+v", repo, ok, e)
+		}
+	}
+
+	// Simulate openface-worker indexing Tier-0 hexgrad/Kokoro-82M with default worker Tier=2
+	// AND an Ed25519 witness attestation: Tier 0 MUST be preserved AND signature MUST remain valid!
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "config.json",
+			Size:    16,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader([]byte(`{"tts":"kokoro"}`))), nil },
+		},
+	}, torrentpack.PackOptions{Name: "hexgrad--Kokoro-82M@abc123def456"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, priv1, _ := manifest.GenerateKeypair()
+	_, priv2, _ := manifest.GenerateKeypair()
+	m1 := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "hexgrad/Kokoro-82M",
+		RepoType:       "model",
+		Revision:       "abc123def456",
+		Tier:           2, // Worker submits Tier=2 by default
+		TotalSizeBytes: pack.TotalBytes,
+		PieceLength:    pack.PieceLength,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+		WebSeeds:       []string{"https://openface.co/ws/model/hexgrad/Kokoro-82M/abc123def456/"},
+	}
+	if err := m1.Sign("worker-1", priv1); err != nil {
+		t.Fatal(err)
+	}
+	e1, err := store.UpsertManifest(m1, pack.TorrentBytes)
+	if err != nil {
+		t.Fatalf("UpsertManifest witness 1 failed: %v", err)
+	}
+	if e1.Manifest.Tier != 0 {
+		t.Fatalf("Tier-0 preservation failed! worker signed manifest demoted Tier 0 to Tier %d", e1.Manifest.Tier)
+	}
+	if e1.VerifiedWitness != 1 || !e1.HasTorrentBlob {
+		t.Fatalf("expected 1 verified witness & HasTorrentBlob=true, got witnesses=%d blob=%v", e1.VerifiedWitness, e1.HasTorrentBlob)
+	}
+
+	// Independent second witness signs the same archive -> multi-witness stacking MUST reach 2!
+	m2 := m1
+	m2.Attestations = nil
+	if err := m2.Sign("worker-2", priv2); err != nil {
+		t.Fatal(err)
+	}
+	e2, err := store.UpsertManifest(m2, pack.TorrentBytes)
+	if err != nil {
+		t.Fatalf("UpsertManifest witness 2 failed: %v", err)
+	}
+	if e2.VerifiedWitness != 2 || e2.Manifest.Tier != 0 {
+		t.Fatalf("expected 2 stacked verified witnesses at Tier 0, got witnesses=%d tier=%d", e2.VerifiedWitness, e2.Manifest.Tier)
+	}
+
+	// Re-running SeedFromFile on an existing store MUST NOT touch verified entries!
+	readded, err := store.SeedFromFile(seedPath)
+	if err != nil {
+		t.Fatalf("second SeedFromFile failed: %v", err)
+	}
+	if readded != 0 {
+		t.Fatalf("expected 0 newly added entries on idempotent SeedFromFile, got %d", readded)
+	}
+	after, _ := store.Get("model", "hexgrad/Kokoro-82M")
+	if !after.HasTorrentBlob || after.VerifiedWitness != 2 || after.Manifest.InfoHashV2 != pack.InfoHashV2 {
+		t.Fatalf("SeedFromFile clobbered verified archive! got %+v", after)
+	}
+}

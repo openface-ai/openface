@@ -168,3 +168,77 @@ func TestSeedExistingLocalZeroCopySymlinkTree(t *testing.T) {
 		t.Fatalf("expected HF snapshot dir untouched with 2 entries, got %d", len(snapEntries))
 	}
 }
+
+func TestSeedExistingLocalPartialFromPretrainedCache(t *testing.T) {
+	// Canonical archive has 3 files: README.md (not downloaded by transformers.from_pretrained),
+	// config.json, and model.safetensors (64 KiB, pieceLen = 16 KiB).
+	readmeBytes := bytes.Repeat([]byte("R"), 5000)
+	cfgBytes := []byte(`{"model_type":"qwen4"}`)
+	weightBytes := bytes.Repeat([]byte("W"), 64*1024)
+
+	canonicalPack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{RelPath: "README.md", Size: int64(len(readmeBytes)), Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(readmeBytes)), nil }},
+		{RelPath: "config.json", Size: int64(len(cfgBytes)), Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(cfgBytes)), nil }},
+		{RelPath: "model.safetensors", Size: int64(len(weightBytes)), Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(weightBytes)), nil }},
+	}, torrentpack.PackOptions{
+		Name:        torrentpack.CanonicalRepoName("Qwen/PartialTest", "abc123def456"),
+		PieceLength: 16 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("PackStream failed: %v", err)
+	}
+
+	gotName, err := TorrentName(canonicalPack.TorrentBytes)
+	if err != nil || gotName != canonicalPack.Name {
+		t.Fatalf("TorrentName got %q err=%v, want %q", gotName, err, canonicalPack.Name)
+	}
+
+	// Simulate partial from_pretrained() local HF cache (ONLY config.json + model.safetensors, NO README.md!).
+	hfCache := t.TempDir()
+	localCfg := filepath.Join(hfCache, "config.json")
+	localWeights := filepath.Join(hfCache, "model.safetensors")
+	_ = os.WriteFile(localCfg, cfgBytes, 0o644)
+	_ = os.WriteFile(localWeights, weightBytes, 0o644)
+
+	seedRoot := t.TempDir()
+	repoRoot := filepath.Join(seedRoot, gotName)
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(localCfg, filepath.Join(repoRoot, "config.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(localWeights, filepath.Join(repoRoot, "model.safetensors")); err != nil {
+		t.Fatal(err)
+	}
+
+	tc := torrent.NewDefaultClientConfig()
+	tc.DataDir = seedRoot
+	tc.DefaultStorage = storage.NewFile(seedRoot)
+	tc.Seed = true
+	tc.NoDHT = true
+	tc.DisableTCP = true
+	tc.DisableUTP = true
+	tc.NoDefaultPortForwarding = true
+	cl, err := torrent.NewClient(tc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{client: cl, dataDir: seedRoot}
+	defer eng.Close()
+
+	tor, err := eng.SeedExistingLocal(canonicalPack.TorrentBytes)
+	if err != nil {
+		t.Fatalf("SeedExistingLocal on partial from_pretrained cache failed: %v", err)
+	}
+	// Because BEP-47/BEP-52 aligns every file to a piece boundary, 100% of config.json + model.safetensors
+	// MUST verify as complete and seedable even though README.md is absent!
+	wantMinCompleted := int64(len(cfgBytes) + len(weightBytes))
+	if tor.BytesCompleted() < wantMinCompleted {
+		t.Fatalf("expected >= %d verified seedable bytes for partial cache, got %d / %d",
+			wantMinCompleted, tor.BytesCompleted(), tor.Length())
+	}
+	if tor.BytesCompleted() >= tor.Length() {
+		t.Fatalf("expected README.md to remain incomplete, got full %d / %d", tor.BytesCompleted(), tor.Length())
+	}
+}

@@ -66,7 +66,7 @@ openface seed-hf-cache \
 openface seed-hf-cache --dry-run
 ```
 
-Dereferences existing Hugging Face blobs through a lightweight symlink tree without copying weights or mutating `~/.cache/huggingface/hub/`, verifies HF content-addressed LFS blob SHA-256 digests to automatically reject corrupted/partial caches, joins matching `openface.co` swarms, and sends live Swarm Health heartbeats.
+Dereferences existing Hugging Face blobs through a lightweight symlink tree without copying weights or mutating `~/.cache/huggingface/hub/`, verifies HF content-addressed LFS blob SHA-256 digests to reject corrupted caches, matches both full `snapshot_download` and partial `from_pretrained()` caches per-file against canonical BEP-47/BEP-52 swarms, automatically submits healthy unindexed repos to the witness queue (`--auto-submit`), and promotes them into live seeding as soon as witness indexing finishes.
 
 ---
 

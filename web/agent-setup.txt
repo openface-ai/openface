@@ -154,8 +154,10 @@ Ideal when `~/.cache/huggingface/hub/` already contains downloaded models!
 3. Start live zero-copy seeding directly from one or more Hugging Face caches
    (creates lightweight symlinks in ~/openface-cache-torrents/seed-links — 0
    extra weight bytes copied, never mutates ~/.cache/huggingface/hub, verifies
-   HF LFS blob SHA-256 integrity, refuses to seed corrupted/partial snapshots,
-   and sends live heartbeats to https://openface.co):
+   HF LFS blob SHA-256 integrity, rejects corrupted caches, matches both full
+   and partial `from_pretrained()` caches against canonical BEP-47/BEP-52
+   swarms, auto-submits healthy unindexed repos to the witness queue, and
+   auto-joins newly indexed swarms with live heartbeats to https://openface.co):
      openface seed-hf-cache --api https://openface.co --out ~/openface-cache-torrents --seed
 
    Have multiple HF cache folders across drives? Pass `--cache-dir` repeatedly

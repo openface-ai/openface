@@ -74,6 +74,23 @@ func (e *Engine) Close() {
 	}
 }
 
+// TorrentName parses a raw .torrent blob and returns its validated single-segment root directory name.
+func TorrentName(raw []byte) (string, error) {
+	mi, err := metainfo.Load(bytes.NewReader(raw))
+	if err != nil {
+		return "", fmt.Errorf("p2p: load metainfo: %w", err)
+	}
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		return "", fmt.Errorf("p2p: unmarshal info: %w", err)
+	}
+	name := strings.TrimSpace(info.Name)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return "", fmt.Errorf("p2p: unsafe torrent root name %q", info.Name)
+	}
+	return name, nil
+}
+
 // AddTorrentBytes loads a canonical .torrent blob immediately (zero magnet metadata delay).
 func (e *Engine) AddTorrentBytes(raw []byte) (*torrent.Torrent, error) {
 	mi, err := metainfo.Load(bytes.NewReader(raw))
