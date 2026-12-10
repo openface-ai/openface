@@ -6,8 +6,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -122,6 +124,8 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	jobsLimiter := newRateLimiter(5, time.Minute)
 	hbLimiter := newRateLimiter(60, time.Minute)
 	pubLimiter := newRateLimiter(60, time.Minute)
+	snapshotLimiter := newRateLimiter(30, time.Minute)
+	torrentLimiter := newRateLimiter(180, time.Minute)
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -141,6 +145,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	})
 
 	mux.HandleFunc("/api/v1/stats", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=10")
 		writeJSON(w, http.StatusOK, store.Stats())
 	})
 
@@ -209,6 +214,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				Limit:    limit,
 				Offset:   offset,
 			})
+			w.Header().Set("Cache-Control", "public, max-age=10")
 			writeJSON(w, http.StatusOK, pageRes)
 
 		case http.MethodPost:
@@ -334,6 +340,10 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	})
 
 	mux.HandleFunc("/api/v1/torrents/", func(w http.ResponseWriter, r *http.Request) {
+		if !torrentLimiter.allow(clientIP(r, cfg)) {
+			writeError(w, http.StatusTooManyRequests, "torrent download rate limit exceeded")
+			return
+		}
 		name := strings.TrimPrefix(r.URL.Path, "/api/v1/torrents/")
 		hash := strings.ToLower(strings.TrimSuffix(name, ".torrent"))
 		if !isHex64(hash) {
@@ -347,8 +357,12 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		}
 		w.Header().Set("Content-Type", "application/x-bittorrent")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.torrent"`, hash))
+		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+		w.Header().Set("ETag", fmt.Sprintf(`"%s"`, hash))
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(data)
+		}
 	})
 
 	mux.HandleFunc("/api/v1/swarm/endangered", func(w http.ResponseWriter, r *http.Request) {
@@ -501,6 +515,10 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	})
 
 	mux.HandleFunc("/api/v1/snapshot/catalog.jsonl", func(w http.ResponseWriter, r *http.Request) {
+		if !snapshotLimiter.allow(clientIP(r, cfg)) {
+			writeError(w, http.StatusTooManyRequests, "snapshot export rate limit exceeded; retry shortly")
+			return
+		}
 		data, err := store.ExportSnapshotJSONL()
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -508,8 +526,11 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		}
 		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename="openface-catalog-snapshot.jsonl"`)
+		w.Header().Set("Cache-Control", "public, max-age=60")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(data)
+		}
 	})
 
 	if webDir != "" {
@@ -780,8 +801,19 @@ func serveStaticBuffered(webDir string) http.Handler {
 		default:
 			w.Header().Set("Content-Type", http.DetectContentType(data))
 		}
+		sum := sha256.Sum256(data)
+		etag := `W/"` + hex.EncodeToString(sum[:8]) + `"`
+		w.Header().Set("ETag", etag)
+		if strings.ToLower(filepath.Ext(target)) == ".html" {
+			w.Header().Set("Cache-Control", "no-cache")
+		} else {
+			w.Header().Set("Cache-Control", "public, max-age=300")
+		}
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
 		if r.Method != http.MethodHead {
 			_, _ = w.Write(data)

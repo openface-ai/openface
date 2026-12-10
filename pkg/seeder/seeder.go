@@ -773,7 +773,16 @@ func (d *Daemon) loadState() {
 		d.adopted[ih] = it
 		d.usedBytes += it.SizeBytes
 		if d.p2pEngine != nil {
-			tBytes, _ := os.ReadFile(filepath.Join(d.cfg.DataDir, "torrents", ih+".torrent"))
+			tPath := filepath.Join(d.cfg.DataDir, "torrents", ih+".torrent")
+			tBytes, _ := os.ReadFile(tPath)
+			if len(tBytes) > 0 {
+				if v1, v2, err := torrentpack.VerifyTorrentInfoHashes(tBytes); err != nil || !strings.EqualFold(v2, ih) ||
+					(it.InfoHashV1 != "" && !strings.EqualFold(v1, it.InfoHashV1)) {
+					log.Printf("[openface-seeder] discarding corrupted cached torrent %s on startup; will refetch", tPath)
+					_ = os.Remove(tPath)
+					tBytes = nil
+				}
+			}
 			if len(tBytes) > 0 || it.MagnetURI != "" {
 				var allowed map[string]bool
 				if !it.Full && len(it.SliceFiles) > 0 {

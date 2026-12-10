@@ -58,7 +58,7 @@ func NewServer(catalogAPI, cacheDir string, store *catalog.Store) (*Server, erro
 		CacheDir:    cacheDir,
 		UpstreamHF:  "https://huggingface.co",
 		Concurrency: fastfetch.DefaultConcurrency,
-		HTTPClient:  &http.Client{Timeout: 0},
+		HTTPClient:  &http.Client{Timeout: 0, CheckRedirect: fastfetch.SafeCheckRedirect},
 		LocalStore:  store,
 	}, nil
 }

@@ -68,6 +68,27 @@ type probeInfo struct {
 	latency       time.Duration
 }
 
+// SafeCheckRedirect enforces redirect bounds, blocks non-HTTP(S) schemes and cloud metadata/link-local
+// IPs, and strips Authorization headers whenever a redirect leaves huggingface.co.
+func SafeCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("fastfetch: stopped after 10 redirects")
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("fastfetch: blocked redirect to unsupported scheme %q", req.URL.Scheme)
+	}
+	if ip := net.ParseIP(req.URL.Hostname()); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+		return fmt.Errorf("fastfetch: blocked redirect to link-local/metadata IP %s", ip)
+	}
+	// Never carry HF_TOKEN across redirects to non-HuggingFace hosts.
+	host := strings.ToLower(req.URL.Hostname())
+	if host != "huggingface.co" && !strings.HasSuffix(host, ".huggingface.co") {
+		req.Header.Del("Authorization")
+	}
+	return nil
+}
+
 // Download fetches a file from one or more WebSeed URLs using parallel byte-range requests
 // when supported, verifies SHA-256 integrity, and atomically commits to DestPath.
 func Download(ctx context.Context, opts Options) (*Result, error) {
@@ -89,32 +110,20 @@ func Download(ctx context.Context, opts Options) (*Result, error) {
 	client := opts.HTTPClient
 	if client == nil {
 		transport := &http.Transport{
-			MaxIdleConns:        opts.Concurrency * 2,
-			MaxIdleConnsPerHost: opts.Concurrency * 2,
-			IdleConnTimeout:     60 * time.Second,
+			MaxIdleConns:          opts.Concurrency * 2,
+			MaxIdleConnsPerHost:   opts.Concurrency * 2,
+			IdleConnTimeout:       60 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
 		}
 		client = &http.Client{
-			Transport: transport,
-			Timeout:   0,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 10 {
-					return errors.New("fastfetch: stopped after 10 redirects")
-				}
-				scheme := strings.ToLower(req.URL.Scheme)
-				if scheme != "http" && scheme != "https" {
-					return fmt.Errorf("fastfetch: blocked redirect to unsupported scheme %q", req.URL.Scheme)
-				}
-				if ip := net.ParseIP(req.URL.Hostname()); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
-					return fmt.Errorf("fastfetch: blocked redirect to link-local/metadata IP %s", ip)
-				}
-				// Never carry HF_TOKEN across redirects to non-HuggingFace hosts.
-				host := strings.ToLower(req.URL.Hostname())
-				if host != "huggingface.co" && !strings.HasSuffix(host, ".huggingface.co") {
-					req.Header.Del("Authorization")
-				}
-				return nil
-			},
+			Transport:     transport,
+			Timeout:       0,
+			CheckRedirect: SafeCheckRedirect,
 		}
+	} else if client.CheckRedirect == nil {
+		cp := *client
+		cp.CheckRedirect = SafeCheckRedirect
+		client = &cp
 	}
 
 	if err := os.MkdirAll(filepath.Dir(opts.DestPath), 0o755); err != nil {

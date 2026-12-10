@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	DefaultMaxWorkerRepoBytes int64 = 250_000_000_000 // 250 GB safety cap against multi-TB queue DoS
-	DefaultMaxWorkerFiles     int   = 25_000          // Cap file count per queued repo against tiny-file flood DoS
+	DefaultMaxWorkerRepoBytes int64         = 250_000_000_000  // 250 GB safety cap against multi-TB queue DoS
+	DefaultMaxWorkerFiles     int           = 25_000           // Cap file count per queued repo against tiny-file flood DoS
+	DefaultMaxJobDuration     time.Duration = 90 * time.Minute // Hard per-job timeout so stalled streams never wedge the queue
 )
 
 // Config controls a distributed OpenFace streaming indexer worker.
@@ -35,7 +36,8 @@ type Config struct {
 	WitnessID      string
 	SignKey        ed25519.PrivateKey
 	PollInterval   time.Duration
-	MaxRepoBytes   int64 // Safety cap per queued repo (0 defaults to DefaultMaxWorkerRepoBytes; <0 = unlimited)
+	MaxRepoBytes   int64         // Safety cap per queued repo (0 defaults to DefaultMaxWorkerRepoBytes; <0 = unlimited)
+	MaxJobDuration time.Duration // Per-job deadline (0 defaults to DefaultMaxJobDuration)
 }
 
 // Worker claims archival jobs and executes zero-disk streaming indexing.
@@ -70,6 +72,9 @@ func New(cfg Config) *Worker {
 	}
 	if cfg.MaxRepoBytes == 0 {
 		cfg.MaxRepoBytes = DefaultMaxWorkerRepoBytes
+	}
+	if cfg.MaxJobDuration <= 0 {
+		cfg.MaxJobDuration = DefaultMaxJobDuration
 	}
 	return &Worker{
 		cfg:        cfg,
@@ -113,7 +118,10 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
-	res, indexErr := w.hf.StreamIndexRepo(ctx, hfclient.IndexOptions{
+	jobCtx, cancelJob := context.WithTimeout(ctx, w.cfg.MaxJobDuration)
+	defer cancelJob()
+
+	res, indexErr := w.hf.StreamIndexRepo(jobCtx, hfclient.IndexOptions{
 		RepoType:       job.RepoType,
 		RepoID:         job.RepoID,
 		Revision:       job.Revision,

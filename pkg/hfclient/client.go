@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -33,9 +34,15 @@ func NewClient(token string) *Client {
 		Token:   token,
 		HTTPClient: &http.Client{
 			Transport: &http.Transport{
-				MaxIdleConns:        32,
-				MaxIdleConnsPerHost: 24,
-				IdleConnTimeout:     60 * time.Second,
+				DialContext: (&net.Dialer{
+					Timeout:   15 * time.Second,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				TLSHandshakeTimeout:   15 * time.Second,
+				ResponseHeaderTimeout: 30 * time.Second,
+				MaxIdleConns:          32,
+				MaxIdleConnsPerHost:   24,
+				IdleConnTimeout:       60 * time.Second,
 			},
 			Timeout: 0, // Streaming multi-GB model files must not hit a short global client timeout.
 		},
