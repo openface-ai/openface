@@ -9,6 +9,7 @@ package seeder
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -132,12 +133,11 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 	if cfg.MinHoldDuration == 0 {
 		cfg.MinHoldDuration = DefaultMinHoldDuration
 	}
-	if cfg.PeerID == "" {
-		host, _ := os.Hostname()
-		cfg.PeerID = fmt.Sprintf("openface-node-%s", host)
-	}
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, err
+	}
+	if cfg.PeerID == "" {
+		cfg.PeerID = loadOrCreatePeerID(cfg.DataDir)
 	}
 	if cfg.WatchDir != "" {
 		if err := os.MkdirAll(cfg.WatchDir, 0o755); err != nil {
@@ -831,4 +831,25 @@ func safeRemoveUnder(rootDir, targetName string) {
 		return
 	}
 	_ = os.RemoveAll(candidate)
+}
+
+// loadOrCreatePeerID persists a stable node identity inside DataDir so container upgrades
+// or restarts never temporarily double-count the same machine in swarm heartbeats.
+func loadOrCreatePeerID(dataDir string) string {
+	idPath := filepath.Join(dataDir, "peer_id")
+	if raw, err := os.ReadFile(idPath); err == nil {
+		if id := strings.TrimSpace(string(raw)); id != "" && len(id) <= 128 {
+			return id
+		}
+	}
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		id := "openface-node-" + hex.EncodeToString(b[:])
+		_ = os.WriteFile(idPath, []byte(id+"\n"), 0o644)
+		return id
+	}
+	host, _ := os.Hostname()
+	id := fmt.Sprintf("openface-node-%s", host)
+	_ = os.WriteFile(idPath, []byte(id+"\n"), 0o644)
+	return id
 }

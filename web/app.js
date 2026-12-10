@@ -477,7 +477,7 @@ function openAssetDrawer(entry) {
 
   const subsetFlag = m.subset ? ` --subset ${m.subset}` : "";
   const pullCmd = `openface pull --type ${m.repo_type} --repo ${m.repo_id}${subsetFlag} --catalog ${origin}`;
-  const hfCmd = `openface serve --addr 127.0.0.1:8081 --catalog ${origin}\nexport HF_ENDPOINT=http://127.0.0.1:8081`;
+  const hfCmd = `# 1. Start local P2P + WebSeed proxy on your machine\nopenface serve --addr localhost:8081 --catalog ${origin}\n# 2. Point transformers / vllm / diffusers at your local proxy\nexport HF_ENDPOINT=http://localhost:8081`;
   const isMultiTB = (m.total_size_bytes || 0) > 250e9;
   const indexCmd = isMultiTB
     ? `openface index-hf --type ${m.repo_type} --repo ${m.repo_id} --tier ${m.tier} --max-archive-size 250GB --publish ${origin}`

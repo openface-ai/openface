@@ -33,6 +33,7 @@ services:
       - openface-watch:/data/watch
     environment:
       - OPENFACE_API=http://openface-api:8080
+      - OPENFACE_PEER_ID=${OPENFACE_PEER_ID:-openface-genesis-seeder}
       - STORAGE_BUDGET=${STORAGE_BUDGET:-500GB}
       - STRATEGY=${STRATEGY:-endangered-first}
       - ENABLE_P2P=true

@@ -68,15 +68,16 @@
               <kbd class="search-kbd">/</kbd>
             </div>
 
-            <!-- Compact 1-Line Drop-In Command -->
+            <!-- Compact 1-Line Quickstart Command -->
             <div class="quick-cmd-bar">
               <div class="quick-cmd-tabs">
-                <button class="qtab active" data-qcmd="export HF_ENDPOINT=http://127.0.0.1:8081 && openface serve">HF_ENDPOINT</button>
+                <button class="qtab active" data-qcmd="curl -fsSL https://openface.co/install.sh | sh">Install CLI</button>
                 <button class="qtab" data-qcmd="openface pull Qwen/Qwen3-0.6B-FP8">CLI Pull</button>
-                <button class="qtab" data-qcmd="openface seed-hf-cache --publish https://openface.co">Seed HF Cache</button>
+                <button class="qtab" data-qcmd="openface serve --addr localhost:8081  # then: export HF_ENDPOINT=http://localhost:8081">Local HF Proxy</button>
+                <button class="qtab" data-qcmd="openface seed-hf-cache --out ./openface-torrents">Seed HF Cache</button>
               </div>
               <div class="quick-cmd-line">
-                <code id="quick-cmd-text">export HF_ENDPOINT=http://127.0.0.1:8081 && openface serve</code>
+                <code id="quick-cmd-text">curl -fsSL https://openface.co/install.sh | sh</code>
                 <button class="copy-chip" id="copy-quick-cmd" aria-label="Copy command">Copy</button>
               </div>
             </div>
@@ -456,7 +457,7 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
                 <span>CLI Command</span>
                 <button class="copy-chip" id="copy-cache-cmd">Copy</button>
               </div>
-              <pre id="cache-cmd">openface seed-hf-cache --out ./openface-torrents --publish https://openface.co</pre>
+              <pre id="cache-cmd">openface seed-hf-cache --out ./openface-torrents</pre>
             </div>
           </div>
 
