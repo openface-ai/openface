@@ -47,10 +47,11 @@ type Daemon struct {
 }
 
 type adoptedRepo struct {
-	RepoID     string `json:"repo_id"`
-	RepoType   string `json:"repo_type"`
-	InfoHashV2 string `json:"infohash_v2"`
-	SizeBytes  int64  `json:"size_bytes"`
+	RepoID     string    `json:"repo_id"`
+	RepoType   string    `json:"repo_type"`
+	InfoHashV2 string    `json:"infohash_v2"`
+	MagnetURI  string    `json:"magnet_uri,omitempty"`
+	SizeBytes  int64     `json:"size_bytes"`
 	AdoptedAt  time.Time `json:"adopted_at"`
 }
 
@@ -174,7 +175,11 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 
 	newlyAdopted := 0
 	for _, entry := range entries {
-		ih := entry.Manifest.InfoHashV2
+		ih := strings.TrimSpace(entry.Manifest.InfoHashV2)
+		if ih == "" || !entry.HasTorrentBlob {
+			// Skip unindexed catalog targets so we never burn storage budget on entries without a verified .torrent.
+			continue
+		}
 		if _, already := d.adopted[ih]; already {
 			continue
 		}
@@ -200,6 +205,7 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 			RepoID:     entry.Manifest.RepoID,
 			RepoType:   entry.Manifest.RepoType,
 			InfoHashV2: ih,
+			MagnetURI:  entry.Manifest.MagnetURI,
 			SizeBytes:  sz,
 			AdoptedAt:  time.Now().UTC(),
 		}
@@ -279,7 +285,14 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry) error {
 			}
 		}
 	}
-	if len(tBytes) > 0 && d.cfg.WatchDir != "" {
+	if len(tBytes) == 0 {
+		return fmt.Errorf("failed to download .torrent blob for %s (%s)", entry.Manifest.RepoID, entry.Manifest.InfoHashV2)
+	}
+	torrentDir := filepath.Join(d.cfg.DataDir, "torrents")
+	if err := os.MkdirAll(torrentDir, 0o755); err == nil {
+		_ = os.WriteFile(filepath.Join(torrentDir, entry.Manifest.InfoHashV2+".torrent"), tBytes, 0o644)
+	}
+	if d.cfg.WatchDir != "" {
 		_ = os.WriteFile(filepath.Join(d.cfg.WatchDir, safeName+".torrent"), tBytes, 0o644)
 	}
 	if d.p2pEngine != nil {
@@ -332,9 +345,26 @@ func (d *Daemon) loadState() {
 	if err := json.Unmarshal(raw, &items); err != nil {
 		return
 	}
+	dropped := false
 	for _, it := range items {
-		d.adopted[it.InfoHashV2] = it
+		ih := strings.TrimSpace(it.InfoHashV2)
+		if ih == "" {
+			dropped = true
+			continue
+		}
+		d.adopted[ih] = it
 		d.usedBytes += it.SizeBytes
+		if d.p2pEngine != nil {
+			tBytes, _ := os.ReadFile(filepath.Join(d.cfg.DataDir, "torrents", ih+".torrent"))
+			if len(tBytes) > 0 || it.MagnetURI != "" {
+				if _, err := d.p2pEngine.SeedArchive(tBytes, it.MagnetURI); err != nil {
+					log.Printf("[openface-seeder] restore p2p warning for %s: %v", it.RepoID, err)
+				}
+			}
+		}
+	}
+	if dropped {
+		d.saveState()
 	}
 }
 

@@ -405,8 +405,15 @@ func (s *Store) RecordHeartbeat(peerID, region string, infoHashes []string) int 
 
 	known := make(map[string]*Entry, len(s.entries))
 	for _, e := range s.entries {
-		if e.Manifest.InfoHashV2 != "" {
+		if e.HasTorrentBlob && e.Manifest.InfoHashV2 != "" {
 			known[strings.ToLower(e.Manifest.InfoHashV2)] = e
+		} else if !e.HasTorrentBlob && e.SeederCount != 0 {
+			// Ensure unindexed placeholder targets never report synthetic seeder counts.
+			e.SeederCount = 0
+			e.Health = ClassifyHealth(0)
+			if e.Manifest.InfoHashV2 != "" {
+				delete(s.heartbeats, strings.ToLower(e.Manifest.InfoHashV2))
+			}
 		}
 	}
 

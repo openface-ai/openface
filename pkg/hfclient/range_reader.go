@@ -5,13 +5,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	prefetchChunkSize = 4 * 1024 * 1024 // 4 MiB per parallel range slot
-	prefetchWorkers   = 12              // 12 * 4 MiB = 48 MiB bounded RAM
+	prefetchChunkSize = 8 * 1024 * 1024 // 8 MiB per parallel range slot (halves HTTP request count)
+	prefetchWorkers   = 8               // 8 * 8 MiB = 64 MiB bounded RAM
 	prefetchThreshold = 8 * 1024 * 1024 // Use parallel prefetch for files >= 8 MiB
 )
 
@@ -23,11 +26,14 @@ type chunkSlot struct {
 
 // parallelRangeReader streams a remote HTTP file sequentially while prefetching
 // upcoming byte ranges across N concurrent HTTP Range requests in bounded RAM (zero disk).
+// It resolves HTTP 302 CDN redirects (e.g. Hugging Face -> Xet/LFS presigned CDN) once per file
+// so multi-GB shards never hammer the origin resolve endpoint or trip 429 rate limits.
 type parallelRangeReader struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	client     *http.Client
-	url        string
+	origURL    string
+	origHost   string
 	token      string
 	totalSize  int64
 	chunkSize  int64
@@ -39,6 +45,10 @@ type parallelRangeReader struct {
 	startedAt  time.Time
 	lastReport time.Time
 	onProgress func(done, total int64, bytesPerSec float64)
+
+	resolveMu   sync.Mutex
+	resolvedURL string
+	resolvedAt  time.Time
 
 	mu        sync.Mutex
 	slots     map[int]*chunkSlot
@@ -67,12 +77,18 @@ func newParallelRangeReader(
 		workers = numChunks
 	}
 
+	origHost := ""
+	if u, err := url.Parse(fileURL); err == nil {
+		origHost = strings.ToLower(u.Host)
+	}
+
 	cctx, cancel := context.WithCancel(ctx)
 	r := &parallelRangeReader{
 		ctx:        cctx,
 		cancel:     cancel,
 		client:     client,
-		url:        fileURL,
+		origURL:    fileURL,
+		origHost:   origHost,
 		token:      token,
 		totalSize:  totalSize,
 		chunkSize:  chunkSize,
@@ -84,6 +100,15 @@ func newParallelRangeReader(
 		dispatchQ:  make(chan int, workers*2),
 	}
 
+	// Resolve presigned CDN URL once upfront (best effort; falls back to origURL).
+	if resolved, err := r.resolveDirectURL(cctx); err == nil && resolved != "" {
+		r.resolvedURL = resolved
+		r.resolvedAt = time.Now()
+	} else {
+		r.resolvedURL = fileURL
+		r.resolvedAt = time.Now()
+	}
+
 	for w := 0; w < workers; w++ {
 		r.wg.Add(1)
 		go r.workerLoop()
@@ -92,6 +117,109 @@ func newParallelRangeReader(
 	// Prime the bounded prefetch window [0 .. workers-1]
 	r.scheduleAhead(0, workers)
 	return r
+}
+
+// resolveDirectURL follows up to 5 HTTP redirects using a 1-byte GET Range probe so
+// presigned GET CDN URLs (e.g. Xet/LFS S3/CloudFront) are discovered once per file.
+func (r *parallelRangeReader) resolveDirectURL(ctx context.Context) (string, error) {
+	noRedirectClient := &http.Client{
+		Transport: r.client.Transport,
+		Timeout:   30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	cur := r.origURL
+	for hop := 0; hop < 5; hop++ {
+		var resp *http.Response
+		var err error
+		for attempt := 0; attempt < 5; attempt++ {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, cur, nil)
+			if reqErr != nil {
+				return "", reqErr
+			}
+			req.Header.Set("Range", "bytes=0-0")
+			req.Header.Set("User-Agent", "openface-indexer/1.0 (+https://openface.co)")
+			if r.token != "" && strings.ToLower(req.URL.Host) == r.origHost {
+				req.Header.Set("Authorization", "Bearer "+r.token)
+			}
+			resp, err = noRedirectClient.Do(req)
+			if err != nil {
+				if err := sleepWithContext(ctx, backoffDelay(attempt, "")); err != nil {
+					return "", err
+				}
+				continue
+			}
+			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+				ra := resp.Header.Get("Retry-After")
+				resp.Body.Close()
+				if err := sleepWithContext(ctx, backoffDelay(attempt, ra)); err != nil {
+					return "", err
+				}
+				resp = nil
+				continue
+			}
+			break
+		}
+		if err != nil || resp == nil {
+			return "", fmt.Errorf("resolve direct URL failed: %v", err)
+		}
+
+		loc := resp.Header.Get("Location")
+		status := resp.StatusCode
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+
+		if status == http.StatusMovedPermanently || status == http.StatusFound ||
+			status == http.StatusSeeOther || status == http.StatusTemporaryRedirect ||
+			status == http.StatusPermanentRedirect {
+			if loc == "" {
+				return cur, nil
+			}
+			base, err := url.Parse(cur)
+			if err != nil {
+				return cur, nil
+			}
+			nextURL, err := base.Parse(loc)
+			if err != nil {
+				return cur, nil
+			}
+			cur = nextURL.String()
+			continue
+		}
+		if status == http.StatusPartialContent || status == http.StatusOK {
+			return cur, nil
+		}
+		return "", fmt.Errorf("probe HTTP %d for %s", status, cur)
+	}
+	return cur, nil
+}
+
+func (r *parallelRangeReader) currentURL() (string, time.Time) {
+	r.resolveMu.Lock()
+	defer r.resolveMu.Unlock()
+	return r.resolvedURL, r.resolvedAt
+}
+
+func (r *parallelRangeReader) refreshURL(failedAt time.Time) string {
+	r.resolveMu.Lock()
+	defer r.resolveMu.Unlock()
+	// If another goroutine already refreshed after failedAt, reuse the fresh URL.
+	if r.resolvedAt.After(failedAt) {
+		return r.resolvedURL
+	}
+	if fresh, err := r.resolveDirectURL(r.ctx); err == nil && fresh != "" {
+		r.resolvedURL = fresh
+		r.resolvedAt = time.Now()
+		return r.resolvedURL
+	}
+	r.resolvedURL = r.origURL
+	r.resolvedAt = time.Now()
+	return r.resolvedURL
 }
 
 func (r *parallelRangeReader) scheduleAhead(fromIdx, count int) {
@@ -140,29 +268,50 @@ func (r *parallelRangeReader) workerLoop() {
 func (r *parallelRangeReader) fetchRange(start, end int64) ([]byte, error) {
 	want := int(end - start + 1)
 	var lastErr error
-	for attempt := 0; attempt < 4; attempt++ {
+	for attempt := 0; attempt < 6; attempt++ {
 		if r.ctx.Err() != nil {
 			return nil, r.ctx.Err()
 		}
-		req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, r.url, nil)
+		targetURL, resolvedAt := r.currentURL()
+		req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, targetURL, nil)
 		if err != nil {
 			return nil, err
 		}
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 		req.Header.Set("User-Agent", "openface-indexer/1.0 (+https://openface.co)")
-		if r.token != "" {
+		if r.token != "" && strings.ToLower(req.URL.Host) == r.origHost {
 			req.Header.Set("Authorization", "Bearer "+r.token)
 		}
 		resp, err := r.client.Do(req)
 		if err != nil {
 			lastErr = err
-			time.Sleep(time.Duration(200*(attempt+1)) * time.Millisecond)
+			if sErr := sleepWithContext(r.ctx, backoffDelay(attempt, "")); sErr != nil {
+				return nil, sErr
+			}
+			continue
+		}
+		// Presigned CDN URL expired mid-stream -> re-resolve once and retry immediately!
+		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && targetURL != r.origURL {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("HTTP %d for range %d-%d", resp.StatusCode, start, end)
+			r.refreshURL(resolvedAt)
+			continue
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			ra := resp.Header.Get("Retry-After")
+			resp.Body.Close()
+			lastErr = fmt.Errorf("HTTP %d for range %d-%d", resp.StatusCode, start, end)
+			if sErr := sleepWithContext(r.ctx, backoffDelay(attempt, ra)); sErr != nil {
+				return nil, sErr
+			}
 			continue
 		}
 		if resp.StatusCode != http.StatusPartialContent && !(start == 0 && resp.StatusCode == http.StatusOK) {
 			resp.Body.Close()
 			lastErr = fmt.Errorf("HTTP %d for range %d-%d", resp.StatusCode, start, end)
-			time.Sleep(time.Duration(200*(attempt+1)) * time.Millisecond)
+			if sErr := sleepWithContext(r.ctx, backoffDelay(attempt, "")); sErr != nil {
+				return nil, sErr
+			}
 			continue
 		}
 		buf := make([]byte, want)
@@ -172,7 +321,9 @@ func (r *parallelRangeReader) fetchRange(start, end int64) ([]byte, error) {
 			return buf, nil
 		}
 		lastErr = readErr
-		time.Sleep(time.Duration(200*(attempt+1)) * time.Millisecond)
+		if sErr := sleepWithContext(r.ctx, backoffDelay(attempt, "")); sErr != nil {
+			return nil, sErr
+		}
 	}
 	return nil, lastErr
 }
@@ -231,4 +382,31 @@ func (r *parallelRangeReader) Close() error {
 	close(r.dispatchQ)
 	r.wg.Wait()
 	return nil
+}
+
+func backoffDelay(attempt int, retryAfter string) time.Duration {
+	if s := strings.TrimSpace(retryAfter); s != "" {
+		if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
+			if secs > 60 {
+				secs = 60
+			}
+			return time.Duration(secs) * time.Second
+		}
+	}
+	d := time.Second << uint(attempt+1) // 2s, 4s, 8s, 16s, 32s
+	if d > 30*time.Second {
+		d = 30 * time.Second
+	}
+	return d
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }

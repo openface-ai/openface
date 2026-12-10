@@ -71,13 +71,7 @@ func (c *Client) FetchRepoMeta(ctx context.Context, repoType, repoID string) (*R
 		prefix = "datasets"
 	}
 	u := fmt.Sprintf("%s/api/%s/%s", strings.TrimRight(c.BaseURL, "/"), prefix, repoID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	c.attachHeaders(req)
-
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := c.doWithRetry(ctx, u)
 	if err != nil {
 		return nil, err
 	}
@@ -104,13 +98,7 @@ func (c *Client) FetchRepoTree(ctx context.Context, repoType, repoID, revision s
 	}
 	u := fmt.Sprintf("%s/api/%s/%s/tree/%s?recursive=true",
 		strings.TrimRight(c.BaseURL, "/"), prefix, repoID, url.PathEscape(revision))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	c.attachHeaders(req)
-
-	resp, err := c.HTTPClient.Do(req)
+	resp, err := c.doWithRetry(ctx, u)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +217,8 @@ func (c *Client) StreamIndexRepo(ctx context.Context, opts IndexOptions) (*Index
 				if opts.OnFileStart != nil {
 					opts.OnFileStart(entry.Path, sz, idx, len(entries))
 				}
-				// For large shards (>= 8 MiB), use 12x parallel ordered RAM range prefetching (zero disk, ~10-16x faster!).
+				// For large shards (>= 8 MiB), use parallel ordered RAM range prefetching
+				// against the resolved CDN URL (zero disk, 1 origin redirect per file).
 				if sz >= prefetchThreshold {
 					return newParallelRangeReader(ctx, c.HTTPClient, fileURL, c.Token, sz, prefetchWorkers, prefetchChunkSize, func(done, total int64, bps float64) {
 						if opts.OnFileProgress != nil {
@@ -237,12 +226,7 @@ func (c *Client) StreamIndexRepo(ctx context.Context, opts IndexOptions) (*Index
 						}
 					}), nil
 				}
-				req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
-				if err != nil {
-					return nil, err
-				}
-				c.attachHeaders(req)
-				resp, err := c.HTTPClient.Do(req)
+				resp, err := c.doWithRetry(ctx, fileURL)
 				if err != nil {
 					return nil, err
 				}
@@ -325,6 +309,41 @@ func (c *Client) attachHeaders(req *http.Request) {
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
+}
+
+// doWithRetry performs an HTTP GET with automatic Retry-After / exponential backoff on 429 and 5xx responses.
+func (c *Client) doWithRetry(ctx context.Context, rawURL string) (*http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt < 6; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		c.attachHeaders(req)
+		resp, err := c.HTTPClient.Do(req)
+		if err != nil {
+			lastErr = err
+			if sErr := sleepWithContext(ctx, backoffDelay(attempt, "")); sErr != nil {
+				return nil, sErr
+			}
+			continue
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			ra := resp.Header.Get("Retry-After")
+			status := resp.StatusCode
+			resp.Body.Close()
+			lastErr = fmt.Errorf("GET %s returned HTTP %d", rawURL, status)
+			if sErr := sleepWithContext(ctx, backoffDelay(attempt, ra)); sErr != nil {
+				return nil, sErr
+			}
+			continue
+		}
+		return resp, nil
+	}
+	return nil, lastErr
 }
 
 func extractLicense(cardLicense any, tags []string) string {
