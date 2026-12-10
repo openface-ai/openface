@@ -40,6 +40,7 @@ type seedConfig struct {
 	Region             string `json:"region"`
 	ListenPort         int    `json:"listen_port"`
 	MaxUploadBytesPerS int64  `json:"max_upload_bps"`
+	LatencyPad         string `json:"latency_pad,omitempty"`
 	Autostart          bool   `json:"autostart,omitempty"`
 }
 
@@ -210,8 +211,9 @@ Usage:
   openface seed run             Run the background seeder loop in the foreground
 
 Flags for "openface seed on":
-  --max-upload <rate>   Optional upload cap per second (e.g. 5MB, 20MB, 0=unlimited)
-  --port <port>         BitTorrent TCP/UDP listen port (default: 6883, 0=ephemeral)
+  --max-upload <rate>     Optional upload cap per second (e.g. 5MB, 20MB, 0=unlimited)
+  --latency-pad <range>   Optional P2P/DHT RTT padding (e.g. 50ms-200ms, 0=off; pair with VPN)
+  --port <port>           BitTorrent TCP/UDP listen port (default: 6883, 0=ephemeral)
   --api <url>           OpenFace catalog API URL (default: https://openface.co)
   --region <label>      Optional region tag for heartbeats (default: global)
   --autostart           Also install user login autostart (macOS launchd / Linux systemd)
@@ -235,6 +237,7 @@ func cmdSeedOn(args []string) error {
 	region := fs.String("region", "", "Region label for heartbeats")
 	port := fs.Int("port", -1, "BitTorrent TCP/UDP listen port (0 = ephemeral)")
 	maxUp := fs.String("max-upload", "", "Max upload rate per second (e.g. 5MB, 20MB, 0=unlimited)")
+	latencyPad := fs.String("latency-pad", "", "Optional P2P/DHT outbound RTT padding (e.g. 50ms-200ms, 0=off)")
 	autostart := fs.Bool("autostart", false, "Install user login autostart (macOS launchd / Linux systemd)")
 	if err := fs.Parse(reorderFlags(args, map[string]bool{"autostart": true})); err != nil {
 		return err
@@ -244,6 +247,7 @@ func cmdSeedOn(args []string) error {
 	prevPort := cfg.ListenPort
 	prevUp := cfg.MaxUploadBytesPerS
 	prevAPI := cfg.CatalogAPI
+	prevPad := cfg.LatencyPad
 	cfg.Enabled = true
 	cfg.Prompted = true
 	if strings.TrimSpace(*api) != "" {
@@ -265,6 +269,17 @@ func cmdSeedOn(args []string) error {
 		}
 		cfg.MaxUploadBytesPerS = bps
 	}
+	if strings.TrimSpace(*latencyPad) != "" {
+		lo, hi, err := p2p.ParseLatencyPad(*latencyPad)
+		if err != nil {
+			return err
+		}
+		if lo == 0 && hi == 0 {
+			cfg.LatencyPad = ""
+		} else {
+			cfg.LatencyPad = strings.TrimSpace(*latencyPad)
+		}
+	}
 	if *autostart {
 		cfg.Autostart = true
 	}
@@ -272,7 +287,7 @@ func cmdSeedOn(args []string) error {
 		return err
 	}
 
-	settingsChanged := cfg.ListenPort != prevPort || cfg.MaxUploadBytesPerS != prevUp || cfg.CatalogAPI != prevAPI
+	settingsChanged := cfg.ListenPort != prevPort || cfg.MaxUploadBytesPerS != prevUp || cfg.CatalogAPI != prevAPI || cfg.LatencyPad != prevPad
 	pid, err := ensureSeedDaemonRunning(*home, settingsChanged)
 	if err != nil {
 		return err
@@ -364,6 +379,11 @@ func cmdSeedStatus(args []string) error {
 	fmt.Printf("  Catalog API       : %s\n", cfg.CatalogAPI)
 	fmt.Printf("  Listen port       : %d\n", cfg.ListenPort)
 	fmt.Printf("  Max upload rate   : %s\n", capLabel)
+	padLabel := "off"
+	if cfg.LatencyPad != "" {
+		padLabel = cfg.LatencyPad
+	}
+	fmt.Printf("  Latency padding   : %s\n", padLabel)
 	fmt.Printf("  Registered repos  : %d (%s zero-copy)\n", len(reg), formatSeedBytes(totalBytes))
 	fmt.Printf("  Log file          : %s\n", seedLogPath(*home))
 
@@ -478,12 +498,15 @@ func cmdSeedRun(args []string) error {
 		return err
 	}
 
+	padMin, padMax, _ := p2p.ParseLatencyPad(cfg.LatencyPad)
 	listenPort := cfg.ListenPort
 	eng, err := p2p.NewEngine(p2p.Config{
 		DataDir:              seedDataDir(*home),
 		ListenPort:           listenPort,
 		Seed:                 true,
 		MaxUploadBytesPerSec: cfg.MaxUploadBytesPerS,
+		LatencyPadMin:        padMin,
+		LatencyPadMax:        padMax,
 	})
 	if err != nil && listenPort != 0 {
 		log.Printf("[openface-seed] port %d unavailable (%v); falling back to ephemeral port", listenPort, err)
@@ -493,6 +516,8 @@ func cmdSeedRun(args []string) error {
 			ListenPort:           0,
 			Seed:                 true,
 			MaxUploadBytesPerSec: cfg.MaxUploadBytesPerS,
+			LatencyPadMin:        padMin,
+			LatencyPadMax:        padMax,
 		})
 	}
 	if err != nil {

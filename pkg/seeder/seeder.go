@@ -47,6 +47,9 @@ type Config struct {
 	PollInterval            time.Duration // How often to rebalance and send swarm heartbeats
 	EnableEmbeddedP2P       bool          // Run native BitTorrent/DHT/WebSeed engine directly in-process
 	ListenPort              int           // BitTorrent listen port (0 = ephemeral)
+	MaxUploadBytesPerSec    int64         // Optional upload bandwidth cap per second (0 = unlimited)
+	LatencyPadMin           time.Duration // Optional minimum outbound P2P/DHT RTT padding (0 = off)
+	LatencyPadMax           time.Duration // Optional maximum outbound P2P/DHT RTT padding (0 = off)
 	DisableRebalance        bool          // Set true to disable automatic over-replicated -> endangered Tier-0 swaps
 	OverReplicatedThreshold int           // Eviction eligibility threshold (default 25 active seeders)
 	EndangeredThreshold     int           // Rescue trigger threshold for Tier-0 repos (default 3 active seeders)
@@ -161,9 +164,12 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 	}
 	if cfg.EnableEmbeddedP2P && !cfg.DryRun {
 		eng, err := p2p.NewEngine(p2p.Config{
-			DataDir:    filepath.Join(cfg.DataDir, "swarm"),
-			ListenPort: cfg.ListenPort,
-			Seed:       true,
+			DataDir:              filepath.Join(cfg.DataDir, "swarm"),
+			ListenPort:           cfg.ListenPort,
+			Seed:                 true,
+			MaxUploadBytesPerSec: cfg.MaxUploadBytesPerSec,
+			LatencyPadMin:        cfg.LatencyPadMin,
+			LatencyPadMax:        cfg.LatencyPadMax,
 		})
 		if err != nil {
 			return nil, err

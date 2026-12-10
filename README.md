@@ -173,6 +173,41 @@ docker compose up -d --build
 
 ---
 
+## Staying Up to Date (`openface update`)
+
+OpenFace checks GitHub Releases at most once every 24 hours (cached locally; disable anytime with `OPENFACE_NO_UPDATE_CHECK=1`) and alerts you when a newer release ships.
+
+```bash
+# Check if a newer release is available without modifying anything
+openface update --check
+
+# Download, verify exact SHA-256 against SHA256SUMS.txt, and atomically upgrade
+# (also upgrades openface-seeder / openface-api if installed alongside, and restarts `openface seed` cleanly)
+openface update
+```
+
+**Opt-in auto-updates:** OpenFace never executes unsigned or silent updates behind your back. If you want hands-off upgrades:
+- **Native CLI / macOS / Linux:** add a daily cron entry running `openface update --quiet`
+- **Docker seeder:** pull `ghcr.io/openface-ai/openface-seeder:latest` periodically or pair with Watchtower.
+
+---
+
+## Network Privacy: P2P / DHT RTT Latency Padding (`--latency-pad`)
+
+To help resist round-trip-time (RTT) trilateration and timing-based distance estimation when seeding behind a VPN or proxy, OpenFace includes an optional per-peer FIFO latency-padding lever across BitTorrent TCP, uTP, and Mainline DHT packets (off by default):
+
+```bash
+# Background pull seeder with randomized 50ms–200ms outbound RTT padding
+openface seed on --max-upload 10MB --latency-pad 50ms-200ms
+
+# Standalone / Docker community seeder
+openface-seeder --budget 250GB --latency-pad 50ms-200ms   # or env: LATENCY_PAD_MS=50-200
+```
+
+> **Honest OPSEC note:** Userspace latency padding obfuscates **BitTorrent protocol, uTP, and Mainline DHT RTT timing** while preserving pipelined throughput. It does **not** hide your IP address or kernel-level TCP SYN/ACK timing on clearnet—pair `--latency-pad` with a VPN/WireGuard tunnel (and optionally Linux `tc netem` if you also want kernel SYN/ACK padding).
+
+---
+
 ## Repository Layout
 
 ```text
@@ -184,7 +219,8 @@ openface/
 │   ├── manifest/          # Immutable Manifest v1, pickle safety auditor, Ed25519 multi-witness signing
 │   ├── hfclient/          # Zero-disk streaming Hugging Face indexer (prefix/subset/chunking) + local HF cache scanner
 │   ├── fastfetch/         # Parallel multi-range HTTP/WebSeed fetcher with mandatory SHA-256 verification
-│   ├── p2p/               # Pure-Go BitTorrent/DHT/WebSeed engine with full & piece-aligned slice seeding
+│   ├── p2p/               # Pure-Go BitTorrent/DHT/WebSeed engine (slice seeding, upload cap, RTT latency padding)
+│   ├── updater/           # 24h cached release awareness & SHA-256 verified atomic binary self-updater
 │   ├── catalog/           # Persistent Catalog, full & slice-level Swarm Health, job queue, JSONL snapshot export
 │   ├── hfproxy/           # Drop-in HF_ENDPOINT local HTTP proxy
 │   ├── tracker/           # Native BEP-15 UDP tracker scraper

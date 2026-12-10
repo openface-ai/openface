@@ -60,6 +60,10 @@ SECTION 1: CHOOSE THE BEST SETUP PATH FOR THIS MACHINE
   * `openface seed-hf-cache --seed` seeds existing HF caches with 0 extra disk.
   * `openface seed on --max-upload 10MB` auto-seeds every future `openface pull`
     in the background via zero-copy symlinks (`openface seed off` stops anytime).
+  * Privacy option: add `--latency-pad 50ms-200ms` (or `LATENCY_PAD_MS=50-200`)
+    when seeding behind a VPN to pad P2P/DHT RTT timing against trilateration.
+  * Updates: run `openface update --check` or `openface update` anytime for
+    SHA-256 verified atomic upgrades (or `openface update --quiet` via cron).
 
 - PATH D: Existing BitTorrent Client (qBittorrent / Transmission / aria2c)
   Best for: Seedboxes or homelabs already running a BitTorrent daemon. Uses

@@ -29,10 +29,12 @@ import (
 // Config configures the embedded OpenFace BitTorrent P2P swarm client.
 type Config struct {
 	DataDir              string
-	ListenPort           int   // 0 = ephemeral port
-	Seed                 bool  // Continue seeding pieces back to the swarm
+	ListenPort           int           // 0 = ephemeral port
+	Seed                 bool          // Continue seeding pieces back to the swarm
 	DisableDHT           bool
-	MaxUploadBytesPerSec int64 // 0 = unlimited; caps peer upload bandwidth when > 0
+	MaxUploadBytesPerSec int64         // 0 = unlimited; caps peer upload bandwidth when > 0
+	LatencyPadMin        time.Duration // Optional minimum outbound P2P/DHT RTT padding (0 = disabled)
+	LatencyPadMax        time.Duration // Optional maximum outbound P2P/DHT RTT padding (0 = disabled)
 }
 
 // SwarmStats reports live telemetry from the embedded P2P engine.
@@ -56,8 +58,9 @@ type TorrentProgress struct {
 
 // Engine manages native BitTorrent/DHT/WebSeed swarms inside OpenFace binaries.
 type Engine struct {
-	client  *torrent.Client
-	dataDir string
+	client    *torrent.Client
+	dataDir   string
+	extraLnrs []io.Closer
 }
 
 // NewEngine starts a pure-Go BitTorrent + Mainline DHT + WebSeed engine.
@@ -119,16 +122,60 @@ func NewEngine(cfg Config) (*Engine, error) {
 		tc.UploadRateLimiter = rate.NewLimiter(rate.Limit(cfg.MaxUploadBytesPerSec), burst)
 	}
 
+	padEnabled := cfg.LatencyPadMax > 0 || cfg.LatencyPadMin > 0
+	padMin, padMax := cfg.LatencyPadMin, cfg.LatencyPadMax
+	if padMax < padMin {
+		padMax = padMin
+	}
+	if padEnabled {
+		// Pad all UDP/uTP peer connections, Mainline DHT queries/replies, and UDP trackers.
+		wrapPacket := func(network, addr string) (net.PacketConn, error) {
+			pc, err := net.ListenPacket(network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return newDelayPacketConn(pc, padMin, padMax), nil
+		}
+		tc.ListenPacket = wrapPacket
+		tc.TrackerListenPacket = wrapPacket
+		// Replace default unwrapped TCP sockets with latency-padded TCP dialer + listener below.
+		tc.DisableTCP = true
+	}
+
 	cl, err := torrent.NewClient(tc)
 	if err != nil {
 		return nil, fmt.Errorf("p2p: start client: %w", err)
 	}
-	return &Engine{client: cl, dataDir: cfg.DataDir}, nil
+
+	eng := &Engine{client: cl, dataDir: cfg.DataDir}
+	if padEnabled {
+		// Outgoing latency-padded TCP dialers (IPv4 + IPv6).
+		cl.AddDialer(&delayTCPDialer{network: "tcp4", dialer: net.Dialer{Timeout: 15 * time.Second}, minD: padMin, maxD: padMax})
+		cl.AddDialer(&delayTCPDialer{network: "tcp6", dialer: net.Dialer{Timeout: 15 * time.Second}, minD: padMin, maxD: padMax})
+		// Incoming latency-padded TCP listener (falls back cleanly to ephemeral if ListenPort is busy).
+		listenAddr := fmt.Sprintf(":%d", cfg.ListenPort)
+		ln, lErr := net.Listen("tcp", listenAddr)
+		if lErr != nil && cfg.ListenPort != 0 {
+			ln, lErr = net.Listen("tcp", ":0")
+		}
+		if lErr == nil {
+			dln := &delayTCPListener{Listener: ln, minD: padMin, maxD: padMax}
+			eng.extraLnrs = append(eng.extraLnrs, dln)
+			cl.AddListener(dln)
+		}
+	}
+	return eng, nil
 }
 
 // Close gracefully shuts down the embedded BitTorrent client.
 func (e *Engine) Close() {
-	if e != nil && e.client != nil {
+	if e == nil {
+		return
+	}
+	for _, l := range e.extraLnrs {
+		_ = l.Close()
+	}
+	if e.client != nil {
 		e.client.Close()
 	}
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/seeder"
 	"github.com/openface-ai/openface/pkg/torrentpack"
+	"github.com/openface-ai/openface/pkg/updater"
 	"github.com/openface-ai/openface/pkg/worker"
 )
 
@@ -52,6 +53,8 @@ func main() {
 		err = cmdPull(os.Args[2:])
 	case "seed":
 		err = cmdSeed(os.Args[2:])
+	case "update":
+		err = cmdUpdate(os.Args[2:])
 	case "index-hf":
 		err = cmdIndexHF(os.Args[2:])
 	case "seed-hf-cache":
@@ -82,6 +85,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+
+	// Non-blocking, 24h-cached update check on interactive CLI commands (opt-out: OPENFACE_NO_UPDATE_CHECK=1).
+	switch os.Args[1] {
+	case "pull", "seed", "seed-hf-cache", "index-hf", "mirror-sync":
+		if !(os.Args[1] == "seed" && len(os.Args) > 2 && os.Args[2] == "run") {
+			updater.NotifyIfOutdated(version, defaultOpenFaceHome(), os.Stderr)
+		}
+	}
 }
 
 func printUsage() {
@@ -93,6 +104,7 @@ Usage:
 Commands:
   pull           Download a verified model/dataset via BitTorrent v2 P2P or parallel WebSeeds
   seed           Manage zero-copy background seeding for pulled models (on | off | status | rm)
+  update         Check for updates and atomically self-upgrade via SHA-256 verified GitHub Releases
   serve          Start drop-in local HF_ENDPOINT proxy (export HF_ENDPOINT=http://127.0.0.1:8081)
   pack           Deterministically pack a local directory into Hybrid BT v1+v2 .torrent + manifest
   verify         Verify .torrent infohashes, Ed25519 witness signatures, and file SHA-256 checksums
@@ -116,6 +128,7 @@ func cmdPull(args []string) error {
 	outDir := fs.String("out", "", "Destination directory (defaults to ./<repo-name>)")
 	concurrency := fs.Int("concurrency", fastfetch.DefaultConcurrency, "Parallel HTTP range connections per file")
 	useP2P := fs.Bool("p2p", false, "Use embedded BitTorrent P2P + DHT + WebSeed swarm download")
+	latencyPad := fs.String("latency-pad", os.Getenv("LATENCY_PAD_MS"), "Optional P2P/DHT outbound RTT padding to resist timing geolocation (e.g. 50ms-200ms)")
 	forceSeed := fs.Bool("seed", false, "Enable and register this pulled repo for zero-copy background seeding")
 	noSeed := fs.Bool("no-seed", false, "Skip background seeding and opt-in prompt after pull")
 	token := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token for WebSeed fallback")
@@ -178,7 +191,16 @@ func cmdPull(args []string) error {
 				r.Body.Close()
 			}
 		}
-		eng, err := p2p.NewEngine(p2p.Config{DataDir: *outDir, Seed: true})
+		padMin, padMax, padErr := p2p.ParseLatencyPad(*latencyPad)
+		if padErr != nil {
+			return padErr
+		}
+		eng, err := p2p.NewEngine(p2p.Config{
+			DataDir:       *outDir,
+			Seed:          true,
+			LatencyPadMin: padMin,
+			LatencyPadMax: padMax,
+		})
 		if err != nil {
 			return err
 		}
@@ -769,6 +791,7 @@ func cmdSeedHFCache(args []string) error {
 	syncInterval := fs.Duration("sync-interval", 90*time.Second, "Re-check interval for newly witness-indexed repos when --seed is active")
 	includeUnverified := fs.Bool("include-unverified", false, "Also seed local snapshots that do not match a verified openface.co archive (off by default)")
 	listenPort := fs.Int("listen-port", 6881, "BitTorrent TCP/UDP listen port when --seed is enabled (0 = ephemeral)")
+	latencyPad := fs.String("latency-pad", os.Getenv("LATENCY_PAD_MS"), "Optional P2P/DHT outbound RTT padding to resist timing geolocation (e.g. 50ms-200ms)")
 	peerID := fs.String("peer-id", os.Getenv("OPENFACE_PEER_ID"), "Optional seeder node identifier for heartbeats")
 	region := fs.String("region", "global", "Geographic region label for heartbeats (e.g. us-east, eu-central)")
 	publishURL := fs.String("publish", "", "Optional OpenFace API URL to publish manifests + torrents")
@@ -968,10 +991,16 @@ func cmdSeedHFCache(args []string) error {
 		return err
 	}
 
+	padMin, padMax, padErr := p2p.ParseLatencyPad(*latencyPad)
+	if padErr != nil {
+		return padErr
+	}
 	eng, err := p2p.NewEngine(p2p.Config{
-		DataDir:    seedRoot,
-		ListenPort: *listenPort,
-		Seed:       true,
+		DataDir:       seedRoot,
+		ListenPort:    *listenPort,
+		Seed:          true,
+		LatencyPadMin: padMin,
+		LatencyPadMax: padMax,
 	})
 	if err != nil {
 		return err
@@ -1455,6 +1484,7 @@ func cmdServe(args []string) error {
 	cacheDir := fs.String("cache-dir", filepath.Join(os.TempDir(), "openface-proxy-cache"), "Verified local cache directory")
 	concurrency := fs.Int("concurrency", fastfetch.DefaultConcurrency, "Parallel multi-range HTTP connections per file")
 	enableP2P := fs.Bool("p2p", false, "Enable embedded BitTorrent P2P + DHT selective file engine alongside parallel WebSeeds")
+	latencyPad := fs.String("latency-pad", os.Getenv("LATENCY_PAD_MS"), "Optional P2P/DHT outbound RTT padding to resist timing geolocation (e.g. 50ms-200ms)")
 	hfToken := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token (sent strictly to huggingface.co only)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -1468,9 +1498,15 @@ func cmdServe(args []string) error {
 	srv.AuthToken = *hfToken
 
 	if *enableP2P {
+		padMin, padMax, padErr := p2p.ParseLatencyPad(*latencyPad)
+		if padErr != nil {
+			return padErr
+		}
 		eng, err := p2p.NewEngine(p2p.Config{
-			DataDir: filepath.Join(*cacheDir, "p2p-swarm"),
-			Seed:    true,
+			DataDir:       filepath.Join(*cacheDir, "p2p-swarm"),
+			Seed:          true,
+			LatencyPadMin: padMin,
+			LatencyPadMax: padMax,
 		})
 		if err != nil {
 			return err
