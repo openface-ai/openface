@@ -34,7 +34,7 @@ import (
 	"github.com/openface-ai/openface/pkg/worker"
 )
 
-const version = "0.2.3"
+const version = "0.2.4"
 
 func main() {
 	if len(os.Args) < 2 {

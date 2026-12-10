@@ -183,19 +183,33 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 					limit = v
 				}
 			}
-			items := store.Search(catalog.QueryFilters{
+			offset := 0
+			if osStr := q.Get("offset"); osStr != "" {
+				if v, err := strconv.Atoi(osStr); err == nil && v >= 0 {
+					offset = v
+				}
+			} else if ps := q.Get("page"); ps != "" {
+				if v, err := strconv.Atoi(ps); err == nil && v >= 1 {
+					offset = (v - 1) * limit
+				}
+			}
+			status := q.Get("status")
+			if status == "" && (q.Get("verified") == "true" || q.Get("verified") == "1") {
+				status = "verified"
+			}
+			pageRes := store.SearchPaginated(catalog.QueryFilters{
 				Query:    q.Get("q"),
 				RepoType: q.Get("type"),
+				Status:   status,
 				Health:   q.Get("health"),
 				Tier:     tier,
 				License:  q.Get("license"),
+				Tag:      q.Get("tag"),
 				SortBy:   q.Get("sort"),
 				Limit:    limit,
+				Offset:   offset,
 			})
-			writeJSON(w, http.StatusOK, map[string]any{
-				"count": len(items),
-				"items": items,
-			})
+			writeJSON(w, http.StatusOK, pageRes)
 
 		case http.MethodPost:
 			if !pubLimiter.allow(clientIP(r, cfg)) {

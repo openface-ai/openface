@@ -490,6 +490,47 @@ func TestMirrorSyncTransfersCatalogAndVerifiedTorrents(t *testing.T) {
 	}
 }
 
+func TestReposSearchPaginationAndFacetsAPI(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SeedFromFile(filepath.Join("..", "..", "spec", "seed_tier0_noahs_ark.json")); err != nil {
+		t.Fatal(err)
+	}
+	h := buildRouter(store, "", apiConfig{upstreamHF: "https://huggingface.co"})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/repos?page=2&limit=10&sort=name_asc", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", rec.Code)
+	}
+	var page2 catalog.SearchPage
+	if err := json.Unmarshal(rec.Body.Bytes(), &page2); err != nil {
+		t.Fatal(err)
+	}
+	if page2.Page != 2 || page2.Limit != 10 || page2.Count != 10 || page2.Total < 30 || page2.TotalPages < 4 {
+		t.Fatalf("unexpected page 2 response: page=%d limit=%d count=%d total=%d total_pages=%d",
+			page2.Page, page2.Limit, page2.Count, page2.Total, page2.TotalPages)
+	}
+	if len(page2.Facets.Licenses) == 0 || len(page2.Facets.Tags) == 0 {
+		t.Fatalf("expected non-empty facets in /api/v1/repos response")
+	}
+
+	recQ := httptest.NewRecorder()
+	h.ServeHTTP(recQ, httptest.NewRequest(http.MethodGet, "/api/v1/repos?q=qwen+apache&status=target&limit=25", nil))
+	if recQ.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for multi-token query, got %d", recQ.Code)
+	}
+	var qRes catalog.SearchPage
+	if err := json.Unmarshal(recQ.Body.Bytes(), &qRes); err != nil {
+		t.Fatal(err)
+	}
+	if qRes.Total < 3 {
+		t.Fatalf("expected >= 3 Qwen Apache-2.0 targets, got %d", qRes.Total)
+	}
+}
+
 type roundTripHandler struct{ h http.Handler }
 
 func (rt roundTripHandler) RoundTrip(r *http.Request) (*http.Response, error) {

@@ -89,3 +89,61 @@ func TestStoreSeedSearchHealthAndSnapshot(t *testing.T) {
 		t.Fatalf("CompleteArchiveJob failed: job=%+v err=%v", doneJob, err)
 	}
 }
+
+func TestSearchPaginatedMultiTokenFacetsAndStatus(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedPath := filepath.Join("..", "..", "spec", "seed_tier0_noahs_ark.json")
+	added, err := store.SeedFromFile(seedPath)
+	if err != nil || added < 30 {
+		t.Fatalf("SeedFromFile failed: added=%d err=%v", added, err)
+	}
+
+	// 1. Pagination math across 2 pages of limit=15 (exact non-overlapping pages, accurate totals).
+	p1 := store.SearchPaginated(QueryFilters{Tier: -1, Limit: 15, Offset: 0})
+	p2 := store.SearchPaginated(QueryFilters{Tier: -1, Limit: 15, Offset: 15})
+	if p1.Total != added || p1.Count != 15 || p1.Page != 1 || p1.TotalPages < 3 {
+		t.Fatalf("unexpected page 1 metadata: total=%d count=%d page=%d pages=%d", p1.Total, p1.Count, p1.Page, p1.TotalPages)
+	}
+	if p2.Total != added || p2.Count != 15 || p2.Page != 2 {
+		t.Fatalf("unexpected page 2 metadata: total=%d count=%d page=%d", p2.Total, p2.Count, p2.Page)
+	}
+	if p1.Items[0].Manifest.RepoID == p2.Items[0].Manifest.RepoID {
+		t.Fatal("page 1 and page 2 overlapped on first element")
+	}
+	if len(p1.Facets.Licenses) == 0 || len(p1.Facets.Tags) == 0 {
+		t.Fatalf("expected non-empty license and tag facets, got %+v", p1.Facets)
+	}
+
+	// 2. Multi-token search ("qwen apache" and "deepseek 1m") MUST match accurately.
+	qwenApache := store.SearchPaginated(QueryFilters{Query: "qwen apache", Tier: -1, Limit: 25})
+	if qwenApache.Total == 0 {
+		t.Fatal("expected multi-token search 'qwen apache' to return Qwen Apache-2.0 models")
+	}
+	for _, e := range qwenApache.Items {
+		if !strings.Contains(strings.ToLower(e.Manifest.RepoID), "qwen") || !strings.Contains(strings.ToLower(e.Manifest.License), "apache") {
+			t.Fatalf("unexpected match for 'qwen apache': %s (%s)", e.Manifest.RepoID, e.Manifest.License)
+		}
+	}
+
+	ds1m := store.SearchPaginated(QueryFilters{Query: "deepseek 1m", Tier: -1, Limit: 25})
+	if ds1m.Total != 1 || ds1m.Items[0].Manifest.RepoID != "deepseek-ai/DeepSeek-V4-Pro" {
+		t.Fatalf("expected 'deepseek 1m' to uniquely match DeepSeek-V4-Pro, got total=%d items=%+v", ds1m.Total, ds1m.Items)
+	}
+
+	// 3. Tag + Status server-side filtering + out-of-range offset returns empty non-nil slice.
+	tagRes := store.SearchPaginated(QueryFilters{Tag: "muse", Status: "target", Tier: -1, Limit: 25})
+	if tagRes.Total < 2 {
+		t.Fatalf("expected >= 2 muse target repos, got %d", tagRes.Total)
+	}
+	verRes := store.SearchPaginated(QueryFilters{Status: "verified", Tier: -1, Limit: 25})
+	if verRes.Total != 0 || verRes.Items == nil {
+		t.Fatalf("expected 0 verified repos (non-nil slice), got total=%d items=%v", verRes.Total, verRes.Items)
+	}
+	emptyPage := store.SearchPaginated(QueryFilters{Tier: -1, Limit: 25, Offset: 9999})
+	if emptyPage.Count != 0 || emptyPage.Items == nil {
+		t.Fatalf("expected empty non-nil slice past end of catalog, got count=%d items=%v", emptyPage.Count, emptyPage.Items)
+	}
+}

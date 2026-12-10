@@ -88,16 +88,43 @@ type Stats struct {
 	Tier0CoveragePct int   `json:"tier0_coverage_pct"`
 }
 
-// QueryFilters controls catalog search and filtering.
+// QueryFilters controls catalog search, filtering, sorting, and server-side pagination.
 type QueryFilters struct {
 	Query        string
 	RepoType     string // "", "model", "dataset"
+	Status       string // "", "verified", "target"
 	Health       string // "", "endangered", "vulnerable", "immortal"
 	Tier         int    // -1 = all
 	License      string
+	Tag          string // case-insensitive tag filter
 	VerifiedOnly bool   // if true, return only entries with a verified .torrent blob
-	SortBy       string // "endangered", "size_desc", "size_asc", "seeders_desc", "recent"
+	SortBy       string // "endangered", "relevance", "size_desc", "size_asc", "seeders_desc", "recent", "name_asc"
 	Limit        int
+	Offset       int
+}
+
+// FacetCount pairs a filter option value with its frequency across the catalog.
+type FacetCount struct {
+	Value string `json:"value"`
+	Count int    `json:"count"`
+}
+
+// SearchFacets provides live filter facets (licenses and popular tags) for the Explore UI.
+type SearchFacets struct {
+	Licenses []FacetCount `json:"licenses"`
+	Tags     []FacetCount `json:"tags"`
+}
+
+// SearchPage wraps paginated search results along with exact totals and filter facets.
+type SearchPage struct {
+	Items      []*Entry     `json:"items"`
+	Count      int          `json:"count"`
+	Total      int          `json:"total"`
+	Page       int          `json:"page"`
+	Limit      int          `json:"limit"`
+	TotalPages int          `json:"total_pages"`
+	Offset     int          `json:"offset"`
+	Facets     SearchFacets `json:"facets"`
 }
 
 type peerRecord struct {
@@ -613,17 +640,49 @@ func (s *Store) SaveTorrentBlob(expectedInfoHashV2 string, raw []byte) error {
 	return nil
 }
 
-// Search filters and ranks archived repositories.
+// Search filters and ranks archived repositories (returns the matching slice).
 func (s *Store) Search(f QueryFilters) []*Entry {
+	return s.SearchPaginated(f).Items
+}
+
+// SearchPaginated performs multi-token full-text search, server-side filtering,
+// deterministic sorting, facet aggregation, and offset/limit pagination.
+func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	q := strings.ToLower(strings.TrimSpace(f.Query))
+	tokens := tokenizeSearchQuery(f.Query)
 	lic := strings.ToLower(strings.TrimSpace(f.License))
-	var out []*Entry
+	tag := strings.ToLower(strings.TrimSpace(f.Tag))
+	status := strings.ToLower(strings.TrimSpace(f.Status))
+	if f.VerifiedOnly {
+		status = "verified"
+	}
+
+	type scoredEntry struct {
+		entry *Entry
+		score int
+	}
+	var matched []scoredEntry
+
+	licenseCounts := make(map[string]int)
+	tagCounts := make(map[string]int)
 
 	for _, e := range s.entries {
-		if f.VerifiedOnly && !e.HasTorrentBlob {
+		if l := strings.TrimSpace(e.Manifest.License); l != "" {
+			licenseCounts[l]++
+		}
+		for _, tg := range e.Manifest.Tags {
+			tl := strings.ToLower(strings.TrimSpace(tg))
+			if tl != "" {
+				tagCounts[tl]++
+			}
+		}
+
+		if status == "verified" && !e.HasTorrentBlob {
+			continue
+		}
+		if status == "target" && e.HasTorrentBlob {
 			continue
 		}
 		if f.RepoType != "" && !strings.EqualFold(e.Manifest.RepoType, f.RepoType) {
@@ -638,47 +697,256 @@ func (s *Store) Search(f QueryFilters) []*Entry {
 		if lic != "" && !strings.Contains(strings.ToLower(e.Manifest.License), lic) {
 			continue
 		}
-		if q != "" && !matchesQuery(e, q) {
+		if tag != "" && !entryHasTag(e, tag) {
 			continue
 		}
-		out = append(out, cloneEntry(e))
+		score := 0
+		if len(tokens) > 0 {
+			var ok bool
+			score, ok = scoreSearchTokens(e, tokens)
+			if !ok {
+				continue
+			}
+		}
+		matched = append(matched, scoredEntry{entry: cloneEntry(e), score: score})
 	}
 
-	switch f.SortBy {
+	sortMode := strings.ToLower(strings.TrimSpace(f.SortBy))
+	if sortMode == "" && len(tokens) > 0 {
+		sortMode = "relevance"
+	}
+
+	tieBreak := func(a, b *Entry) bool {
+		if a.HasTorrentBlob != b.HasTorrentBlob {
+			return a.HasTorrentBlob
+		}
+		if a.Manifest.Tier != b.Manifest.Tier {
+			return a.Manifest.Tier < b.Manifest.Tier
+		}
+		if !strings.EqualFold(a.Manifest.RepoID, b.Manifest.RepoID) {
+			return strings.ToLower(a.Manifest.RepoID) < strings.ToLower(b.Manifest.RepoID)
+		}
+		return strings.ToLower(a.Manifest.Subset) < strings.ToLower(b.Manifest.Subset)
+	}
+
+	switch sortMode {
+	case "relevance":
+		sort.Slice(matched, func(i, j int) bool {
+			if matched[i].score != matched[j].score {
+				return matched[i].score > matched[j].score
+			}
+			return tieBreak(matched[i].entry, matched[j].entry)
+		})
 	case "size_desc":
-		sort.Slice(out, func(i, j int) bool { return out[i].Manifest.TotalSizeBytes > out[j].Manifest.TotalSizeBytes })
+		sort.Slice(matched, func(i, j int) bool {
+			if matched[i].entry.Manifest.TotalSizeBytes != matched[j].entry.Manifest.TotalSizeBytes {
+				return matched[i].entry.Manifest.TotalSizeBytes > matched[j].entry.Manifest.TotalSizeBytes
+			}
+			return tieBreak(matched[i].entry, matched[j].entry)
+		})
 	case "size_asc":
-		sort.Slice(out, func(i, j int) bool { return out[i].Manifest.TotalSizeBytes < out[j].Manifest.TotalSizeBytes })
+		sort.Slice(matched, func(i, j int) bool {
+			if matched[i].entry.Manifest.TotalSizeBytes != matched[j].entry.Manifest.TotalSizeBytes {
+				return matched[i].entry.Manifest.TotalSizeBytes < matched[j].entry.Manifest.TotalSizeBytes
+			}
+			return tieBreak(matched[i].entry, matched[j].entry)
+		})
 	case "seeders_desc":
-		sort.Slice(out, func(i, j int) bool { return out[i].SeederCount > out[j].SeederCount })
+		sort.Slice(matched, func(i, j int) bool {
+			if matched[i].entry.SeederCount != matched[j].entry.SeederCount {
+				return matched[i].entry.SeederCount > matched[j].entry.SeederCount
+			}
+			return tieBreak(matched[i].entry, matched[j].entry)
+		})
 	case "recent":
-		sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+		sort.Slice(matched, func(i, j int) bool {
+			if !matched[i].entry.UpdatedAt.Equal(matched[j].entry.UpdatedAt) {
+				return matched[i].entry.UpdatedAt.After(matched[j].entry.UpdatedAt)
+			}
+			return tieBreak(matched[i].entry, matched[j].entry)
+		})
+	case "name_asc":
+		sort.Slice(matched, func(i, j int) bool {
+			ai := strings.ToLower(matched[i].entry.Manifest.RepoID)
+			aj := strings.ToLower(matched[j].entry.Manifest.RepoID)
+			if ai != aj {
+				return ai < aj
+			}
+			return strings.ToLower(matched[i].entry.Manifest.Subset) < strings.ToLower(matched[j].entry.Manifest.Subset)
+		})
 	default:
 		// Default "endangered": Verified archives first, then Tier-0, then lowest bottleneck replication,
 		// then lowest slice coverage percentage so volunteers rescue endangered slices first.
-		sort.Slice(out, func(i, j int) bool {
-			if out[i].HasTorrentBlob != out[j].HasTorrentBlob {
-				return out[i].HasTorrentBlob
+		sort.Slice(matched, func(i, j int) bool {
+			a, b := matched[i].entry, matched[j].entry
+			if a.HasTorrentBlob != b.HasTorrentBlob {
+				return a.HasTorrentBlob
 			}
-			if out[i].Manifest.Tier != out[j].Manifest.Tier {
-				return out[i].Manifest.Tier < out[j].Manifest.Tier
+			if a.Manifest.Tier != b.Manifest.Tier {
+				return a.Manifest.Tier < b.Manifest.Tier
 			}
-			if out[i].SeederCount != out[j].SeederCount {
-				return out[i].SeederCount < out[j].SeederCount
+			if a.SeederCount != b.SeederCount {
+				return a.SeederCount < b.SeederCount
 			}
-			ci, cj := entryCoveragePct(out[i]), entryCoveragePct(out[j])
+			ci, cj := entryCoveragePct(a), entryCoveragePct(b)
 			if ci != cj {
 				return ci < cj
 			}
-			if out[i].Manifest.RepoID != out[j].Manifest.RepoID {
-				return out[i].Manifest.RepoID < out[j].Manifest.RepoID
+			if a.Manifest.RepoID != b.Manifest.RepoID {
+				return a.Manifest.RepoID < b.Manifest.RepoID
 			}
-			return out[i].Manifest.Subset < out[j].Manifest.Subset
+			return a.Manifest.Subset < b.Manifest.Subset
 		})
 	}
 
-	if f.Limit > 0 && len(out) > f.Limit {
-		out = out[:f.Limit]
+	total := len(matched)
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = total
+		if limit == 0 {
+			limit = 25
+		}
+	}
+
+	start := offset
+	if start > total {
+		start = total
+	}
+	end := start + limit
+	if end > total {
+		end = total
+	}
+
+	items := make([]*Entry, 0, end-start)
+	for _, se := range matched[start:end] {
+		items = append(items, se.entry)
+	}
+
+	totalPages := 1
+	if total > 0 && limit > 0 {
+		totalPages = (total + limit - 1) / limit
+	}
+	page := 1
+	if limit > 0 {
+		page = (offset / limit) + 1
+	}
+
+	return SearchPage{
+		Items:      items,
+		Count:      len(items),
+		Total:      total,
+		Page:       page,
+		Limit:      limit,
+		TotalPages: totalPages,
+		Offset:     offset,
+		Facets: SearchFacets{
+			Licenses: topFacets(licenseCounts, 20),
+			Tags:     topFacets(tagCounts, 16),
+		},
+	}
+}
+
+func tokenizeSearchQuery(raw string) []string {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(raw)))
+	if len(fields) > 12 {
+		fields = fields[:12]
+	}
+	return fields
+}
+
+func entryHasTag(e *Entry, wantLower string) bool {
+	for _, tg := range e.Manifest.Tags {
+		if strings.EqualFold(strings.TrimSpace(tg), wantLower) {
+			return true
+		}
+	}
+	return false
+}
+
+func scoreSearchTokens(e *Entry, tokens []string) (int, bool) {
+	repoLower := strings.ToLower(e.Manifest.RepoID)
+	repoName := repoLower
+	if slash := strings.IndexByte(repoLower, '/'); slash >= 0 && slash+1 < len(repoLower) {
+		repoName = repoLower[slash+1:]
+	}
+	subLower := strings.ToLower(e.Manifest.Subset)
+	sumLower := strings.ToLower(e.Manifest.Summary)
+	licLower := strings.ToLower(e.Manifest.License)
+	typeLower := strings.ToLower(e.Manifest.RepoType)
+	ih2Lower := strings.ToLower(e.Manifest.InfoHashV2)
+	ih1Lower := strings.ToLower(e.Manifest.InfoHashV1)
+	tagsLower := make([]string, len(e.Manifest.Tags))
+	for i, tg := range e.Manifest.Tags {
+		tagsLower[i] = strings.ToLower(tg)
+	}
+
+	totalScore := 0
+	for _, tok := range tokens {
+		tokScore := 0
+		switch {
+		case repoLower == tok || repoName == tok:
+			tokScore += 200
+		case strings.HasPrefix(repoName, tok) || strings.HasPrefix(repoLower, tok):
+			tokScore += 100
+		case strings.Contains(repoLower, tok):
+			tokScore += 60
+		}
+		if subLower != "" {
+			if subLower == tok {
+				tokScore += 70
+			} else if strings.Contains(subLower, tok) {
+				tokScore += 45
+			}
+		}
+		for _, tg := range tagsLower {
+			if tg == tok {
+				tokScore += 45
+				break
+			} else if strings.Contains(tg, tok) {
+				tokScore += 25
+				break
+			}
+		}
+		if licLower != "" && strings.Contains(licLower, tok) {
+			tokScore += 30
+		}
+		if typeLower == tok {
+			tokScore += 25
+		}
+		if len(tok) >= 6 && (strings.HasPrefix(ih2Lower, tok) || strings.HasPrefix(ih1Lower, tok)) {
+			tokScore += 90
+		}
+		if strings.Contains(sumLower, tok) {
+			tokScore += 15
+		}
+		if tokScore == 0 {
+			return 0, false
+		}
+		totalScore += tokScore
+	}
+	if e.HasTorrentBlob {
+		totalScore += 12
+	}
+	return totalScore, true
+}
+
+func topFacets(counts map[string]int, maxItems int) []FacetCount {
+	out := make([]FacetCount, 0, len(counts))
+	for k, c := range counts {
+		out = append(out, FacetCount{Value: k, Count: c})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return strings.ToLower(out[i].Value) < strings.ToLower(out[j].Value)
+	})
+	if maxItems > 0 && len(out) > maxItems {
+		out = out[:maxItems]
 	}
 	return out
 }
@@ -1463,22 +1731,6 @@ func (s *Store) saveLocked() error {
 		return err
 	}
 	return os.Rename(tmp, s.statePath())
-}
-
-func matchesQuery(e *Entry, q string) bool {
-	if strings.Contains(strings.ToLower(e.Manifest.RepoID), q) ||
-		strings.Contains(strings.ToLower(e.Manifest.Subset), q) ||
-		strings.Contains(strings.ToLower(e.Manifest.Summary), q) ||
-		strings.Contains(strings.ToLower(e.Manifest.License), q) ||
-		strings.Contains(strings.ToLower(e.Manifest.InfoHashV2), q) {
-		return true
-	}
-	for _, tag := range e.Manifest.Tags {
-		if strings.Contains(strings.ToLower(tag), q) {
-			return true
-		}
-	}
-	return false
 }
 
 func cloneEntry(e *Entry) *Entry {

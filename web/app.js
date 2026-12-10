@@ -4,15 +4,24 @@ const state = {
   status: "", // "", "verified", "target"
   type: "",
   tier: "-1",
+  license: "",
+  health: "",
+  tag: "",
   sort: "endangered",
+  userPickedSort: false,
+  page: 1,
+  limit: 25,
+  total: 0,
+  totalPages: 1,
+  facets: { licenses: [], tags: [] },
+  fetchSeq: 0,
   layout: "list",
   budget: "500GB",
   region: "global",
   plannerRuntime: "docker", // "docker", "native", "watchdir"
-  cacheMode: "seed",        // "seed", "dryrun"
+  cacheMode: "seed",        // "seed", "multi", "dryrun"
   mirrorMode: "docker",     // "docker", "native"
   installMode: "cli",       // "cli", "all"
-  originShutdown: false,
   allEntries: [],
   filteredEntries: [],
   siteConfig: {
@@ -118,29 +127,92 @@ function syncViewFromHash() {
   }
 }
 
-/* ================= INTERACTIVE RESILIENCE DEMO ================= */
-function renderTopologySim() {
-  const stage = $("#sim-stage");
-  const btn = $("#sim-shutdown-btn");
-  if (state.originShutdown) {
-    stage.classList.add("origin-down");
-    btn.classList.add("shutdown-active");
-    btn.setAttribute("aria-pressed", "true");
-    $("#sim-btn-text").textContent = "Restore Origin";
-    $("#origin-meta").textContent = "Offline / Blocked";
-    $("#sim-status-label").textContent = "Origin Offline — Community Swarm Continues Serving";
-    $("#sim-speed-readout").textContent = "P2P Serving";
-    $("#sim-mode-readout").textContent = "Pure P2P Swarm";
+/* ================= URL QUERY SYNC FOR EXPLORE ================= */
+function readExploreStateFromURL() {
+  const params = new URLSearchParams(window.location.search);
+  state.q = (params.get("q") || "").trim();
+  const st = (params.get("status") || "").toLowerCase();
+  state.status = st === "verified" || st === "target" ? st : "";
+  const tp = (params.get("type") || "").toLowerCase();
+  state.type = tp === "model" || tp === "dataset" ? tp : "";
+  const tr = params.get("tier");
+  state.tier = tr === "0" || tr === "1" || tr === "2" ? tr : "-1";
+  state.license = (params.get("license") || "").trim();
+  const hl = (params.get("health") || "").toLowerCase();
+  state.health = hl === "endangered" || hl === "vulnerable" || hl === "immortal" ? hl : "";
+  state.tag = (params.get("tag") || "").trim().toLowerCase();
+  const so = (params.get("sort") || "").toLowerCase();
+  const validSorts = new Set(["endangered", "relevance", "size_desc", "size_asc", "seeders_desc", "recent", "name_asc"]);
+  if (validSorts.has(so)) {
+    state.sort = so;
+    state.userPickedSort = true;
   } else {
-    stage.classList.remove("origin-down");
-    btn.classList.remove("shutdown-active");
-    btn.setAttribute("aria-pressed", "false");
-    $("#sim-btn-text").textContent = "Simulate Origin Offline";
-    $("#origin-meta").textContent = "HTTP WebSeed";
-    $("#sim-status-label").textContent = "WebSeeds + Community P2P Peers Active";
-    $("#sim-speed-readout").textContent = "Hybrid Active";
-    $("#sim-mode-readout").textContent = "P2P + WebSeed";
+    state.sort = state.q ? "relevance" : "endangered";
+    state.userPickedSort = false;
   }
+  const pg = parseInt(params.get("page") || "1", 10);
+  state.page = Number.isFinite(pg) && pg >= 1 ? pg : 1;
+  const lm = parseInt(params.get("limit") || "25", 10);
+  state.limit = [25, 50, 100].includes(lm) ? lm : 25;
+}
+
+function writeExploreStateToURL() {
+  if (!window.history || !window.history.replaceState) return;
+  const params = new URLSearchParams();
+  if (state.q) params.set("q", state.q);
+  if (state.status) params.set("status", state.status);
+  if (state.type) params.set("type", state.type);
+  if (state.tier !== "-1") params.set("tier", state.tier);
+  if (state.license) params.set("license", state.license);
+  if (state.health) params.set("health", state.health);
+  if (state.tag) params.set("tag", state.tag);
+  if (state.userPickedSort && state.sort !== "endangered") params.set("sort", state.sort);
+  if (state.page > 1) params.set("page", String(state.page));
+  if (state.limit !== 25) params.set("limit", String(state.limit));
+  const qs = params.toString();
+  const hash = state.view === "explore" ? "" : `#${state.view}`;
+  const nextURL = window.location.pathname + (qs ? `?${qs}` : "") + hash;
+  window.history.replaceState(null, "", nextURL);
+}
+
+function syncExploreControlsUI() {
+  const searchInput = $("#hero-search");
+  if (searchInput && searchInput.value !== state.q) searchInput.value = state.q;
+  $("#search-clear-btn")?.classList.toggle("hidden", !state.q);
+  $$("#status-filters .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.status === state.status));
+  $$("#type-filters .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.type === state.type));
+  if ($("#tier-select")) $("#tier-select").value = state.tier;
+  if ($("#license-select")) $("#license-select").value = state.license;
+  if ($("#health-select")) $("#health-select").value = state.health;
+  if ($("#sort-select")) $("#sort-select").value = state.sort;
+  if ($("#page-size-select")) $("#page-size-select").value = String(state.limit);
+}
+
+function hasActiveFilters() {
+  return Boolean(
+    state.q ||
+    state.status ||
+    state.type ||
+    state.tier !== "-1" ||
+    state.license ||
+    state.health ||
+    state.tag
+  );
+}
+
+function resetExploreFilters() {
+  state.q = "";
+  state.status = "";
+  state.type = "";
+  state.tier = "-1";
+  state.license = "";
+  state.health = "";
+  state.tag = "";
+  state.sort = "endangered";
+  state.userPickedSort = false;
+  state.page = 1;
+  syncExploreControlsUI();
+  fetchRepos();
 }
 
 /* ================= SITE CONFIG (ZERO PLACEHOLDERS) ================= */
@@ -301,27 +373,146 @@ async function fetchAllEntriesForPlanner() {
   }
 }
 
-async function fetchRepos() {
+async function fetchRepos(scrollToTop = false) {
+  const seq = ++state.fetchSeq;
   const params = new URLSearchParams();
   if (state.q) params.set("q", state.q);
+  if (state.status) params.set("status", state.status);
   if (state.type) params.set("type", state.type);
   if (state.tier !== "-1") params.set("tier", state.tier);
+  if (state.license) params.set("license", state.license);
+  if (state.health) params.set("health", state.health);
+  if (state.tag) params.set("tag", state.tag);
   if (state.sort) params.set("sort", state.sort);
+  params.set("page", String(state.page));
+  params.set("limit", String(state.limit));
+
+  writeExploreStateToURL();
 
   try {
     const res = await fetch(`/api/v1/repos?${params.toString()}`);
     const data = await res.json();
-    let items = data.items || [];
-    if (state.status === "verified") {
-      items = items.filter((e) => e.has_torrent_blob);
-    } else if (state.status === "target") {
-      items = items.filter((e) => !e.has_torrent_blob);
+    if (seq !== state.fetchSeq) return; // Ignore stale out-of-order responses
+
+    const total = Number(data.total ?? (data.items || []).length);
+    const totalPages = Math.max(1, Number(data.total_pages ?? 1));
+    if (state.page > totalPages && total > 0) {
+      state.page = totalPages;
+      return fetchRepos(scrollToTop);
     }
-    state.filteredEntries = items;
+
+    state.filteredEntries = data.items || [];
+    state.total = total;
+    state.totalPages = totalPages;
+    if (data.facets) {
+      state.facets = data.facets;
+      renderFacets();
+    }
     renderCatalog();
+    renderResultsMeta();
+    renderPagination();
+
+    if (scrollToTop) {
+      const anchor = $(".catalog-section");
+      if (anchor) anchor.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
   } catch (err) {
+    if (seq !== state.fetchSeq) return;
     $("#catalog-container").innerHTML = `<div class="empty-state">Unable to load OpenFace catalog: ${escapeHTML(err.message)}</div>`;
   }
+}
+
+function renderFacets() {
+  const licSel = $("#license-select");
+  if (licSel && Array.isArray(state.facets.licenses)) {
+    const current = state.license;
+    const opts = [`<option value="">All Licenses</option>`];
+    let matchedCurrent = !current;
+    for (const f of state.facets.licenses) {
+      if (f.value.toLowerCase() === current.toLowerCase()) matchedCurrent = true;
+      opts.push(`<option value="${escapeHTML(f.value)}">${escapeHTML(f.value)} (${f.count})</option>`);
+    }
+    if (!matchedCurrent && current) {
+      opts.push(`<option value="${escapeHTML(current)}">${escapeHTML(current)}</option>`);
+    }
+    licSel.innerHTML = opts.join("");
+    licSel.value = current;
+  }
+
+  const tagBar = $("#tag-filter-bar");
+  if (tagBar && Array.isArray(state.facets.tags)) {
+    const skip = new Set(["safetensors", "llm"]);
+    const visible = state.facets.tags.filter((t) => !skip.has(t.value.toLowerCase())).slice(0, 12);
+    tagBar.innerHTML = visible.map((t) => {
+      const active = state.tag === t.value.toLowerCase();
+      return `<button type="button" class="topic-chip${active ? " active" : ""}" data-tag="${escapeHTML(t.value.toLowerCase())}">${escapeHTML(t.value)} <span class="topic-chip-count">${t.count}</span></button>`;
+    }).join("");
+  }
+}
+
+function renderResultsMeta() {
+  const summaryEl = $("#results-summary");
+  const resetBtn = $("#reset-filters-btn");
+  const active = hasActiveFilters();
+  resetBtn?.classList.toggle("hidden", !active);
+  $("#search-clear-btn")?.classList.toggle("hidden", !state.q);
+
+  if (!summaryEl) return;
+  if (state.total === 0) {
+    summaryEl.textContent = state.q
+      ? `0 repositories matching "${state.q}"`
+      : "0 repositories match your active filters";
+    return;
+  }
+  const start = (state.page - 1) * state.limit + 1;
+  const end = Math.min(state.total, start + state.filteredEntries.length - 1);
+  const noun = state.total === 1 ? "repository" : "repositories";
+  let text = `Showing ${start}–${end} of ${state.total} ${noun}`;
+  if (state.q) text += ` matching "${state.q}"`;
+  if (state.tag) text += ` · tag: ${state.tag}`;
+  summaryEl.textContent = text;
+}
+
+function buildPageRange(current, total) {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const pages = [1];
+  if (current > 3) pages.push("...");
+  const start = Math.max(2, current - 1);
+  const end = Math.min(total - 1, current + 1);
+  for (let p = start; p <= end; p++) pages.push(p);
+  if (current < total - 2) pages.push("...");
+  pages.push(total);
+  return pages;
+}
+
+function renderPagination() {
+  const bar = $("#pagination-bar");
+  const info = $("#pagination-info");
+  const pagesEl = $("#pagination-pages");
+  if (!bar || !info || !pagesEl) return;
+
+  if (state.total === 0) {
+    info.textContent = "0 results";
+    pagesEl.innerHTML = "";
+    return;
+  }
+
+  const start = (state.page - 1) * state.limit + 1;
+  const end = Math.min(state.total, start + state.filteredEntries.length - 1);
+  info.textContent = `Page ${state.page} of ${state.totalPages} · ${start}–${end} of ${state.total}`;
+
+  const range = buildPageRange(state.page, state.totalPages);
+  const btns = [];
+  btns.push(`<button type="button" class="page-btn" data-page="${state.page - 1}" ${state.page <= 1 ? "disabled" : ""}>← Prev</button>`);
+  for (const item of range) {
+    if (item === "...") {
+      btns.push(`<span class="page-ellipsis">…</span>`);
+    } else {
+      btns.push(`<button type="button" class="page-btn${item === state.page ? " active" : ""}" data-page="${item}" aria-current="${item === state.page ? "page" : "false"}">${item}</button>`);
+    }
+  }
+  btns.push(`<button type="button" class="page-btn" data-page="${state.page + 1}" ${state.page >= state.totalPages ? "disabled" : ""}>Next →</button>`);
+  pagesEl.innerHTML = btns.join("");
 }
 
 async function queueRepoForIndexing(entry) {
@@ -913,11 +1104,6 @@ function wireEvents() {
     });
   });
 
-  $("#sim-shutdown-btn").addEventListener("click", () => {
-    state.originShutdown = !state.originShutdown;
-    renderTopologySim();
-  });
-
   $$(".qtab").forEach((btn) => {
     btn.addEventListener("click", () => {
       $$(".qtab").forEach((b) => b.classList.remove("active"));
@@ -948,10 +1134,37 @@ function wireEvents() {
   let searchTimer;
   $("#hero-search").addEventListener("input", (e) => {
     clearTimeout(searchTimer);
+    const val = e.target.value.trim();
+    $("#search-clear-btn")?.classList.toggle("hidden", !val);
     searchTimer = setTimeout(() => {
-      state.q = e.target.value.trim();
+      state.q = val;
+      state.page = 1;
+      if (!state.userPickedSort) {
+        state.sort = val ? "relevance" : "endangered";
+        if ($("#sort-select")) $("#sort-select").value = state.sort;
+      }
       fetchRepos();
     }, 150);
+  });
+
+  $("#search-clear-btn")?.addEventListener("click", () => {
+    state.q = "";
+    state.page = 1;
+    if (!state.userPickedSort) state.sort = "endangered";
+    syncExploreControlsUI();
+    fetchRepos();
+    $("#hero-search")?.focus();
+  });
+
+  $("#reset-filters-btn")?.addEventListener("click", resetExploreFilters);
+
+  $("#tag-filter-bar")?.addEventListener("click", (e) => {
+    const chip = e.target.closest(".topic-chip");
+    if (!chip) return;
+    const tag = chip.dataset.tag || "";
+    state.tag = state.tag === tag ? "" : tag;
+    state.page = 1;
+    fetchRepos();
   });
 
   $("#status-filters").addEventListener("click", (e) => {
@@ -960,6 +1173,7 @@ function wireEvents() {
     $$("#status-filters .seg-btn").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     state.status = btn.dataset.status;
+    state.page = 1;
     fetchRepos();
   });
 
@@ -969,16 +1183,49 @@ function wireEvents() {
     $$("#type-filters .seg-btn").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     state.type = btn.dataset.type;
+    state.page = 1;
     fetchRepos();
   });
 
   $("#tier-select").addEventListener("change", (e) => {
     state.tier = e.target.value;
+    state.page = 1;
+    fetchRepos();
+  });
+
+  $("#license-select")?.addEventListener("change", (e) => {
+    state.license = e.target.value;
+    state.page = 1;
+    fetchRepos();
+  });
+
+  $("#health-select")?.addEventListener("change", (e) => {
+    state.health = e.target.value;
+    state.page = 1;
     fetchRepos();
   });
 
   $("#sort-select").addEventListener("change", (e) => {
     state.sort = e.target.value;
+    state.userPickedSort = true;
+    state.page = 1;
+    fetchRepos();
+  });
+
+  $("#pagination-pages")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-page]");
+    if (!btn || btn.disabled) return;
+    const nextPage = parseInt(btn.dataset.page, 10);
+    if (!Number.isFinite(nextPage) || nextPage < 1 || nextPage > state.totalPages || nextPage === state.page) return;
+    state.page = nextPage;
+    fetchRepos(true);
+  });
+
+  $("#page-size-select")?.addEventListener("change", (e) => {
+    const nextLimit = parseInt(e.target.value, 10);
+    if (![25, 50, 100].includes(nextLimit)) return;
+    state.limit = nextLimit;
+    state.page = 1;
     fetchRepos();
   });
 
@@ -1113,10 +1360,17 @@ function wireEvents() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  readExploreStateFromURL();
   wireEvents();
+  syncExploreControlsUI();
   window.addEventListener("hashchange", syncViewFromHash);
+  window.addEventListener("popstate", () => {
+    readExploreStateFromURL();
+    syncExploreControlsUI();
+    syncViewFromHash();
+    fetchRepos();
+  });
   syncViewFromHash();
-  renderTopologySim();
   loadSiteConfig();
   fetchStats();
   fetchRepos();
