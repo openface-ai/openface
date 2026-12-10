@@ -1177,8 +1177,21 @@ details.manifest-fold pre {
   .repo-row-actions { display: none; }
   .two-col-studio { grid-template-columns: 1fr; }
 }
-@media (max-width: 600px) {
-  .topbar-right .btn-primary-sm { display: none; }
-  .app-nav { gap: 2px; }
-  .nav-tab { padding: 5px 8px; font-size: 0.78rem; }
+@media (max-width: 680px) {
+  .topbar { height: auto; padding: 10px 0; }
+  .topbar-inner { flex-wrap: wrap; gap: 10px; }
+  .topbar-left { display: contents; }
+  .brand { order: 1; margin-right: 0; }
+  .topbar-right { order: 2; gap: 8px; }
+  .topbar-right .btn-primary-sm { padding: 6px 10px; font-size: 0.76rem; }
+  .app-nav {
+    order: 3;
+    width: 100%;
+    justify-content: space-between;
+    gap: 2px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    overflow-x: auto;
+  }
+  .nav-tab { padding: 5px 8px; font-size: 0.78rem; white-space: nowrap; }
 }
