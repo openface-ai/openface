@@ -1,0 +1,13 @@
+{
+  "github_repo": "openface-ai/openface",
+  "docker_image": "ghcr.io/openface-ai/openface-seeder:latest",
+  "opencollective_url": "",
+  "github_sponsors_url": "",
+  "contact_email": "",
+  "crypto": {
+    "btc": "bc1paphr2wrrwtuta97j6ja89fk4fwjm9p7t5qdxnkn9799wnfrv4adqpyppcw",
+    "eth": "0x784d40d7E013f6301327fCf3E5eC4cd9A8449090",
+    "sol": "6JKn8TNoiqJMo55ypVQ61hWKe5sfvkvpFJHjJxGKoMHj",
+    "xmr": ""
+  }
+}

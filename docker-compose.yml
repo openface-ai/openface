@@ -1,0 +1,76 @@
+services:
+  openface-api:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.api
+    container_name: openface-api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - openface-catalog:/data
+    environment:
+      - OPENFACE_ADDR=:8080
+      - OPENFACE_DATA_DIR=/data
+      - OPENFACE_SCRAPE_TRACKERS=true
+      - OPENFACE_TRUST_PROXY=true
+      - OPENFACE_TRUSTED_WITNESSES=${OPENFACE_TRUSTED_WITNESSES:-}
+      - OPENFACE_PUBLISH_TOKEN=${OPENFACE_PUBLISH_TOKEN:-}
+
+  openface-seeder:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.seeder
+    container_name: openface-seeder
+    restart: unless-stopped
+    depends_on:
+      - openface-api
+    ports:
+      - "6881:6881/tcp"
+      - "6881:6881/udp"
+    volumes:
+      - openface-seeder-data:/data
+      - openface-watch:/data/watch
+    environment:
+      - OPENFACE_API=http://openface-api:8080
+      - STORAGE_BUDGET=${STORAGE_BUDGET:-500GB}
+      - STRATEGY=${STRATEGY:-endangered-first}
+      - ENABLE_P2P=true
+      - OPENFACE_REGION=${OPENFACE_REGION:-global}
+
+  # Zero-disk distributed indexer worker (enable with: docker compose --profile worker up -d)
+  openface-worker:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.seeder
+    profiles: ["worker"]
+    container_name: openface-worker
+    restart: unless-stopped
+    depends_on:
+      - openface-api
+    environment:
+      - OPENFACE_PUBLISH_TOKEN=${OPENFACE_PUBLISH_TOKEN:-}
+      - HF_TOKEN=${HF_TOKEN:-}
+    entrypoint: ["/usr/local/bin/openface", "worker", "--api", "http://openface-api:8080", "--worker-id", "primary-worker"]
+
+  # Production automatic Let's Encrypt HTTPS for openface.co (docker compose --profile prod up -d)
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["prod"]
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - openface-api
+
+volumes:
+  openface-catalog:
+  openface-seeder-data:
+  openface-watch:
+  caddy-data:
+  caddy-config:

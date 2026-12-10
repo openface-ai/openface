@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openface.co/schemas/manifest.v1.schema.json",
+  "title": "OpenFace Repository Snapshot Manifest v1",
+  "description": "Immutable, cryptographically verifiable descriptor for an archived open-source AI model or dataset snapshot.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "repo_id",
+    "repo_type",
+    "revision",
+    "total_size_bytes",
+    "piece_length",
+    "infohash_v1",
+    "infohash_v2",
+    "magnet_uri",
+    "files",
+    "security",
+    "created_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "openface.manifest.v1"
+    },
+    "repo_id": {
+      "type": "string",
+      "description": "Upstream repository identifier, e.g. Qwen/Qwen2.5-7B-Instruct"
+    },
+    "repo_type": {
+      "type": "string",
+      "enum": ["model", "dataset"]
+    },
+    "revision": {
+      "type": "string",
+      "description": "Exact upstream Git commit SHA pinned by this archive"
+    },
+    "upstream_url": {
+      "type": "string",
+      "format": "uri"
+    },
+    "license": {
+      "type": "string"
+    },
+    "tier": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2,
+      "description": "0 = Noah's Ark Core, 1 = High-Value Ecosystem, 2 = Long-Tail On-Demand"
+    },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "summary": {
+      "type": "string"
+    },
+    "total_size_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "piece_length": {
+      "type": "integer",
+      "minimum": 16384
+    },
+    "infohash_v1": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "infohash_v2": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "magnet_uri": {
+      "type": "string",
+      "pattern": "^magnet:\\?"
+    },
+    "webseeds": {
+      "type": "array",
+      "items": { "type": "string", "format": "uri" }
+    },
+    "trackers": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "size_bytes", "sha256"],
+        "properties": {
+          "path": { "type": "string" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "pieces_root": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "format": { "type": "string" }
+        }
+      }
+    },
+    "security": {
+      "type": "object",
+      "required": ["status", "has_pickle_files"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["safe", "caution_pickle", "unknown"]
+        },
+        "has_pickle_files": { "type": "boolean" },
+        "pickle_files": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "notes": { "type": "string" }
+      }
+    },
+    "attestations": {
+      "type": "array",
+      "description": "Ed25519 witness signatures over the canonical manifest digest",
+      "items": {
+        "type": "object",
+        "required": ["witness_id", "public_key_hex", "signature_hex", "signed_at"],
+        "properties": {
+          "witness_id": { "type": "string" },
+          "public_key_hex": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "signature_hex": { "type": "string", "pattern": "^[0-9a-f]{128}$" },
+          "signed_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

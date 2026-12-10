@@ -1,0 +1,259 @@
+// Package p2p wraps github.com/anacrolix/torrent to provide native pure-Go BitTorrent,
+// Mainline DHT, PEX, BEP-19 WebSeed, and exact per-file selective downloading for OpenFace.
+package p2p
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/metainfo"
+	"github.com/anacrolix/torrent/storage"
+
+	"github.com/openface-ai/openface/pkg/catalog"
+)
+
+// Config configures the embedded OpenFace BitTorrent P2P swarm client.
+type Config struct {
+	DataDir    string
+	ListenPort int  // 0 = ephemeral port
+	Seed       bool // Continue seeding pieces back to the swarm
+	DisableDHT bool
+}
+
+// SwarmStats reports live telemetry from the embedded P2P engine.
+type SwarmStats struct {
+	ActiveTorrents int   `json:"active_torrents"`
+	ConnectedPeers int   `json:"connected_peers"`
+	BytesRead      int64 `json:"bytes_read"`
+	BytesWritten   int64 `json:"bytes_written"`
+}
+
+// Engine manages native BitTorrent/DHT/WebSeed swarms inside OpenFace binaries.
+type Engine struct {
+	client  *torrent.Client
+	dataDir string
+}
+
+// NewEngine starts a pure-Go BitTorrent + Mainline DHT + WebSeed engine.
+func NewEngine(cfg Config) (*Engine, error) {
+	if cfg.DataDir == "" {
+		cfg.DataDir = filepath.Join(os.TempDir(), "openface-p2p")
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	tc := torrent.NewDefaultClientConfig()
+	tc.DataDir = cfg.DataDir
+	tc.DefaultStorage = storage.NewFile(cfg.DataDir)
+	tc.Seed = cfg.Seed
+	tc.NoDHT = cfg.DisableDHT
+	tc.ListenPort = cfg.ListenPort
+	tc.HTTPUserAgent = "openface-p2p/1.0 (+https://openface.co)"
+
+	cl, err := torrent.NewClient(tc)
+	if err != nil {
+		return nil, fmt.Errorf("p2p: start client: %w", err)
+	}
+	return &Engine{client: cl, dataDir: cfg.DataDir}, nil
+}
+
+// Close gracefully shuts down the embedded BitTorrent client.
+func (e *Engine) Close() {
+	if e != nil && e.client != nil {
+		e.client.Close()
+	}
+}
+
+// AddTorrentBytes loads a canonical .torrent blob immediately (zero magnet metadata delay).
+func (e *Engine) AddTorrentBytes(raw []byte) (*torrent.Torrent, error) {
+	mi, err := metainfo.Load(bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("p2p: load metainfo: %w", err)
+	}
+	return e.client.AddTorrent(mi)
+}
+
+// AddMagnet joins a swarm by hybrid Magnet URI (with embedded trackers and BEP-19 WebSeeds).
+func (e *Engine) AddMagnet(magnetURI string) (*torrent.Torrent, error) {
+	return e.client.AddMagnet(magnetURI)
+}
+
+// SeedArchive adds an OpenFace archive (preferring raw .torrent bytes over magnet) and starts
+// downloading/seeding it continuously via Mainline DHT + PEX + BEP-19 WebSeeds.
+func (e *Engine) SeedArchive(torrentBytes []byte, magnetURI string) (*torrent.Torrent, error) {
+	var t *torrent.Torrent
+	var err error
+	if len(torrentBytes) > 0 {
+		t, err = e.AddTorrentBytes(torrentBytes)
+	} else {
+		t, err = e.AddMagnet(magnetURI)
+	}
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		<-t.GotInfo()
+		t.DownloadAll()
+	}()
+	return t, nil
+}
+
+// FetchFile implements hfproxy.P2PFileFetcher: selectively downloads ONLY relPath from a
+// multi-file OpenFace torrent (leveraging BEP-52 piece padding for exact zero-waste alignment)
+// and writes the verified bytes atomically to destPath.
+func (e *Engine) FetchFile(ctx context.Context, entry *catalog.Entry, relPath, destPath string) error {
+	if entry == nil || entry.Manifest.MagnetURI == "" {
+		return fmt.Errorf("p2p: missing magnet URI")
+	}
+
+	t, err := e.AddMagnet(entry.Manifest.MagnetURI)
+	if err != nil {
+		return err
+	}
+
+	// Bound metadata lookup so firewalled networks fall back to 16x parallel HTTP WebSeed quickly.
+	metaCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	select {
+	case <-t.GotInfo():
+	case <-metaCtx.Done():
+		return fmt.Errorf("p2p: metadata lookup timed out (falling back to parallel WebSeed)")
+	}
+
+	normTarget := strings.TrimPrefix(filepath.ToSlash(relPath), "/")
+	var matched *torrent.File
+	for _, f := range t.Files() {
+		// DisplayPath includes torrent root dir; strip leading root segment to compare relative path.
+		dp := filepath.ToSlash(f.DisplayPath())
+		if idx := strings.Index(dp, "/"); idx >= 0 {
+			dp = dp[idx+1:]
+		}
+		if dp == normTarget || filepath.ToSlash(f.DisplayPath()) == normTarget {
+			matched = f
+		} else {
+			f.SetPriority(torrent.PiecePriorityNone)
+		}
+	}
+	if matched == nil {
+		return fmt.Errorf("p2p: file %q not found in torrent %s", relPath, t.Name())
+	}
+
+	matched.SetPriority(torrent.PiecePriorityNormal)
+	matched.Download()
+
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return err
+	}
+	tmpPath := fmt.Sprintf("%s.%d.p2p.tmp", destPath, time.Now().UnixNano())
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	reader := matched.NewReader()
+	defer reader.Close()
+	reader.SetReadahead(4 * 1024 * 1024)
+
+	var expectedSHA string
+	for _, fe := range entry.Manifest.Files {
+		if strings.TrimPrefix(filepath.ToSlash(fe.Path), "/") == normTarget {
+			expectedSHA = fe.SHA256
+			break
+		}
+	}
+
+	out, err := os.Create(tmpPath)
+	if err != nil {
+		return err
+	}
+	hasher := sha256.New()
+	copyErrCh := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.MultiWriter(out, hasher), reader)
+		copyErrCh <- err
+	}()
+
+	select {
+	case <-ctx.Done():
+		_ = reader.Close()
+		<-copyErrCh
+		_ = out.Close()
+		return ctx.Err()
+	case err := <-copyErrCh:
+		closeErr := out.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	if expectedSHA != "" && !strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), expectedSHA) {
+		return fmt.Errorf("p2p: SHA-256 verification failed for %s", relPath)
+	}
+	return os.Rename(tmpPath, destPath)
+}
+
+// DownloadRepo downloads an entire repository via P2P + WebSeed swarming with live progress callbacks.
+func (e *Engine) DownloadRepo(ctx context.Context, torrentBytes []byte, magnetURI string, onProgress func(done, total int64, peers int)) (*torrent.Torrent, error) {
+	var t *torrent.Torrent
+	var err error
+	if len(torrentBytes) > 0 {
+		t, err = e.AddTorrentBytes(torrentBytes)
+	} else {
+		t, err = e.AddMagnet(magnetURI)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	select {
+	case <-t.GotInfo():
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	t.DownloadAll()
+	total := t.Length()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		done := t.BytesCompleted()
+		if onProgress != nil {
+			onProgress(done, total, t.Stats().ActivePeers)
+		}
+		if done >= total {
+			return t, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// Stats aggregates live P2P swarm activity across all active torrents.
+func (e *Engine) Stats() SwarmStats {
+	var st SwarmStats
+	if e == nil || e.client == nil {
+		return st
+	}
+	torrents := e.client.Torrents()
+	st.ActiveTorrents = len(torrents)
+	for _, t := range torrents {
+		ts := t.Stats()
+		st.ConnectedPeers += ts.ActivePeers
+		st.BytesRead += ts.BytesReadData.Int64()
+		st.BytesWritten += ts.BytesWrittenData.Int64()
+	}
+	return st
+}

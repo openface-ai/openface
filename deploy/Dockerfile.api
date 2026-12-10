@@ -1,0 +1,27 @@
+FROM golang:alpine AS builder
+ENV GOTOOLCHAIN=auto
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY pkg ./pkg
+COPY cmd/openface-api ./cmd/openface-api
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/openface-api ./cmd/openface-api
+
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates tzdata && \
+    adduser -D -H -u 10001 openface
+WORKDIR /app
+COPY --from=builder /out/openface-api /usr/local/bin/openface-api
+COPY web ./web
+COPY spec ./spec
+RUN mkdir -p /data && chown -R openface:openface /data /app
+USER openface
+ENV OPENFACE_ADDR=:8080 \
+    OPENFACE_DATA_DIR=/data \
+    OPENFACE_SEED_FILE=/app/spec/seed_tier0_noahs_ark.json \
+    OPENFACE_WEB_DIR=/app/web \
+    OPENFACE_SCRAPE_TRACKERS=true \
+    OPENFACE_TRUST_PROXY=true
+EXPOSE 8080
+VOLUME ["/data"]
+ENTRYPOINT ["/usr/local/bin/openface-api"]

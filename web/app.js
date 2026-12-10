@@ -1,0 +1,798 @@
+const state = {
+  view: "explore",
+  q: "",
+  status: "", // "", "verified", "target"
+  type: "",
+  tier: "-1",
+  sort: "endangered",
+  layout: "list",
+  budget: "500GB",
+  originShutdown: false,
+  allEntries: [],
+  filteredEntries: [],
+  siteConfig: {
+    github_repo: "openface-ai/openface",
+    docker_image: "ghcr.io/openface-ai/openface-seeder:latest",
+    opencollective_url: "",
+    github_sponsors_url: "",
+    contact_email: "",
+    crypto: { btc: "", eth: "", sol: "", xmr: "" },
+  },
+};
+
+const BUDGET_BYTES = {
+  "100GB": 100e9,
+  "500GB": 500e9,
+  "2TB": 2e12,
+  "20TB": 20e12,
+};
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1000)), units.length - 1);
+  return `${(bytes / Math.pow(1000, i)).toFixed(i >= 3 ? 1 : 0)} ${units[i]}`;
+}
+
+function escapeHTML(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function seederLabel(n) {
+  return `${n} ${n === 1 ? "seeder" : "seeders"}`;
+}
+
+function showToast(msg) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.remove("hidden");
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer = setTimeout(() => t.classList.add("hidden"), 2400);
+}
+
+async function copyText(text, label = "Copied to clipboard") {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(label);
+  } catch {
+    showToast("Copy failed — select manually");
+  }
+}
+
+/* ================= VIEW SWITCHING ================= */
+function switchView(viewName) {
+  state.view = viewName;
+  $$(".view").forEach((el) => el.classList.toggle("active", el.id === `view-${viewName}`));
+  $$(".nav-tab").forEach((btn) => {
+    const active = btn.dataset.view === viewName;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+  window.scrollTo({ top: 0, behavior: "instant" });
+  if (viewName === "swarm") renderRescuePlanner();
+  if (viewName === "archive") fetchArchiveJobs();
+}
+
+/* ================= INTERACTIVE RESILIENCE DEMO ================= */
+function renderTopologySim() {
+  const stage = $("#sim-stage");
+  const btn = $("#sim-shutdown-btn");
+  if (state.originShutdown) {
+    stage.classList.add("origin-down");
+    btn.classList.add("shutdown-active");
+    btn.setAttribute("aria-pressed", "true");
+    $("#sim-btn-text").textContent = "Restore Origin";
+    $("#origin-meta").textContent = "Offline / Blocked";
+    $("#sim-status-label").textContent = "Origin Offline — Community Swarm Continues Serving";
+    $("#sim-speed-readout").textContent = "P2P Serving";
+    $("#sim-mode-readout").textContent = "Pure P2P Swarm";
+  } else {
+    stage.classList.remove("origin-down");
+    btn.classList.remove("shutdown-active");
+    btn.setAttribute("aria-pressed", "false");
+    $("#sim-btn-text").textContent = "Simulate Origin Offline";
+    $("#origin-meta").textContent = "HTTP WebSeed";
+    $("#sim-status-label").textContent = "WebSeeds + Community P2P Peers Active";
+    $("#sim-speed-readout").textContent = "Hybrid Active";
+    $("#sim-mode-readout").textContent = "P2P + WebSeed";
+  }
+}
+
+/* ================= SITE CONFIG (ZERO PLACEHOLDERS) ================= */
+async function loadSiteConfig() {
+  try {
+    const res = await fetch("/site-config.json");
+    if (res.ok) {
+      const cfg = await res.json();
+      state.siteConfig = { ...state.siteConfig, ...cfg };
+    }
+  } catch {
+    // Use defaults
+  }
+  renderFundingChannels();
+  renderRescuePlanner();
+}
+
+function renderFundingChannels() {
+  const box = $("#fund-channels-list");
+  if (!box) return;
+  const cfg = state.siteConfig;
+  const rows = [];
+
+  if (cfg.opencollective_url) {
+    rows.push(`
+      <div class="fund-row">
+        <div>
+          <strong>Open Source Collective</strong>
+          <div class="subcopy-sm">Transparent public ledger for recurring community backing</div>
+        </div>
+        <a class="btn-outline-sm" href="${escapeHTML(cfg.opencollective_url)}" target="_blank" rel="noopener">Sponsor</a>
+      </div>
+    `);
+  }
+
+  if (cfg.github_sponsors_url) {
+    rows.push(`
+      <div class="fund-row">
+        <div>
+          <strong>GitHub Sponsors</strong>
+          <div class="subcopy-sm">Directly fund OpenFace development and seed infrastructure</div>
+        </div>
+        <a class="btn-outline-sm" href="${escapeHTML(cfg.github_sponsors_url)}" target="_blank" rel="noopener">Sponsor</a>
+      </div>
+    `);
+  }
+
+  if (cfg.contact_email) {
+    rows.push(`
+      <div class="fund-row">
+        <div>
+          <strong>University Mirrors &amp; Super-Seed Sponsorship</strong>
+          <div class="subcopy-sm">Partner with idle academic bandwidth or sponsor Tier-0 super-seed nodes</div>
+        </div>
+        <a class="btn-outline-sm" href="mailto:${escapeHTML(cfg.contact_email)}">Contact</a>
+      </div>
+    `);
+  }
+
+  const hasCrypto = cfg.crypto && (cfg.crypto.btc || cfg.crypto.eth || cfg.crypto.sol || cfg.crypto.xmr);
+  if (hasCrypto) {
+    const nets = [
+      cfg.crypto.btc ? "BTC" : "",
+      cfg.crypto.eth ? "ETH" : "",
+      cfg.crypto.sol ? "SOL" : "",
+      cfg.crypto.xmr ? "XMR" : "",
+    ].filter(Boolean).join(" / ");
+    rows.push(`
+      <div class="fund-row">
+        <div>
+          <strong>Crypto Donations (${nets})</strong>
+          <div class="subcopy-sm">Direct archival &amp; bandwidth funding for OpenFace infrastructure</div>
+        </div>
+        <button class="btn-outline-sm" id="show-crypto-btn">View Addresses</button>
+      </div>
+    `);
+  }
+
+  // Always show real, actionable zero-cost ways to help today!
+  rows.push(`
+    <div class="fund-row">
+      <div>
+        <strong>Contribute Storage or Bandwidth Today</strong>
+        <div class="subcopy-sm">The highest-impact contribution is running a Docker seeder or zero-disk witness worker</div>
+      </div>
+      <button class="btn-outline-sm" data-view-jump="swarm">Plan Pledge</button>
+    </div>
+  `);
+
+  if (cfg.github_repo) {
+    rows.push(`
+      <div class="fund-row">
+        <div>
+          <strong>Open-Source Protocol &amp; Code (${escapeHTML(cfg.github_repo)})</strong>
+          <div class="subcopy-sm">Inspect the MIT-licensed packer, CLI, and gateway or open a pull request</div>
+        </div>
+        <a class="btn-outline-sm" href="https://github.com/${escapeHTML(cfg.github_repo)}" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    `);
+  }
+
+  box.innerHTML = rows.join("");
+
+  const cryptoBtn = $("#show-crypto-btn");
+  if (cryptoBtn) cryptoBtn.addEventListener("click", openCryptoDrawer);
+  box.querySelectorAll("[data-view-jump]").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.viewJump));
+  });
+}
+
+/* ================= DATA FETCHING ================= */
+async function fetchStats() {
+  try {
+    const res = await fetch("/api/v1/stats");
+    const st = await res.json();
+    const verified = st.verified_repos ?? 0;
+    const total = st.total_repos ?? 0;
+    const pending = st.pending_targets ?? Math.max(0, total - verified);
+
+    $("#stat-verified").textContent = verified;
+    $("#stat-verified-bytes").textContent = verified > 0
+      ? `${formatBytes(st.verified_bytes)} verified (.torrent)`
+      : `Run openface index-hf to verify`;
+
+    $("#stat-repos").textContent = total;
+    $("#stat-breakdown").textContent = `${st.total_models ?? 0} models · ${st.total_datasets ?? 0} datasets`;
+
+    $("#stat-nodes").textContent = st.active_seed_nodes ?? 0;
+    const qJobs = st.queued_jobs ?? 0;
+    $("#stat-queue-sub").textContent = `${qJobs} ${qJobs === 1 ? "job" : "jobs"} queued`;
+
+    $("#nav-endangered-count").textContent = pending;
+
+    const pct = st.tier0_coverage_pct ?? 0;
+    $("#stat-coverage").textContent = `${pct}%`;
+    $("#stat-coverage-bar").style.width = `${pct}%`;
+  } catch (err) {
+    console.error("stats error", err);
+  }
+}
+
+async function fetchAllEntriesForPlanner() {
+  try {
+    const res = await fetch("/api/v1/repos?sort=endangered&limit=200");
+    const data = await res.json();
+    state.allEntries = data.items || [];
+    renderRescuePlanner();
+  } catch (err) {
+    console.error("planner fetch error", err);
+  }
+}
+
+async function fetchRepos() {
+  const params = new URLSearchParams();
+  if (state.q) params.set("q", state.q);
+  if (state.type) params.set("type", state.type);
+  if (state.tier !== "-1") params.set("tier", state.tier);
+  if (state.sort) params.set("sort", state.sort);
+
+  try {
+    const res = await fetch(`/api/v1/repos?${params.toString()}`);
+    const data = await res.json();
+    let items = data.items || [];
+    if (state.status === "verified") {
+      items = items.filter((e) => e.has_torrent_blob);
+    } else if (state.status === "target") {
+      items = items.filter((e) => !e.has_torrent_blob);
+    }
+    state.filteredEntries = items;
+    renderCatalog();
+  } catch (err) {
+    $("#catalog-container").innerHTML = `<div class="empty-state">Unable to load OpenFace catalog: ${escapeHTML(err.message)}</div>`;
+  }
+}
+
+async function queueRepoForIndexing(entry) {
+  const m = entry.manifest;
+  try {
+    const res = await fetch("/api/v1/archive/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        repo_id: m.repo_id,
+        repo_type: m.repo_type,
+        revision: m.revision || "main",
+        submitted_by: "catalog-ui",
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Queue failed");
+    showToast(`Queued ${m.repo_id} for indexing (job #${data.id})`);
+    fetchStats();
+    fetchArchiveJobs();
+  } catch (err) {
+    showToast(`Could not queue: ${err.message}`);
+  }
+}
+
+/* ================= CATALOG RENDERING (100% TRUTHFUL) ================= */
+function renderStatusBadge(entry) {
+  if (!entry.has_torrent_blob) {
+    return `<span class="health-badge hb-vulnerable"><span class="dot dot-warn"></span>Needs Index</span>`;
+  }
+  const hb = entry.health === "immortal" ? "hb-immortal" : entry.health === "vulnerable" ? "hb-vulnerable" : "hb-endangered";
+  const dot = entry.health === "immortal" ? "dot-safe" : entry.health === "vulnerable" ? "dot-warn" : "dot-danger";
+  return `<span class="health-badge ${hb}"><span class="dot ${dot}"></span>${escapeHTML(seederLabel(entry.seeder_count))}</span>`;
+}
+
+function renderRowActions(entry, idx) {
+  if (entry.has_torrent_blob) {
+    return `
+      <button class="row-act-btn" data-action="magnet" data-idx="${idx}">Magnet</button>
+      <button class="row-act-btn" data-action="pull" data-idx="${idx}">Pull</button>
+    `;
+  }
+  return `
+    <button class="row-act-btn" data-action="queue" data-idx="${idx}">Queue Index</button>
+    <button class="row-act-btn" data-action="cli-index" data-idx="${idx}">CLI Index</button>
+  `;
+}
+
+function renderCatalog() {
+  const box = $("#catalog-container");
+  box.className = state.layout === "grid" ? "catalog-grid" : "catalog-list";
+
+  if (!state.filteredEntries.length) {
+    box.innerHTML = `<div class="empty-state">No repositories match your filter. Switch to the Archive tab to submit any public Hugging Face repository.</div>`;
+    return;
+  }
+
+  if (state.layout === "grid") {
+    box.innerHTML = state.filteredEntries.map((entry, idx) => {
+      const m = entry.manifest;
+      const tierChip = m.tier === 0 ? `<span class="tag-chip tag-ark">Tier 0 Ark</span>` : `<span class="tag-chip">Tier ${m.tier}</span>`;
+      const stateChip = entry.has_torrent_blob
+        ? `<span class="tag-chip tag-safe">Verified .torrent</span>`
+        : `<span class="tag-chip">Ark Target</span>`;
+
+      return `
+        <article class="repo-card" data-open-idx="${idx}">
+          <div class="repo-row-title">
+            <span class="repo-name">${escapeHTML(m.repo_id)}</span>
+          </div>
+          <p class="repo-card-desc">${escapeHTML(m.summary || "Open-source AI repository tracked in OpenFace.")}</p>
+          <div class="repo-card-meta">
+            <span class="tag-chip">${escapeHTML(m.repo_type.toUpperCase())}</span>
+            ${tierChip}
+            <span class="tag-chip">${escapeHTML(m.license || "unknown")}</span>
+            <span class="tag-chip">${formatBytes(m.total_size_bytes)}</span>
+            ${stateChip}
+          </div>
+          <div class="repo-card-foot">
+            ${renderStatusBadge(entry)}
+            <div class="repo-row-actions">${renderRowActions(entry, idx)}</div>
+          </div>
+        </article>
+      `;
+    }).join("");
+    return;
+  }
+
+  box.innerHTML = state.filteredEntries.map((entry, idx) => {
+    const m = entry.manifest;
+    const tierChip = m.tier === 0 ? `<span class="tag-chip tag-ark">Tier 0</span>` : `<span class="tag-chip">T${m.tier}</span>`;
+    const verifiedChip = entry.has_torrent_blob
+      ? `<span class="tag-chip tag-safe">Verified</span>`
+      : `<span class="tag-chip">Target</span>`;
+
+    return `
+      <div class="repo-row" data-open-idx="${idx}">
+        <div class="repo-row-main">
+          <div class="repo-row-title">
+            <span class="repo-name">${escapeHTML(m.repo_id)}</span>
+            <span class="tag-chip">${escapeHTML(m.repo_type)}</span>
+            ${tierChip}
+            ${verifiedChip}
+          </div>
+          <div class="repo-desc">${escapeHTML(m.summary || "Open-source AI repository tracked in OpenFace.")}</div>
+        </div>
+        <div class="repo-row-tags">
+          <span class="tag-chip">${escapeHTML(m.license || "unknown")}</span>
+          <span class="tag-chip">${formatBytes(m.total_size_bytes)}</span>
+        </div>
+        ${renderStatusBadge(entry)}
+        <div class="repo-row-actions">${renderRowActions(entry, idx)}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+/* ================= SLIDE-OVER ASSET INSPECTOR DRAWER ================= */
+function openAssetDrawer(entry) {
+  const m = entry.manifest;
+  const origin = window.location.origin;
+
+  $("#drawer-kicker").textContent = entry.has_torrent_blob
+    ? `VERIFIED ${m.repo_type.toUpperCase()} · TIER ${m.tier} · COMMIT ${m.revision.slice(0, 12)}`
+    : `ARK TARGET (${m.repo_type.toUpperCase()}) · TIER ${m.tier} · AWAITING FIRST INDEX`;
+  $("#drawer-title").textContent = m.repo_id;
+
+  const pullCmd = `openface pull --type ${m.repo_type} --repo ${m.repo_id} --catalog ${origin}`;
+  const hfCmd = `openface serve --addr 127.0.0.1:8081 --catalog ${origin}\nexport HF_ENDPOINT=http://127.0.0.1:8081`;
+  const indexCmd = `openface index-hf --type ${m.repo_type} --repo ${m.repo_id} --tier ${m.tier} --publish ${origin}`;
+
+  let mainPanel = "";
+  if (entry.has_torrent_blob) {
+    mainPanel = `
+      <div>
+        <div class="drawer-tabs" id="drawer-cmd-tabs">
+          <button class="dtab active" data-dtab="pull">CLI Pull</button>
+          <button class="dtab" data-dtab="hf">HF_ENDPOINT</button>
+          <button class="dtab" data-dtab="bt">BitTorrent / .torrent</button>
+        </div>
+
+        <div id="dpanel-pull" class="code-surface">
+          <div class="code-surface-head">
+            <span>Verified Multi-Source Download</span>
+            <button class="copy-chip" data-copy="${escapeHTML(pullCmd)}">Copy</button>
+          </div>
+          <pre>${escapeHTML(pullCmd)}</pre>
+        </div>
+
+        <div id="dpanel-hf" class="code-surface hidden">
+          <div class="code-surface-head">
+            <span>Drop-In Hugging Face Proxy</span>
+            <button class="copy-chip" data-copy="${escapeHTML(hfCmd)}">Copy</button>
+          </div>
+          <pre>${escapeHTML(hfCmd)}</pre>
+        </div>
+
+        <div id="dpanel-bt" class="code-surface hidden">
+          <div class="code-surface-head">
+            <span>Hybrid BitTorrent v2 + WebSeed Magnet</span>
+            <button class="copy-chip" data-copy="${escapeHTML(m.magnet_uri)}">Copy Magnet</button>
+          </div>
+          <pre>${escapeHTML(m.magnet_uri)}</pre>
+          <div style="padding: 10px 12px; border-top: 1px solid var(--border);">
+            <a class="btn-outline-sm" href="/api/v1/torrents/${encodeURIComponent(m.infohash_v2)}.torrent">Download .torrent file</a>
+          </div>
+        </div>
+      </div>
+
+      <div class="surface-card" style="padding:14px;">
+        <h4 style="margin-bottom:10px;">Cryptographic Provenance</h4>
+        <table class="ledger-table" style="font-size:0.78rem;">
+          <tbody>
+            <tr><td>Pinned Commit</td><td class="mono right">${escapeHTML(m.revision.slice(0, 16))}…</td></tr>
+            <tr><td>BEP-52 InfoHash v2</td><td class="mono right" title="${escapeHTML(m.infohash_v2)}">${escapeHTML(m.infohash_v2.slice(0, 22))}…</td></tr>
+            <tr><td>Hybrid InfoHash v1</td><td class="mono right">${escapeHTML(m.infohash_v1.slice(0, 22))}…</td></tr>
+            <tr><td>Indexed Files</td><td class="mono right">${m.files?.length || 0} files (${formatBytes(m.piece_length)} pieces)</td></tr>
+            <tr><td>Ed25519 Witnesses</td><td class="mono right">${entry.verified_witnesses} verified</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <details class="manifest-fold">
+        <summary>Inspect Immutable Manifest v1 JSON</summary>
+        <pre>${escapeHTML(JSON.stringify(m, null, 2))}</pre>
+      </details>
+    `;
+  } else {
+    mainPanel = `
+      <div class="surface-card" style="padding:16px;">
+        <h4>Not Yet Cryptographically Indexed</h4>
+        <p class="subcopy" style="margin-bottom:14px;">This repository is on the curated Tier-${m.tier} Noah's Ark target list. No fake hashes or seeders are shown—queue it for a distributed witness worker or stream-index it directly in RAM with the CLI.</p>
+        <button class="btn-primary-sm" id="drawer-queue-btn">Queue for Witness Indexing</button>
+      </div>
+
+      <div class="code-surface">
+        <div class="code-surface-head">
+          <span>Zero-Disk Streaming Index Command</span>
+          <button class="copy-chip" data-copy="${escapeHTML(indexCmd)}">Copy</button>
+        </div>
+        <pre>${escapeHTML(indexCmd)}</pre>
+      </div>
+
+      <div class="code-surface">
+        <div class="code-surface-head">
+          <span>Direct Pull via OpenFace CLI (Upstream Fallback)</span>
+          <button class="copy-chip" data-copy="${escapeHTML(pullCmd)}">Copy</button>
+        </div>
+        <pre>${escapeHTML(pullCmd)}</pre>
+      </div>
+    `;
+  }
+
+  $("#drawer-body").innerHTML = `
+    <p class="subcopy">${escapeHTML(m.summary || "Tracked under OpenFace Canonical Packing Spec v1.")}</p>
+
+    <div class="drawer-stats">
+      <div class="dstat">
+        <span>Status</span>
+        <div style="margin-top:3px">${renderStatusBadge(entry)}</div>
+      </div>
+      <div class="dstat">
+        <span>${entry.has_torrent_blob ? "Verified Size" : "Est. Size"}</span>
+        <strong>${formatBytes(m.total_size_bytes)}</strong>
+      </div>
+      <div class="dstat">
+        <span>License &amp; Safety</span>
+        <strong>${escapeHTML(m.license || "unknown")} · ${m.security?.has_pickle_files ? "Pickle" : "Safe"}</strong>
+      </div>
+    </div>
+
+    ${mainPanel}
+  `;
+
+  const tabBar = $("#drawer-cmd-tabs");
+  if (tabBar) {
+    tabBar.addEventListener("click", (e) => {
+      const btn = e.target.closest(".dtab");
+      if (!btn) return;
+      $$("#drawer-cmd-tabs .dtab").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      ["pull", "hf", "bt"].forEach((k) => {
+        $(`#dpanel-${k}`).classList.toggle("hidden", k !== btn.dataset.dtab);
+      });
+    });
+  }
+
+  const qBtn = $("#drawer-queue-btn");
+  if (qBtn) {
+    qBtn.addEventListener("click", () => queueRepoForIndexing(entry));
+  }
+
+  $("#drawer-body").querySelectorAll("[data-copy]").forEach((btn) => {
+    btn.addEventListener("click", () => copyText(btn.dataset.copy, "Copied to clipboard"));
+  });
+
+  $("#drawer-backdrop").classList.remove("hidden");
+  $("#asset-drawer").classList.remove("hidden");
+}
+
+function openCryptoDrawer() {
+  const c = state.siteConfig.crypto || {};
+  $("#drawer-kicker").textContent = "DIRECT ARCHIVAL FUNDING";
+  $("#drawer-title").textContent = "Crypto Donation Addresses";
+  const blocks = [];
+  if (c.btc) blocks.push(`<div class="code-surface"><div class="code-surface-head"><span>Bitcoin (BTC · Taproot)</span><button class="copy-chip" data-copy="${escapeHTML(c.btc)}">Copy</button></div><pre>${escapeHTML(c.btc)}</pre></div>`);
+  if (c.eth) blocks.push(`<div class="code-surface"><div class="code-surface-head"><span>Ethereum / EVM (ETH / USDC)</span><button class="copy-chip" data-copy="${escapeHTML(c.eth)}">Copy</button></div><pre>${escapeHTML(c.eth)}</pre></div>`);
+  if (c.sol) blocks.push(`<div class="code-surface"><div class="code-surface-head"><span>Solana (SOL / USDC)</span><button class="copy-chip" data-copy="${escapeHTML(c.sol)}">Copy</button></div><pre>${escapeHTML(c.sol)}</pre></div>`);
+  if (c.xmr) blocks.push(`<div class="code-surface"><div class="code-surface-head"><span>Monero (XMR)</span><button class="copy-chip" data-copy="${escapeHTML(c.xmr)}">Copy</button></div><pre>${escapeHTML(c.xmr)}</pre></div>`);
+
+  $("#drawer-body").innerHTML = `
+    <p class="subcopy">100% of donations fund bandwidth, trackers, and open archival infrastructure.</p>
+    ${blocks.join("")}
+  `;
+  $("#drawer-body").querySelectorAll("[data-copy]").forEach((btn) => {
+    btn.addEventListener("click", () => copyText(btn.dataset.copy, "Address copied"));
+  });
+  $("#drawer-backdrop").classList.remove("hidden");
+  $("#asset-drawer").classList.remove("hidden");
+}
+
+function closeDrawer() {
+  $("#drawer-backdrop").classList.add("hidden");
+  $("#asset-drawer").classList.add("hidden");
+}
+
+/* ================= LIVE STORAGE PLEDGE PLANNER ================= */
+function renderRescuePlanner() {
+  const budgetBytes = BUDGET_BYTES[state.budget] || 500e9;
+  const strategy = state.budget === "20TB" ? "tier0-only" : "endangered-first";
+  const api = window.location.origin;
+  const image = state.siteConfig.docker_image || "ghcr.io/openface-ai/openface-seeder:latest";
+
+  $("#seeder-docker-cmd").textContent =
+`docker run -d --name openface-seeder --restart unless-stopped \\
+  -v openface-data:/data -p 6881:6881/tcp -p 6881:6881/udp \\
+  -e OPENFACE_API=${api} -e STORAGE_BUDGET=${state.budget} \\
+  -e STRATEGY=${strategy} ${image}`;
+
+  let used = 0;
+  const picked = [];
+  for (const entry of state.allEntries) {
+    if (strategy === "tier0-only" && entry.manifest.tier !== 0) continue;
+    const sz = entry.manifest.total_size_bytes || 0;
+    if (used + sz <= budgetBytes) {
+      picked.push(entry);
+      used += sz;
+    }
+  }
+
+  const verifiedCount = picked.filter((e) => e.has_torrent_blob).length;
+  $("#planner-summary").innerHTML = `A <strong>${state.budget}</strong> pledge fits <strong>${picked.length} priority repositories</strong> (${verifiedCount} verified and ready to seed immediately) using <strong>${formatBytes(used)}</strong> of disk.`;
+  $("#planner-utilization").textContent = `${formatBytes(used)} / ${state.budget}`;
+
+  if (!picked.length) {
+    $("#planner-rescue-list").innerHTML = `<div class="empty-state-sm">Increase storage pledge to adopt larger foundational models.</div>`;
+    return;
+  }
+
+  $("#planner-rescue-list").innerHTML = picked.map((e) => {
+    const dot = e.has_torrent_blob ? "dot-safe" : "dot-warn";
+    const statusTxt = e.has_torrent_blob ? seederLabel(e.seeder_count) : "needs index";
+    return `
+      <div class="rescue-item">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+          <span class="dot ${dot}"></span>
+          <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHTML(e.manifest.repo_id)}</strong>
+        </div>
+        <span class="mono-meta">${formatBytes(e.manifest.total_size_bytes)} · ${statusTxt}</span>
+      </div>
+    `;
+  }).join("");
+}
+
+/* ================= ARCHIVE QUEUE ================= */
+async function fetchArchiveJobs() {
+  try {
+    const res = await fetch("/api/v1/archive/jobs");
+    const data = await res.json();
+    const items = data.items || [];
+    $("#queue-count").textContent = `${items.length} ${items.length === 1 ? "job" : "jobs"}`;
+    if (!items.length) {
+      $("#archive-queue-list").innerHTML = `<div class="empty-state-sm">Queue is clear. Submit any public Hugging Face repo on the left to enqueue it.</div>`;
+      return;
+    }
+    $("#archive-queue-list").innerHTML = items.map((j) => `
+      <div class="queue-row">
+        <div>
+          <strong style="font-family:var(--mono);font-size:0.84rem;">${escapeHTML(j.repo_id)}</strong>
+          <div class="subcopy-sm">${escapeHTML(j.repo_type)} @ ${escapeHTML(j.revision)}${j.error ? " · " + escapeHTML(j.error) : ""}</div>
+        </div>
+        <span class="mono-pill">${escapeHTML(j.status)}</span>
+      </div>
+    `).join("");
+  } catch (err) {
+    console.error("jobs error", err);
+  }
+}
+
+/* ================= WIRE EVENTS ================= */
+function wireEvents() {
+  $$(".nav-tab").forEach((btn) => btn.addEventListener("click", () => switchView(btn.dataset.view)));
+  $$("[data-view-link]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.preventDefault();
+      switchView(el.dataset.viewLink);
+    });
+  });
+
+  $("#sim-shutdown-btn").addEventListener("click", () => {
+    state.originShutdown = !state.originShutdown;
+    renderTopologySim();
+  });
+
+  $$(".qtab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $$(".qtab").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      $("#quick-cmd-text").textContent = btn.dataset.qcmd;
+    });
+  });
+  $("#copy-quick-cmd").addEventListener("click", () => copyText($("#quick-cmd-text").textContent, "Command copied"));
+  $("#copy-docker-cmd").addEventListener("click", () => copyText($("#seeder-docker-cmd").textContent, "Docker seeder command copied"));
+  $("#copy-cache-cmd").addEventListener("click", () => copyText($("#cache-cmd").textContent, "Cache seeder command copied"));
+  $("#copy-worker-cmd").addEventListener("click", () => copyText($("#worker-cmd").textContent, "Worker command copied"));
+  $("#copy-mirror-cmd").addEventListener("click", () => copyText($("#mirror-cmd").textContent, "Mirror command copied"));
+  $("#copy-install-cmd").addEventListener("click", () => copyText($("#install-cmd").textContent, "Installer command copied"));
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "/" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
+      e.preventDefault();
+      if (state.view !== "explore") switchView("explore");
+      $("#hero-search").focus();
+    } else if (e.key === "Escape") {
+      closeDrawer();
+    }
+  });
+
+  let searchTimer;
+  $("#hero-search").addEventListener("input", (e) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      state.q = e.target.value.trim();
+      fetchRepos();
+    }, 150);
+  });
+
+  $("#status-filters").addEventListener("click", (e) => {
+    const btn = e.target.closest(".seg-btn");
+    if (!btn) return;
+    $$("#status-filters .seg-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.status = btn.dataset.status;
+    fetchRepos();
+  });
+
+  $("#type-filters").addEventListener("click", (e) => {
+    const btn = e.target.closest(".seg-btn");
+    if (!btn) return;
+    $$("#type-filters .seg-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.type = btn.dataset.type;
+    fetchRepos();
+  });
+
+  $("#tier-select").addEventListener("change", (e) => {
+    state.tier = e.target.value;
+    fetchRepos();
+  });
+
+  $("#sort-select").addEventListener("change", (e) => {
+    state.sort = e.target.value;
+    fetchRepos();
+  });
+
+  $("#layout-toggle").addEventListener("click", (e) => {
+    const btn = e.target.closest(".seg-btn");
+    if (!btn) return;
+    $$("#layout-toggle .seg-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.layout = btn.dataset.layout;
+    renderCatalog();
+  });
+
+  $("#catalog-container").addEventListener("click", (e) => {
+    const actBtn = e.target.closest("button[data-action]");
+    if (actBtn) {
+      e.stopPropagation();
+      const entry = state.filteredEntries[Number(actBtn.dataset.idx)];
+      if (!entry) return;
+      const action = actBtn.dataset.action;
+      if (action === "magnet") {
+        copyText(entry.manifest.magnet_uri, `Copied Magnet URI for ${entry.manifest.repo_id}`);
+      } else if (action === "pull") {
+        const cmd = `openface pull --type ${entry.manifest.repo_type} --repo ${entry.manifest.repo_id} --catalog ${window.location.origin}`;
+        copyText(cmd, `Copied pull command for ${entry.manifest.repo_id}`);
+      } else if (action === "queue") {
+        queueRepoForIndexing(entry);
+      } else if (action === "cli-index") {
+        const cmd = `openface index-hf --type ${entry.manifest.repo_type} --repo ${entry.manifest.repo_id} --tier ${entry.manifest.tier} --publish ${window.location.origin}`;
+        copyText(cmd, `Copied CLI index command for ${entry.manifest.repo_id}`);
+      }
+      return;
+    }
+    const row = e.target.closest("[data-open-idx]");
+    if (row) {
+      const entry = state.filteredEntries[Number(row.dataset.openIdx)];
+      if (entry) openAssetDrawer(entry);
+    }
+  });
+
+  $("#budget-buttons").addEventListener("click", (e) => {
+    const btn = e.target.closest(".pledge-btn");
+    if (!btn) return;
+    $$("#budget-buttons .pledge-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.budget = btn.dataset.budget;
+    renderRescuePlanner();
+  });
+
+  $("#archive-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fb = $("#archive-feedback");
+    const repoInput = $("#archive-input").value.trim();
+    const repoType = $("#archive-type").value;
+    const rev = $("#archive-rev").value.trim() || "main";
+    fb.style.color = "var(--text-secondary)";
+    fb.textContent = "Submitting to archival queue...";
+    try {
+      const res = await fetch("/api/v1/archive/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repo_url: repoInput, repo_type: repoType, revision: rev, submitted_by: "web-studio" }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Submission failed");
+      fb.style.color = "var(--safe)";
+      fb.textContent = `Queued ${data.repo_id} (${data.repo_type}@${data.revision}) — job #${data.id}`;
+      $("#archive-input").value = "";
+      fetchArchiveJobs();
+      fetchStats();
+    } catch (err) {
+      fb.style.color = "var(--danger)";
+      fb.textContent = err.message;
+    }
+  });
+
+  $("#close-drawer").addEventListener("click", closeDrawer);
+  $("#drawer-backdrop").addEventListener("click", closeDrawer);
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  wireEvents();
+  renderTopologySim();
+  loadSiteConfig();
+  fetchStats();
+  fetchRepos();
+  fetchAllEntriesForPlanner();
+  fetchArchiveJobs();
+});

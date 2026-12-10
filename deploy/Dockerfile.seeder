@@ -1,0 +1,29 @@
+FROM golang:alpine AS builder
+ENV GOTOOLCHAIN=auto
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY pkg ./pkg
+COPY cmd/openface ./cmd/openface
+COPY cmd/openface-seeder ./cmd/openface-seeder
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/openface ./cmd/openface && \
+    CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/openface-seeder ./cmd/openface-seeder
+
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates aria2 && \
+    adduser -D -H -u 10001 openface
+WORKDIR /data
+COPY --from=builder /out/openface /usr/local/bin/openface
+COPY --from=builder /out/openface-seeder /usr/local/bin/openface-seeder
+RUN mkdir -p /data/watch && chown -R openface:openface /data
+USER openface
+ENV OPENFACE_API=https://openface.co \
+    OPENFACE_DATA_DIR=/data \
+    TORRENT_WATCH_DIR=/data/watch \
+    STORAGE_BUDGET=500GB \
+    STRATEGY=endangered-first \
+    ENABLE_P2P=true \
+    TORRENT_PORT=6881
+EXPOSE 6881/tcp 6881/udp
+VOLUME ["/data"]
+ENTRYPOINT ["/usr/local/bin/openface-seeder"]

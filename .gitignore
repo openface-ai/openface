@@ -1,0 +1,24 @@
+# Binaries & build outputs
+bin/
+dist/
+*.exe
+/openface
+/openface-api
+/openface-seeder
+
+# Runtime data & local caches
+.env
+data/
+indexed-wave1/
+.openface/
+*.openface.torrent
+openface.manifest.v1.json
+*.key
+*.pem
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

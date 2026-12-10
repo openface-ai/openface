@@ -1,0 +1,805 @@
+// Command openface-api runs the lightweight openface.co Catalog, Swarm Health,
+// BEP-19 302 WebSeed Redirector, Distributed Worker Queue, Live BEP-15 Tracker Scraper,
+// Trusted Witness Enforcement, Mirror Sync, and Web Gateway server.
+// Zero model weights ever transit or reside on this server.
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/torrentpack"
+	"github.com/openface-ai/openface/pkg/tracker"
+)
+
+type apiConfig struct {
+	trustedWitnesses map[string]bool
+	publishToken     string
+	trustProxy       bool
+	upstreamHF       string
+}
+
+func main() {
+	addr := flag.String("addr", envOr("OPENFACE_ADDR", ":8080"), "HTTP listen address")
+	dataDir := flag.String("data-dir", envOr("OPENFACE_DATA_DIR", "./data"), "Catalog persistence directory")
+	seedFile := flag.String("seed-file", envOr("OPENFACE_SEED_FILE", "./spec/seed_tier0_noahs_ark.json"), "Initial Tier-0 Noah's Ark seed JSON")
+	webDir := flag.String("web-dir", envOr("OPENFACE_WEB_DIR", "./web"), "Static frontend directory for openface.co")
+	upstreamMirror := flag.String("upstream-mirror", envOr("OPENFACE_UPSTREAM_MIRROR", ""), "Optional upstream OpenFace URL to continuously mirror")
+	scrapeTrackers := flag.Bool("scrape-trackers", envOr("OPENFACE_SCRAPE_TRACKERS", "false") == "true", "Periodically scrape public BEP-15 UDP trackers for live global seeder counts")
+	trustedCSV := flag.String("trusted-witnesses", envOr("OPENFACE_TRUSTED_WITNESSES", ""), "Comma-separated Ed25519 public keys (hex) authorized to publish verified manifests")
+	publishToken := flag.String("publish-token", envOr("OPENFACE_PUBLISH_TOKEN", ""), "Optional Bearer token authorizing trusted workers to claim jobs and publish manifests")
+	trustProxy := flag.Bool("trust-proxy", envOr("OPENFACE_TRUST_PROXY", "false") == "true", "Trust CF-Connecting-IP / X-Forwarded-For headers from reverse proxy (enable behind Caddy/Cloudflare)")
+	flag.Parse()
+
+	store, err := catalog.NewStore(*dataDir)
+	if err != nil {
+		log.Fatalf("failed to open catalog store: %v", err)
+	}
+	if *seedFile != "" {
+		if n, err := store.SeedFromFile(*seedFile); err != nil {
+			log.Printf("[openface-api] seed notice (%s): %v", *seedFile, err)
+		} else if n > 0 {
+			log.Printf("[openface-api] seeded %d Tier-0 Noah's Ark entries from %s", n, *seedFile)
+		}
+	}
+
+	cfg := apiConfig{
+		trustedWitnesses: parseKeySet(*trustedCSV),
+		publishToken:     strings.TrimSpace(*publishToken),
+		trustProxy:       *trustProxy,
+		upstreamHF:       "https://huggingface.co",
+	}
+	if len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "" {
+		log.Printf("[openface-api] publish protection ACTIVE (trusted_witnesses=%d token_set=%v)", len(cfg.trustedWitnesses), cfg.publishToken != "")
+	} else {
+		log.Printf("[openface-api] publish protection in open dev mode (set --trusted-witnesses or --publish-token for production)")
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if *upstreamMirror != "" {
+		go runMirrorSyncLoop(ctx, store, strings.TrimRight(*upstreamMirror, "/"))
+	}
+	if *scrapeTrackers {
+		go runTrackerScrapeLoop(ctx, store)
+	}
+
+	handler := buildRouter(store, *webDir, cfg)
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	go func() {
+		<-ctx.Done()
+		log.Printf("[openface-api] shutting down gracefully...")
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	displayAddr := *addr
+	if strings.HasPrefix(displayAddr, ":") {
+		displayAddr = "127.0.0.1" + displayAddr
+	}
+	log.Printf("[openface-api] openface.co gateway + catalog API listening on http://%s (data=%s web=%s)",
+		displayAddr, *dataDir, *webDir)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
+}
+
+func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handler {
+	mux := http.NewServeMux()
+	jobsLimiter := newRateLimiter(15, time.Minute)
+	hbLimiter := newRateLimiter(60, time.Minute)
+	pubLimiter := newRateLimiter(60, time.Minute)
+
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":               "ok",
+			"service":              "openface-api",
+			"publish_auth_enabled": len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "",
+			"time":                 time.Now().UTC(),
+		})
+	})
+
+	// BEP-19 Multi-File WebSeed 302 Redirector (0 bytes proxied through openface.co!).
+	// Standard BitTorrent clients (qBittorrent, Transmission, anacrolix/torrent) request:
+	//   GET /ws/{model|dataset}/{org}/{repo}/{rev}/{canonical_torrent_root}/{file_path...}
+	// We strip {canonical_torrent_root} and 302-redirect directly to Hugging Face (or mirrors).
+	mux.HandleFunc("/ws/", func(w http.ResponseWriter, r *http.Request) {
+		handleWebSeedRedirect(w, r, cfg.upstreamHF)
+	})
+
+	mux.HandleFunc("/api/v1/stats", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, store.Stats())
+	})
+
+	mux.HandleFunc("/api/v1/metrics", func(w http.ResponseWriter, r *http.Request) {
+		st := store.Stats()
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		fmt.Fprintf(w, "openface_total_repos %d\n", st.TotalRepos)
+		fmt.Fprintf(w, "openface_total_models %d\n", st.TotalModels)
+		fmt.Fprintf(w, "openface_total_datasets %d\n", st.TotalDatasets)
+		fmt.Fprintf(w, "openface_total_bytes %d\n", st.TotalBytes)
+		fmt.Fprintf(w, "openface_endangered_repos %d\n", st.EndangeredCount)
+		fmt.Fprintf(w, "openface_vulnerable_repos %d\n", st.VulnerableCount)
+		fmt.Fprintf(w, "openface_immortal_repos %d\n", st.ImmortalCount)
+		fmt.Fprintf(w, "openface_active_seed_nodes %d\n", st.ActiveSeedNodes)
+		fmt.Fprintf(w, "openface_queued_jobs %d\n", st.QueuedJobs)
+		fmt.Fprintf(w, "openface_tier0_coverage_pct %d\n", st.Tier0CoveragePct)
+	})
+
+	mux.HandleFunc("/api/v1/witnesses", func(w http.ResponseWriter, r *http.Request) {
+		list := store.ListWitnesses()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"count": len(list),
+			"items": list,
+		})
+	})
+
+	mux.HandleFunc("/api/v1/repos", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			q := r.URL.Query()
+			tier := -1
+			if ts := q.Get("tier"); ts != "" {
+				if v, err := strconv.Atoi(ts); err == nil {
+					tier = v
+				}
+			}
+			limit := 100
+			if ls := q.Get("limit"); ls != "" {
+				if v, err := strconv.Atoi(ls); err == nil && v > 0 && v <= 500 {
+					limit = v
+				}
+			}
+			items := store.Search(catalog.QueryFilters{
+				Query:    q.Get("q"),
+				RepoType: q.Get("type"),
+				Health:   q.Get("health"),
+				Tier:     tier,
+				License:  q.Get("license"),
+				SortBy:   q.Get("sort"),
+				Limit:    limit,
+			})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"count": len(items),
+				"items": items,
+			})
+
+		case http.MethodPost:
+			if !pubLimiter.allow(clientIP(r, cfg.trustProxy)) {
+				writeError(w, http.StatusTooManyRequests, "rate limit exceeded for publishing")
+				return
+			}
+			var req struct {
+				Manifest      manifest.Manifest `json:"manifest"`
+				TorrentBase64 string            `json:"torrent_base64"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 25<<20)).Decode(&req); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+				return
+			}
+			if !authorizePublish(r, &req.Manifest, cfg) {
+				writeError(w, http.StatusForbidden, "publish requires a valid Ed25519 signature from a trusted witness or valid Bearer publish token")
+				return
+			}
+			var tBytes []byte
+			if req.TorrentBase64 != "" {
+				var err error
+				tBytes, err = base64.StdEncoding.DecodeString(req.TorrentBase64)
+				if err != nil {
+					writeError(w, http.StatusBadRequest, "invalid torrent_base64: "+err.Error())
+					return
+				}
+			}
+			entry, err := store.UpsertManifest(req.Manifest, tBytes)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusCreated, entry)
+
+		default:
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	})
+
+	mux.HandleFunc("/api/v1/repos/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/")
+		parts := strings.SplitN(rest, "/", 2)
+		if len(parts) != 2 || parts[1] == "" {
+			writeError(w, http.StatusBadRequest, "expected /api/v1/repos/{model|dataset}/{org/repo}")
+			return
+		}
+		entry, ok := store.Get(parts[0], parts[1])
+		if !ok {
+			writeError(w, http.StatusNotFound, "repository not found in OpenFace catalog")
+			return
+		}
+		writeJSON(w, http.StatusOK, entry)
+	})
+
+	mux.HandleFunc("/api/v1/torrents/", func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/api/v1/torrents/")
+		hash := strings.ToLower(strings.TrimSuffix(name, ".torrent"))
+		if !isHex64(hash) {
+			writeError(w, http.StatusBadRequest, "invalid infohash_v2 (expected 64 lowercase hex characters)")
+			return
+		}
+		data, err := store.ReadTorrentBytes(hash)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "torrent blob not yet uploaded for this infohash")
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-bittorrent")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.torrent"`, hash))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	})
+
+	mux.HandleFunc("/api/v1/swarm/endangered", func(w http.ResponseWriter, r *http.Request) {
+		limit := 50
+		if ls := r.URL.Query().Get("limit"); ls != "" {
+			if v, err := strconv.Atoi(ls); err == nil && v > 0 && v <= 500 {
+				limit = v
+			}
+		}
+		items := store.Search(catalog.QueryFilters{
+			Tier:   -1,
+			SortBy: "endangered",
+			Limit:  limit,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"strategy": "endangered-first",
+			"count":    len(items),
+			"items":    items,
+		})
+	})
+
+	mux.HandleFunc("/api/v1/swarm/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		if !hbLimiter.allow(clientIP(r, cfg.trustProxy)) {
+			writeError(w, http.StatusTooManyRequests, "heartbeat rate limit exceeded")
+			return
+		}
+		var req struct {
+			PeerID     string   `json:"peer_id"`
+			Region     string   `json:"region"`
+			InfoHashes []string `json:"infohashes"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid heartbeat payload")
+			return
+		}
+		updated := store.RecordHeartbeat(req.PeerID, req.Region, req.InfoHashes)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":          "recorded",
+			"peer_id":         req.PeerID,
+			"matched_entries": updated,
+		})
+	})
+
+	mux.HandleFunc("/api/v1/archive/jobs/claim", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		if !pubLimiter.allow(clientIP(r, cfg.trustProxy)) {
+			writeError(w, http.StatusTooManyRequests, "worker rate limit exceeded")
+			return
+		}
+		if !authorizeWorker(r, cfg) {
+			writeError(w, http.StatusForbidden, "worker claim requires valid Bearer publish token")
+			return
+		}
+		var req struct {
+			WorkerID string `json:"worker_id"`
+		}
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req)
+		if req.WorkerID == "" {
+			req.WorkerID = "anonymous-worker"
+		}
+		job, ok := store.ClaimNextArchiveJob(req.WorkerID)
+		if !ok {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writeJSON(w, http.StatusOK, job)
+	})
+
+	mux.HandleFunc("/api/v1/archive/jobs/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		if !pubLimiter.allow(clientIP(r, cfg.trustProxy)) {
+			writeError(w, http.StatusTooManyRequests, "worker rate limit exceeded")
+			return
+		}
+		if !authorizeWorker(r, cfg) {
+			writeError(w, http.StatusForbidden, "worker completion requires valid Bearer publish token")
+			return
+		}
+		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/archive/jobs/")
+		if !strings.HasSuffix(rest, "/complete") {
+			writeError(w, http.StatusNotFound, "expected /api/v1/archive/jobs/{id}/complete")
+			return
+		}
+		jobID := strings.TrimSuffix(rest, "/complete")
+		var req struct {
+			Status string `json:"status"`
+			Error  string `json:"error"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		job, err := store.CompleteArchiveJob(jobID, req.Status, req.Error)
+		if err != nil {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, job)
+	})
+
+	mux.HandleFunc("/api/v1/archive/jobs", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			jobs := store.ListArchiveJobs(50)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"count": len(jobs),
+				"items": jobs,
+			})
+		case http.MethodPost:
+			if !jobsLimiter.allow(clientIP(r, cfg.trustProxy)) {
+				writeError(w, http.StatusTooManyRequests, "archive submission rate limit exceeded; please retry in a minute")
+				return
+			}
+			var req struct {
+				RepoURL     string `json:"repo_url"`
+				RepoID      string `json:"repo_id"`
+				RepoType    string `json:"repo_type"`
+				Revision    string `json:"revision"`
+				SubmittedBy string `json:"submitted_by"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid JSON")
+				return
+			}
+			repoType, repoID := normalizeHFInput(req.RepoType, req.RepoID, req.RepoURL)
+			job, err := store.SubmitArchiveJob(repoType, repoID, req.Revision, req.SubmittedBy)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusCreated, job)
+		default:
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	})
+
+	mux.HandleFunc("/api/v1/snapshot/catalog.jsonl", func(w http.ResponseWriter, r *http.Request) {
+		data, err := store.ExportSnapshotJSONL()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="openface-catalog-snapshot.jsonl"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	})
+
+	if webDir != "" {
+		if fi, err := os.Stat(webDir); err == nil && fi.IsDir() {
+			mux.Handle("/", serveStaticBuffered(webDir))
+		}
+	}
+
+	return withSecurityHeaders(withCORS(withLogging(mux)))
+}
+
+// handleWebSeedRedirect translates standard BEP-19 multi-file WebSeed requests:
+//   GET /ws/{type}/{org}/{repo}/{rev}/{torrent_root}/{file_path...}
+// into a zero-bandwidth HTTP 302 redirect directly to Hugging Face's CDN resolve URL.
+func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, upstreamHF string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	trimmed := strings.TrimPrefix(r.URL.Path, "/ws/")
+	parts := strings.SplitN(trimmed, "/", 6)
+	if len(parts) < 6 {
+		http.Error(w, "expected /ws/{model|dataset}/{org}/{repo}/{rev}/{torrent_root}/{file_path}", http.StatusBadRequest)
+		return
+	}
+	repoType, org, repo, rev, _, filePath := parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
+	if repoType != "model" && repoType != "dataset" {
+		http.Error(w, "invalid repo type", http.StatusBadRequest)
+		return
+	}
+	if strings.Contains(filePath, "..") || filePath == "" {
+		http.Error(w, "invalid file path", http.StatusBadRequest)
+		return
+	}
+
+	// BEP-47/BEP-52 virtual alignment padding files do not exist on upstream HTTP servers.
+	if strings.HasPrefix(filePath, ".pad/") {
+		http.NotFound(w, r)
+		return
+	}
+
+	base := strings.TrimRight(upstreamHF, "/")
+	var target string
+	if repoType == "dataset" {
+		target = fmt.Sprintf("%s/datasets/%s/%s/resolve/%s/%s", base, url.PathEscape(org), url.PathEscape(repo), url.PathEscape(rev), escapePathSegments(filePath))
+	} else {
+		target = fmt.Sprintf("%s/%s/%s/resolve/%s/%s", base, url.PathEscape(org), url.PathEscape(repo), url.PathEscape(rev), escapePathSegments(filePath))
+	}
+
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("X-OpenFace-WebSeed", "bep19-redirect")
+	http.Redirect(w, r, target, http.StatusFound)
+}
+
+func escapePathSegments(p string) string {
+	segs := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	return strings.Join(segs, "/")
+}
+
+func authorizePublish(r *http.Request, m *manifest.Manifest, cfg apiConfig) bool {
+	if len(cfg.trustedWitnesses) == 0 && cfg.publishToken == "" {
+		return true
+	}
+	if checkBearerToken(r, cfg.publishToken) {
+		return true
+	}
+	if len(cfg.trustedWitnesses) > 0 && m != nil {
+		for _, att := range m.Attestations {
+			if cfg.trustedWitnesses[strings.ToLower(att.PublicKeyHex)] && m.VerifyAttestation(att) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func authorizeWorker(r *http.Request, cfg apiConfig) bool {
+	if cfg.publishToken == "" {
+		return true
+	}
+	return checkBearerToken(r, cfg.publishToken)
+}
+
+func checkBearerToken(r *http.Request, secret string) bool {
+	if secret == "" {
+		return false
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if !strings.HasPrefix(auth, "Bearer ") {
+		return false
+	}
+	provided := strings.TrimPrefix(auth, "Bearer ")
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(secret)) == 1
+}
+
+func isHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseKeySet(csv string) map[string]bool {
+	out := make(map[string]bool)
+	for _, raw := range strings.Split(csv, ",") {
+		k := strings.ToLower(strings.TrimSpace(raw))
+		if len(k) == 64 {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+// Simple fixed-window per-IP rate limiter (zero external deps).
+type rateLimiter struct {
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	buckets map[string]*ipBucket
+}
+
+type ipBucket struct {
+	count int
+	reset time.Time
+}
+
+func newRateLimiter(limit int, window time.Duration) *rateLimiter {
+	return &rateLimiter{
+		limit:   limit,
+		window:  window,
+		buckets: make(map[string]*ipBucket),
+	}
+}
+
+func (rl *rateLimiter) allow(ip string) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	now := time.Now()
+	// Prevent unbounded map growth under distributed IP churn.
+	if len(rl.buckets) > 10000 {
+		for k, v := range rl.buckets {
+			if now.After(v.reset) {
+				delete(rl.buckets, k)
+			}
+		}
+		if len(rl.buckets) > 20000 {
+			rl.buckets = make(map[string]*ipBucket)
+		}
+	}
+	b, ok := rl.buckets[ip]
+	if !ok || now.After(b.reset) {
+		rl.buckets[ip] = &ipBucket{count: 1, reset: now.Add(rl.window)}
+		return true
+	}
+	if b.count >= rl.limit {
+		return false
+	}
+	b.count++
+	return true
+}
+
+func clientIP(r *http.Request, trustProxy bool) string {
+	if trustProxy {
+		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+			return cf
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			return strings.TrimSpace(strings.Split(xff, ",")[0])
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func serveStaticBuffered(webDir string) http.Handler {
+	absRoot, _ := filepath.Abs(webDir)
+	rootPrefix := absRoot + string(filepath.Separator)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		rel := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), "/")
+		if rel == "" {
+			rel = "index.html"
+		}
+		target := filepath.Join(absRoot, filepath.FromSlash(rel))
+		if !strings.HasPrefix(target, rootPrefix) {
+			http.NotFound(w, r)
+			return
+		}
+		fi, err := os.Stat(target)
+		if err != nil || !fi.Mode().IsRegular() {
+			http.NotFound(w, r)
+			return
+		}
+		data, err := os.ReadFile(target)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		switch strings.ToLower(filepath.Ext(target)) {
+		case ".html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		case ".css":
+			w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		case ".js":
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		case ".json":
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		case ".svg":
+			w.Header().Set("Content-Type", "image/svg+xml")
+		case ".png":
+			w.Header().Set("Content-Type", "image/png")
+		case ".sh":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		default:
+			w.Header().Set("Content-Type", http.DetectContentType(data))
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(data)
+		}
+	})
+}
+
+func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, upstream string) {
+	client := &http.Client{Timeout: 60 * time.Second}
+	syncOnce := func() {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstream+"/api/v1/snapshot/catalog.jsonl", nil)
+		if err != nil {
+			return
+		}
+		resp, err := client.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			return
+		}
+		raw, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return
+		}
+		if n, err := store.ImportSnapshotJSONL(raw); err == nil {
+			log.Printf("[mirror-sync] synced %d catalog entries from %s", n, upstream)
+		}
+	}
+
+	syncOnce()
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			syncOnce()
+		}
+	}
+}
+
+func runTrackerScrapeLoop(ctx context.Context, store *catalog.Store) {
+	scrape := func() {
+		hashes := store.ListInfoHashesV1()
+		if len(hashes) == 0 {
+			return
+		}
+		for i := 0; i < len(hashes); i += 50 {
+			end := i + 50
+			if end > len(hashes) {
+				end = len(hashes)
+			}
+			batch := hashes[i:end]
+			for _, tr := range torrentpack.DefaultTrackers {
+				if !strings.HasPrefix(tr, "udp://") {
+					continue
+				}
+				results, err := tracker.ScrapeUDP(ctx, tr, batch)
+				if err != nil {
+					continue
+				}
+				for _, res := range results {
+					store.UpdateTrackerScrape(res.InfoHashV1, res.Seeders)
+				}
+				break
+			}
+		}
+	}
+
+	ticker := time.NewTicker(15 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			scrape()
+		}
+	}
+}
+
+func normalizeHFInput(repoType, repoID, repoURL string) (string, string) {
+	raw := strings.TrimSpace(repoID)
+	if raw == "" {
+		raw = strings.TrimSpace(repoURL)
+	}
+	raw = strings.TrimPrefix(raw, "https://huggingface.co/")
+	raw = strings.TrimPrefix(raw, "http://huggingface.co/")
+	raw = strings.TrimPrefix(raw, "huggingface.co/")
+	if strings.HasPrefix(raw, "datasets/") {
+		repoType = "dataset"
+		raw = strings.TrimPrefix(raw, "datasets/")
+	}
+	parts := strings.Split(strings.Trim(raw, "/"), "/")
+	if len(parts) >= 2 {
+		raw = parts[0] + "/" + parts[1]
+	}
+	if repoType != "dataset" {
+		repoType = "model"
+	}
+	return repoType, raw
+}
+
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func withLogging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") {
+			log.Printf("[api] %s %s (%s)", r.Method, r.URL.RequestURI(), time.Since(start).Round(time.Millisecond))
+		}
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
