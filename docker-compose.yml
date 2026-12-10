@@ -72,8 +72,12 @@ services:
     logging: *default-logging
     depends_on:
       - openface-api
+    volumes:
+      - ./worker-keys:/worker-keys:ro
     environment:
       - OPENFACE_PUBLISH_TOKEN=${OPENFACE_PUBLISH_TOKEN:-}
+      - OPENFACE_SIGN_KEY=${OPENFACE_WORKER_SIGN_KEY:-}
+      - OPENFACE_WITNESS_ID=${OPENFACE_WORKER_WITNESS_ID:-openface-worker-1}
       - HF_TOKEN=${HF_TOKEN:-}
     entrypoint:
       - "/usr/local/bin/openface"

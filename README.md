@@ -86,7 +86,7 @@ docker run -d --name openface-seeder --restart unless-stopped \
   ghcr.io/openface-ai/openface-seeder:latest
 ```
 
-**Using an AI coding/ops agent (Claude Code, Antigravity, Cursor, Codex, etc.)?** Paste this prompt and let your agent configure the best setup for your machine automatically:
+**Using an AI coding/ops agent (Hermes, Antigravity, Cursor, Codex, etc.)?** Paste this prompt and let your agent configure the best setup for your machine automatically:
 
 ```text
 Read https://openface.co/agent-setup.txt and set up an OpenFace contributor node on this machine. First inspect my OS, free disk space, Docker availability, and ~/.cache/huggingface/hub, recommend the best path and a safe STORAGE_BUDGET, confirm with me once, then install and verify it is actively seeding.

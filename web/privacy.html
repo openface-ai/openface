@@ -48,7 +48,7 @@
 
     <h2>2. Minimal Transient Operational Data</h2>
     <ul>
-      <li><strong>Abuse Prevention &amp; Rate Limiting:</strong> To protect the gateway against denial-of-service attacks and queue spam, the server holds ephemeral, short-lived in-memory IP rate-limit counters (discarded automatically after ~60 seconds) and edge network providers (such as Cloudflare, if enabled) may process standard HTTP transit metadata strictly for DDoS mitigation.</li>
+      <li><strong>Abuse Prevention, Anti-Sybil &amp; Rate Limiting:</strong> To protect the gateway against denial-of-service attacks, Sybil heartbeat inflation, and queue spam, the server holds ephemeral, short-lived in-memory IP rate-limit counters (discarded after ~60 seconds) and per-boot randomly salted <code>/24</code> (IPv4) / <code>/48</code> (IPv6) subnet hashes in RAM only—never persisted to disk or exposed via any API. Edge network providers (such as Cloudflare, when enabled) may process standard HTTP transit metadata strictly for DDoS mitigation.</li>
       <li><strong>Voluntary Public Contributions:</strong> If you voluntarily submit an archival job, publish a signed witness attestation, or run a seeder heartbeat, the public metadata you submit (repository ID, optional user-chosen node/witness label, public Ed25519 key, and seeded infohashes) is published as part of the open catalog and swarm telemetry. Do not include personal information in node labels or witness IDs.</li>
     </ul>
 

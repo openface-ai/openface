@@ -1,5 +1,9 @@
 # Automatic Let's Encrypt HTTPS reverse proxy (replace with your own domain if self-hosting a mirror)
-openface.co, www.openface.co {
+www.openface.co {
+    redir https://openface.co{uri} permanent
+}
+
+openface.co {
     encode zstd gzip
 
     header {

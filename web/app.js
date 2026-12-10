@@ -89,7 +89,10 @@ async function copyText(text, label = "Copied to clipboard") {
 }
 
 /* ================= VIEW SWITCHING ================= */
-function switchView(viewName) {
+const VALID_VIEWS = new Set(["explore", "swarm", "archive", "contribute"]);
+
+function switchView(viewName, updateHash = true) {
+  if (!VALID_VIEWS.has(viewName)) viewName = "explore";
   state.view = viewName;
   $$(".view").forEach((el) => el.classList.toggle("active", el.id === `view-${viewName}`));
   $$(".nav-tab").forEach((btn) => {
@@ -97,9 +100,22 @@ function switchView(viewName) {
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", String(active));
   });
+  if (updateHash && window.history && window.history.replaceState) {
+    const targetHash = viewName === "explore" ? "" : `#${viewName}`;
+    if (window.location.hash !== targetHash) {
+      window.history.replaceState(null, "", targetHash || window.location.pathname + window.location.search);
+    }
+  }
   window.scrollTo({ top: 0, behavior: "instant" });
   if (viewName === "swarm") renderRescuePlanner();
   if (viewName === "archive") fetchArchiveJobs();
+}
+
+function syncViewFromHash() {
+  const hash = (window.location.hash || "").replace(/^#/, "").toLowerCase();
+  if (VALID_VIEWS.has(hash)) {
+    switchView(hash, false);
+  }
 }
 
 /* ================= INTERACTIVE RESILIENCE DEMO ================= */
@@ -1098,6 +1114,8 @@ function wireEvents() {
 
 document.addEventListener("DOMContentLoaded", () => {
   wireEvents();
+  window.addEventListener("hashchange", syncViewFromHash);
+  syncViewFromHash();
   renderTopologySim();
   loadSiteConfig();
   fetchStats();

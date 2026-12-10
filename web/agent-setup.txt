@@ -4,7 +4,7 @@
 #
 # PURPOSE:
 # This plain-text guide is designed to be read directly by an AI coding or
-# infrastructure agent (Claude Code, Antigravity, Cursor, Codex, OpenClaw, etc.)
+# infrastructure agent (Hermes, Antigravity, Cursor, Codex, OpenClaw, etc.)
 # to inspect the user's environment and set up the best OpenFace contributor
 # node for their exact machine—whether Linux VPS, macOS workstation, home NAS,
 # GPU server with an existing Hugging Face cache, or Docker/systemd host.
