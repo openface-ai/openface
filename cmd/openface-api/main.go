@@ -719,33 +719,78 @@ func (rl *rateLimiter) allow(ip string) bool {
 	return true
 }
 
-func clientIP(r *http.Request, cfg apiConfig) string {
-	if cfg.trustCloudflare {
-		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-			return cf
+// Official Cloudflare edge IPv4 & IPv6 CIDR ranges (https://www.cloudflare.com/ips/).
+// When OPENFACE_TRUST_CLOUDFLARE=true, CF-Connecting-IP is ONLY honored if the direct peer
+// connecting to our reverse proxy belongs to Cloudflare's IP space, preventing origin-bypass
+// IP spoofing (e.g. direct requests to the VPS IP with forged CF-Connecting-IP headers).
+var cloudflareCIDRs = parseCIDRs([]string{
+	"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+	"141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+	"197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+	"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+	"2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+	"2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+})
+
+func parseCIDRs(cidrs []string) []*net.IPNet {
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		if _, ipNet, err := net.ParseCIDR(c); err == nil {
+			out = append(out, ipNet)
 		}
 	}
+	return out
+}
+
+func isCloudflareIP(ipStr string) bool {
+	ipStr = strings.TrimSpace(ipStr)
+	if host, _, err := net.SplitHostPort(ipStr); err == nil {
+		ipStr = host
+	}
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return false
+	}
+	for _, n := range cloudflareCIDRs {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func clientIP(r *http.Request, cfg apiConfig) string {
+	directPeer := ""
 	if cfg.trustProxy {
 		// Prefer X-Real-IP set directly by Caddy (`header_up X-Real-IP {remote_host}`),
 		// falling back to the RIGHTMOST X-Forwarded-For entry appended by the trusted proxy
 		// (never the leftmost entry, which is trivially spoofable by clients).
 		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			return xri
-		}
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			directPeer = xri
+		} else if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 			parts := strings.Split(xff, ",")
 			for i := len(parts) - 1; i >= 0; i-- {
 				if ip := strings.TrimSpace(parts[i]); ip != "" {
-					return ip
+					directPeer = ip
+					break
 				}
 			}
 		}
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+	if directPeer == "" {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			directPeer = r.RemoteAddr
+		} else {
+			directPeer = host
+		}
 	}
-	return host
+	if cfg.trustCloudflare && isCloudflareIP(directPeer) {
+		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" && net.ParseIP(cf) != nil {
+			return cf
+		}
+	}
+	return directPeer
 }
 
 func serveStaticBuffered(webDir string) http.Handler {

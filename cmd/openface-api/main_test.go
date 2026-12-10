@@ -377,9 +377,14 @@ func TestHardeningClientIPSpoofingDotfilesCSPAndJobValidation(t *testing.T) {
 	if got := clientIP(req, apiConfig{trustProxy: true, trustCloudflare: false}); got != "198.51.100.7" {
 		t.Fatalf("expected X-Real-IP 198.51.100.7, got %q", got)
 	}
-	// When trustCloudflare=true, CF-Connecting-IP is honored.
+	// Even when trustCloudflare=true, CF-Connecting-IP MUST be ignored if X-Real-IP is NOT a Cloudflare edge IP.
+	if got := clientIP(req, apiConfig{trustProxy: true, trustCloudflare: true}); got != "198.51.100.7" {
+		t.Fatalf("expected non-Cloudflare X-Real-IP 198.51.100.7 to ignore forged CF-Connecting-IP, got %q", got)
+	}
+	// When X-Real-IP IS a Cloudflare edge IP, CF-Connecting-IP is honored.
+	req.Header.Set("X-Real-IP", "172.70.114.12")
 	if got := clientIP(req, apiConfig{trustProxy: true, trustCloudflare: true}); got != "1.1.1.1" {
-		t.Fatalf("expected CF-Connecting-IP 1.1.1.1 when trustCloudflare=true, got %q", got)
+		t.Fatalf("expected CF-Connecting-IP 1.1.1.1 from Cloudflare edge IP, got %q", got)
 	}
 
 	// 2. Static server must reject dotfiles (.env) and serve CSP + Permissions-Policy headers.
@@ -528,6 +533,36 @@ func TestReposSearchPaginationAndFacetsAPI(t *testing.T) {
 	}
 	if qRes.Total < 3 {
 		t.Fatalf("expected >= 3 Qwen Apache-2.0 targets, got %d", qRes.Total)
+	}
+}
+
+func TestClientIPBlocksDirectOriginCloudflareSpoofing(t *testing.T) {
+	cfg := apiConfig{trustProxy: true, trustCloudflare: true}
+
+	// 1. Legitimate request arriving from a real Cloudflare edge IP -> honor CF-Connecting-IP.
+	reqCF := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+	reqCF.RemoteAddr = "172.18.0.2:50000"
+	reqCF.Header.Set("X-Real-IP", "172.70.114.12") // inside Cloudflare 172.64.0.0/13
+	reqCF.Header.Set("CF-Connecting-IP", "203.0.113.55")
+	if got := clientIP(reqCF, cfg); got != "203.0.113.55" {
+		t.Fatalf("expected CF-Connecting-IP 203.0.113.55 from real Cloudflare edge, got %q", got)
+	}
+
+	// 2. Attacker bypassing Cloudflare and connecting directly to VPS origin IP with forged CF-Connecting-IP -> MUST IGNORE!
+	reqSpoof := httptest.NewRequest(http.MethodPost, "/api/v1/swarm/heartbeat", nil)
+	reqSpoof.RemoteAddr = "172.18.0.2:50001"
+	reqSpoof.Header.Set("X-Real-IP", "198.51.100.77") // attacker's real IP (NOT Cloudflare!)
+	reqSpoof.Header.Set("CF-Connecting-IP", "1.2.3.4")
+	if got := clientIP(reqSpoof, cfg); got != "198.51.100.77" {
+		t.Fatalf("SECURITY: direct-to-origin attacker spoofed CF-Connecting-IP! got %q want 198.51.100.77", got)
+	}
+
+	// 3. Cloudflare IPv6 edge -> honor CF-Connecting-IP.
+	reqCF6 := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+	reqCF6.Header.Set("X-Real-IP", "2a06:98c0:3600::103")
+	reqCF6.Header.Set("CF-Connecting-IP", "198.51.100.99")
+	if got := clientIP(reqCF6, cfg); got != "198.51.100.99" {
+		t.Fatalf("expected CF-Connecting-IP from Cloudflare IPv6 edge, got %q", got)
 	}
 }
 
