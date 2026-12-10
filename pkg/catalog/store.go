@@ -666,17 +666,24 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 	var matched []scoredEntry
 
 	licenseCounts := make(map[string]int)
+	licenseLabel := make(map[string]string)
 	tagCounts := make(map[string]int)
 
 	for _, e := range s.entries {
 		if l := strings.TrimSpace(e.Manifest.License); l != "" {
-			licenseCounts[l]++
+			lk := strings.ToLower(l)
+			licenseCounts[lk]++
+			// Prefer canonical capitalized display casing (e.g. "Apache-2.0" over "apache-2.0").
+			if prev, exists := licenseLabel[lk]; !exists || (prev == lk && l != lk) {
+				licenseLabel[lk] = l
+			}
 		}
 		for _, tg := range e.Manifest.Tags {
 			tl := strings.ToLower(strings.TrimSpace(tg))
-			if tl != "" {
-				tagCounts[tl]++
+			if tl == "" || strings.Contains(tl, ":") || isNoisyFacetTag(tl) {
+				continue
 			}
+			tagCounts[tl]++
 		}
 
 		if status == "verified" && !e.HasTorrentBlob {
@@ -835,6 +842,11 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 		page = (offset / limit) + 1
 	}
 
+	namedLicenses := make(map[string]int, len(licenseCounts))
+	for lk, c := range licenseCounts {
+		namedLicenses[licenseLabel[lk]] = c
+	}
+
 	return SearchPage{
 		Items:      items,
 		Count:      len(items),
@@ -844,10 +856,18 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 		TotalPages: totalPages,
 		Offset:     offset,
 		Facets: SearchFacets{
-			Licenses: topFacets(licenseCounts, 20),
+			Licenses: topFacets(namedLicenses, 20),
 			Tags:     topFacets(tagCounts, 16),
 		},
 	}
+}
+
+func isNoisyFacetTag(tagLower string) bool {
+	switch tagLower {
+	case "safetensors", "llm", "apache-2.0", "mit", "endpoints_compatible", "transformers", "pytorch", "text-generation", "conversational", "custom_code", "autotrain_compatible":
+		return true
+	}
+	return false
 }
 
 func tokenizeSearchQuery(raw string) []string {

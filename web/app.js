@@ -441,8 +441,7 @@ function renderFacets() {
 
   const tagBar = $("#tag-filter-bar");
   if (tagBar && Array.isArray(state.facets.tags)) {
-    const skip = new Set(["safetensors", "llm"]);
-    const visible = state.facets.tags.filter((t) => !skip.has(t.value.toLowerCase())).slice(0, 12);
+    const visible = state.facets.tags.filter((t) => !t.value.includes(":")).slice(0, 12);
     tagBar.innerHTML = visible.map((t) => {
       const active = state.tag === t.value.toLowerCase();
       return `<button type="button" class="topic-chip${active ? " active" : ""}" data-tag="${escapeHTML(t.value.toLowerCase())}">${escapeHTML(t.value)} <span class="topic-chip-count">${t.count}</span></button>`;
