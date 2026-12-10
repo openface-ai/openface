@@ -773,28 +773,73 @@ func serveStaticBuffered(webDir string) http.Handler {
 	})
 }
 
+func syncMirrorOnce(ctx context.Context, client *http.Client, store *catalog.Store, upstream string) (int, int, error) {
+	base := strings.TrimRight(strings.TrimSpace(upstream), "/")
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		return 0, 0, fmt.Errorf("invalid upstream mirror URL %q (must use http or https)", upstream)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/snapshot/catalog.jsonl", nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, 0, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return 0, 0, fmt.Errorf("snapshot HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 100<<20))
+	resp.Body.Close()
+	if err != nil {
+		return 0, 0, err
+	}
+	imported, err := store.ImportSnapshotJSONL(raw)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	// Fetch and cryptographically verify any missing .torrent blobs so this mirror can
+	// serve /api/v1/torrents/{hash}.torrent and seeders independently of upstream.
+	missing := store.MissingTorrentInfoHashes()
+	mirroredTorrents := 0
+	for _, ih := range missing {
+		tReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/v1/torrents/%s.torrent", base, ih), nil)
+		if err != nil {
+			continue
+		}
+		tResp, err := client.Do(tReq)
+		if err != nil {
+			continue
+		}
+		if tResp.StatusCode != http.StatusOK {
+			tResp.Body.Close()
+			continue
+		}
+		tb, readErr := io.ReadAll(io.LimitReader(tResp.Body, 32<<20))
+		tResp.Body.Close()
+		if readErr != nil || len(tb) == 0 {
+			continue
+		}
+		if err := store.SaveTorrentBlob(ih, tb); err != nil {
+			log.Printf("[mirror-sync] rejected tampered/invalid torrent %s from %s: %v", ih[:12], base, err)
+			continue
+		}
+		mirroredTorrents++
+	}
+	return imported, mirroredTorrents, nil
+}
+
 func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, upstream string) {
 	client := &http.Client{Timeout: 60 * time.Second}
 	syncOnce := func() {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstream+"/api/v1/snapshot/catalog.jsonl", nil)
+		n, tCount, err := syncMirrorOnce(ctx, client, store, upstream)
 		if err != nil {
+			log.Printf("[mirror-sync] sync from %s failed: %v", upstream, err)
 			return
 		}
-		resp, err := client.Do(req)
-		if err != nil || resp.StatusCode != http.StatusOK {
-			if resp != nil {
-				resp.Body.Close()
-			}
-			return
-		}
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 100<<20))
-		resp.Body.Close()
-		if err != nil {
-			return
-		}
-		if n, err := store.ImportSnapshotJSONL(raw); err == nil {
-			log.Printf("[mirror-sync] synced %d catalog entries from %s", n, upstream)
-		}
+		log.Printf("[mirror-sync] synced %d catalog entries (%d new verified .torrent blobs) from %s", n, tCount, upstream)
 	}
 
 	syncOnce()

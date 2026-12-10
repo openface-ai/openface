@@ -7,12 +7,18 @@ const state = {
   sort: "endangered",
   layout: "list",
   budget: "500GB",
+  region: "global",
+  plannerRuntime: "docker", // "docker", "native", "watchdir"
+  cacheMode: "seed",        // "seed", "dryrun"
+  mirrorMode: "docker",     // "docker", "native"
+  installMode: "cli",       // "cli", "all"
   originShutdown: false,
   allEntries: [],
   filteredEntries: [],
   siteConfig: {
     github_repo: "openface-ai/openface",
     docker_image: "ghcr.io/openface-ai/openface-seeder:latest",
+    api_docker_image: "ghcr.io/openface-ai/openface-api:latest",
     opencollective_url: "",
     github_sponsors_url: "",
     contact_email: "",
@@ -21,11 +27,27 @@ const state = {
 };
 
 const BUDGET_BYTES = {
+  "50GB": 50e9,
   "100GB": 100e9,
   "500GB": 500e9,
   "2TB": 2e12,
   "20TB": 20e12,
 };
+
+function parseBudgetBytes(raw) {
+  const s = String(raw || "").trim().toUpperCase().replace(/\s+/g, "");
+  if (BUDGET_BYTES[s]) return BUDGET_BYTES[s];
+  const m = s.match(/^(\d+(?:\.\d+)?)(MB|GB|TB|PB)$/);
+  if (!m) return 0;
+  const n = parseFloat(m[1]);
+  const mult = { MB: 1e6, GB: 1e9, TB: 1e12, PB: 1e15 }[m[2]] || 0;
+  return n > 0 ? Math.floor(n * mult) : 0;
+}
+
+function normalizeBudgetLabel(raw) {
+  const s = String(raw || "").trim().toUpperCase().replace(/\s+/g, "");
+  return /^\d+(?:\.\d+)?(MB|GB|TB|PB)$/.test(s) ? s : "500GB";
+}
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -117,6 +139,7 @@ async function loadSiteConfig() {
     // Use defaults
   }
   renderFundingChannels();
+  renderContributeCommands();
   renderRescuePlanner();
 }
 
@@ -652,29 +675,123 @@ function closeDrawer() {
 }
 
 /* ================= LIVE STORAGE PLEDGE PLANNER ================= */
+function renderContributeCommands() {
+  const origin = window.location.origin;
+  const apiImage = state.siteConfig.api_docker_image || "ghcr.io/openface-ai/openface-api:latest";
+
+  const cacheEl = $("#cache-cmd");
+  const cacheLbl = $("#cache-cmd-label");
+  if (cacheEl && cacheLbl) {
+    if (state.cacheMode === "dryrun") {
+      cacheLbl.textContent = "Preview Discovered Local HF Snapshots";
+      cacheEl.textContent = `openface seed-hf-cache --dry-run`;
+    } else {
+      cacheLbl.textContent = "Zero-Copy Live HF Cache Seeder";
+      cacheEl.textContent = `openface seed-hf-cache --api ${origin} --seed`;
+    }
+  }
+
+  const mirrorEl = $("#mirror-cmd");
+  const mirrorLbl = $("#mirror-cmd-label");
+  if (mirrorEl && mirrorLbl) {
+    if (state.mirrorMode === "native") {
+      mirrorLbl.textContent = "Native Static Binary Mirror";
+      mirrorEl.textContent =
+`curl -fsSL ${origin}/install.sh | OPENFACE_INSTALL_ALL=1 sh
+openface mirror-sync --upstream ${origin} --data-dir ./mirror
+openface-api --data-dir ./mirror --upstream-mirror ${origin} --addr :8080`;
+    } else {
+      mirrorLbl.textContent = "Auto-Syncing Docker Mirror (JSONL + .torrents)";
+      mirrorEl.textContent =
+`docker run -d --name openface-mirror --restart unless-stopped \\
+  --security-opt no-new-privileges:true \\
+  -p 8080:8080 -v openface-mirror:/data \\
+  -e OPENFACE_UPSTREAM_MIRROR=${origin} \\
+  ${apiImage}`;
+    }
+  }
+
+  const instEl = $("#install-cmd");
+  const instLbl = $("#install-cmd-label");
+  if (instEl && instLbl) {
+    if (state.installMode === "all") {
+      instLbl.textContent = "Install CLI + Seeder + Mirror API (SHA-256 Verified)";
+      instEl.textContent = `curl -fsSL ${origin}/install.sh | OPENFACE_INSTALL_ALL=1 sh`;
+    } else {
+      instLbl.textContent = "SHA-256 Verified Install Script";
+      instEl.textContent = `curl -fsSL ${origin}/install.sh | sh`;
+    }
+  }
+
+  const workerEl = $("#worker-cmd");
+  if (workerEl) {
+    workerEl.textContent =
+`openface keygen --out witness.key
+openface worker --api ${origin} --webseed-gateway ${origin} --sign-key witness.key --witness-id my-node`;
+  }
+}
+
 function renderRescuePlanner() {
-  const budgetBytes = BUDGET_BYTES[state.budget] || 500e9;
-  const strategy = state.budget === "20TB" ? "tier0-only" : "endangered-first";
+  const budgetLabel = normalizeBudgetLabel(state.budget);
+  const budgetBytes = parseBudgetBytes(budgetLabel) || 500e9;
+  const strategy = budgetBytes >= 15e12 ? "tier0-only" : "endangered-first";
   const api = window.location.origin;
+  const region = state.region || "global";
   const image = state.siteConfig.docker_image || "ghcr.io/openface-ai/openface-seeder:latest";
 
-  $("#seeder-docker-cmd").textContent =
+  const cmdLabel = $("#planner-cmd-label");
+  const cmdPre = $("#seeder-docker-cmd");
+  if (state.plannerRuntime === "native") {
+    if (cmdLabel) cmdLabel.textContent = "Native Static Seeder Binary (No Docker)";
+    if (cmdPre) {
+      cmdPre.textContent =
+`curl -fsSL ${api}/install.sh | OPENFACE_BINS="openface openface-seeder" sh
+openface-seeder --api ${api} --data-dir ~/.openface-seeder \\
+  --budget ${budgetLabel} --strategy ${strategy} --region ${region}`;
+    }
+  } else if (state.plannerRuntime === "watchdir") {
+    if (cmdLabel) cmdLabel.textContent = "Watch-Dir Handoff (qBittorrent / Transmission / aria2c)";
+    if (cmdPre) {
+      cmdPre.textContent =
 `docker run -d --name openface-seeder --restart unless-stopped \\
+  --security-opt no-new-privileges:true \\
+  -v openface-data:/data -v /path/to/torrent-watch:/data/watch \\
+  -e OPENFACE_API=${api} -e STORAGE_BUDGET=${budgetLabel} \\
+  -e STRATEGY=${strategy} -e OPENFACE_REGION=${region} \\
+  -e ENABLE_P2P=false ${image}`;
+    }
+  } else {
+    if (cmdLabel) cmdLabel.textContent = "Auto-Healing Docker Seeder (Multi-Arch amd64/arm64)";
+    if (cmdPre) {
+      cmdPre.textContent =
+`docker run -d --name openface-seeder --restart unless-stopped \\
+  --security-opt no-new-privileges:true \\
   -v openface-data:/data -p 6881:6881/tcp -p 6881:6881/udp \\
-  -e OPENFACE_API=${api} -e STORAGE_BUDGET=${state.budget} \\
-  -e STRATEGY=${strategy} ${image}`;
+  -e OPENFACE_API=${api} -e STORAGE_BUDGET=${budgetLabel} \\
+  -e STRATEGY=${strategy} -e OPENFACE_REGION=${region} \\
+  -e ENABLE_REBALANCE=true ${image}`;
+    }
+  }
 
-  let used = 0;
+  // Simulate truthful real seeder behavior:
+  // 1) Active immediately: verified archives (.torrent present) fit first (full or piece-aligned slice).
+  // 2) Upcoming growth: unindexed Noah's Ark targets auto-adopted later as workers index them up to the cap.
+  let activeUsed = 0;
+  let projectedUsed = 0;
   const picked = [];
-  for (const entry of state.allEntries) {
+  const allowPartialSlices = state.plannerRuntime !== "watchdir";
+
+  const verifiedEntries = state.allEntries.filter((e) => e.has_torrent_blob);
+  const targetEntries = state.allEntries.filter((e) => !e.has_torrent_blob);
+
+  for (const entry of verifiedEntries) {
     if (strategy === "tier0-only" && entry.manifest.tier !== 0) continue;
     const sz = entry.manifest.total_size_bytes || 0;
-    const rem = budgetBytes - used;
+    const rem = budgetBytes - activeUsed;
     if (sz > 0 && sz <= rem) {
       picked.push({ entry, mode: "full", bytes: sz, sliceCount: 0, totalSlices: entry.slice_health?.total_slices || 1 });
-      used += sz;
-    } else if (entry.has_torrent_blob && entry.slice_health?.slices?.length > 1 && rem > 0) {
-      // Simulate v0.2 endangered-first partial slice adoption!
+      activeUsed += sz;
+    } else if (allowPartialSlices && entry.slice_health?.slices?.length > 1 && rem > 0) {
       const sortedSlices = [...entry.slice_health.slices].sort((a, b) => (a.seeder_count || 0) - (b.seeder_count || 0));
       let sliceBytes = 0;
       let count = 0;
@@ -686,26 +803,42 @@ function renderRescuePlanner() {
       }
       if (count > 0) {
         picked.push({ entry, mode: "slice", bytes: sliceBytes, sliceCount: count, totalSlices: entry.slice_health.total_slices });
-        used += sliceBytes;
+        activeUsed += sliceBytes;
       }
+    }
+  }
+
+  projectedUsed = activeUsed;
+  for (const entry of targetEntries) {
+    if (strategy === "tier0-only" && entry.manifest.tier !== 0) continue;
+    const sz = entry.manifest.total_size_bytes || 0;
+    const rem = budgetBytes - projectedUsed;
+    if (sz > 0 && sz <= rem) {
+      picked.push({ entry, mode: "upcoming", bytes: sz, sliceCount: 0, totalSlices: 1 });
+      projectedUsed += sz;
     }
   }
 
   const verifiedFull = picked.filter((p) => p.entry.has_torrent_blob && p.mode === "full").length;
   const verifiedSlices = picked.filter((p) => p.entry.has_torrent_blob && p.mode === "slice").length;
+  const upcomingCount = picked.filter((p) => !p.entry.has_torrent_blob).length;
   const sliceNote = verifiedSlices > 0 ? ` + ${verifiedSlices} partial-slice` : "";
-  $("#planner-summary").innerHTML = `A <strong>${state.budget}</strong> pledge fits <strong>${picked.length} priority archives</strong> (${verifiedFull} full verified${sliceNote} ready to seed immediately) using <strong>${formatBytes(used)}</strong> of disk. Multi-TB archives exceeding remaining budget automatically adopt piece-aligned slices.`;
-  $("#planner-utilization").textContent = `${formatBytes(used)} / ${state.budget}`;
+  const upcomingNote = upcomingCount > 0
+    ? ` Plus headroom for <strong>${upcomingCount} upcoming Tier-0 targets</strong> (up to ${formatBytes(projectedUsed)}) as they finish indexing.`
+    : "";
+
+  $("#planner-summary").innerHTML = `Your <strong>${escapeHTML(budgetLabel)}</strong> pledge immediately seeds <strong>${verifiedFull} verified ${verifiedFull === 1 ? "archive" : "archives"}${sliceNote}</strong> using <strong>${formatBytes(activeUsed)}</strong> of disk today.${upcomingNote} ${allowPartialSlices ? "Multi-TB archives exceeding remaining budget automatically adopt piece-aligned slices." : "Watch-dir mode only drops whole archives that fit within budget."}`;
+  $("#planner-utilization").textContent = `${formatBytes(activeUsed)} active now · ${budgetLabel} cap`;
 
   if (!picked.length) {
-    $("#planner-rescue-list").innerHTML = `<div class="empty-state-sm">Increase storage pledge to adopt larger foundational models.</div>`;
+    $("#planner-rescue-list").innerHTML = `<div class="empty-state-sm">Increase storage pledge (or verify smaller archives) to adopt full or sliced models.</div>`;
     return;
   }
 
   $("#planner-rescue-list").innerHTML = picked.map(({ entry: e, mode, bytes, sliceCount, totalSlices }) => {
     const dot = e.has_torrent_blob ? "dot-safe" : "dot-warn";
     const statusTxt = !e.has_torrent_blob
-      ? "needs index"
+      ? "upcoming target"
       : mode === "slice"
       ? `${sliceCount}/${totalSlices} slices`
       : seederLabel(e.seeder_count);
@@ -870,7 +1003,59 @@ function wireEvents() {
     $$("#budget-buttons .pledge-btn").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     state.budget = btn.dataset.budget;
+    const customInput = $("#custom-budget-input");
+    if (customInput) customInput.value = "";
     renderRescuePlanner();
+  });
+
+  $("#custom-budget-input")?.addEventListener("input", (e) => {
+    const val = e.target.value.trim();
+    if (parseBudgetBytes(val) > 0) {
+      $$("#budget-buttons .pledge-btn").forEach((b) => b.classList.remove("active"));
+      state.budget = normalizeBudgetLabel(val);
+      renderRescuePlanner();
+    }
+  });
+
+  $("#planner-region-select")?.addEventListener("change", (e) => {
+    state.region = e.target.value;
+    renderRescuePlanner();
+  });
+
+  $("#planner-runtime-tabs")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".dtab");
+    if (!btn) return;
+    $$("#planner-runtime-tabs .dtab").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.plannerRuntime = btn.dataset.runtime;
+    renderRescuePlanner();
+  });
+
+  $("#cache-mode-tabs")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".dtab");
+    if (!btn) return;
+    $$("#cache-mode-tabs .dtab").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.cacheMode = btn.dataset.cacheMode;
+    renderContributeCommands();
+  });
+
+  $("#mirror-mode-tabs")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".dtab");
+    if (!btn) return;
+    $$("#mirror-mode-tabs .dtab").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.mirrorMode = btn.dataset.mirrorMode;
+    renderContributeCommands();
+  });
+
+  $("#install-mode-tabs")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".dtab");
+    if (!btn) return;
+    $$("#install-mode-tabs .dtab").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.installMode = btn.dataset.installMode;
+    renderContributeCommands();
   });
 
   $("#archive-form").addEventListener("submit", async (e) => {

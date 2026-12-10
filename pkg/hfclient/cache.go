@@ -62,21 +62,31 @@ func ScanLocalCache(hubDir string) ([]CachedSnapshot, error) {
 			continue
 		}
 
-		repoID := strings.ReplaceAll(rest, "--", "/")
+		// HF cache encodes "<org>/<repo>" as "<org>--<repo>"; split on the first "--"
+		// so repository names containing "--" remain intact.
+		repoID := rest
+		if parts := strings.SplitN(rest, "--", 2); len(parts) == 2 {
+			repoID = parts[0] + "/" + parts[1]
+		}
 		snapRoot := filepath.Join(hubDir, name, "snapshots")
 		revs, err := os.ReadDir(snapRoot)
 		if err != nil {
 			continue
 		}
 		for _, rev := range revs {
-			if !rev.IsDir() {
+			if !rev.IsDir() || strings.HasPrefix(rev.Name(), ".") {
+				continue
+			}
+			snapPath := filepath.Join(snapRoot, rev.Name())
+			files, err := os.ReadDir(snapPath)
+			if err != nil || len(files) == 0 {
 				continue
 			}
 			snapshots = append(snapshots, CachedSnapshot{
 				RepoType:     repoType,
 				RepoID:       repoID,
 				Revision:     rev.Name(),
-				SnapshotPath: filepath.Join(snapRoot, rev.Name()),
+				SnapshotPath: snapPath,
 			})
 		}
 	}

@@ -131,6 +131,41 @@ func (e *Engine) SeedArchiveSlice(torrentBytes []byte, magnetURI string, allowed
 	return t, nil
 }
 
+// SeedExistingLocal loads a canonical .torrent blob backed by pre-existing local files
+// (such as a zero-copy symlinked Hugging Face cache tree under DataDir/<torrentName>/)
+// and verifies the local pieces in-place for immediate seeding without downloading or
+// overwriting any upstream cache files.
+func (e *Engine) SeedExistingLocal(torrentBytes []byte) (*torrent.Torrent, error) {
+	mi, err := metainfo.Load(bytes.NewReader(torrentBytes))
+	if err != nil {
+		return nil, fmt.Errorf("p2p: load metainfo: %w", err)
+	}
+	spec, err := torrent.TorrentSpecFromMetaInfoErr(mi)
+	if err != nil {
+		return nil, fmt.Errorf("p2p: build torrent spec: %w", err)
+	}
+	// Use a dedicated read-preserving storage backend that safely follows our staged
+	// zero-copy symlinks into ~/.cache/huggingface/hub/blobs without touching permissions,
+	// mmap, or files inside the original HF cache directory.
+	spec.Storage = storage.NewFileOpts(storage.NewFileClientOpts{
+		ClientBaseDir:                 e.dataDir,
+		DisableMmap:                   true,
+		KeepFileModes:                 true,
+		FollowSymlinksOutOfTorrentDir: true,
+	})
+	t, _, err := e.client.AddTorrentSpec(spec)
+	if err != nil {
+		return nil, err
+	}
+	<-t.GotInfo()
+	// Ensure zero files are queued for download (pure verification & seeding).
+	for _, f := range t.Files() {
+		f.SetPriority(torrent.PiecePriorityNone)
+	}
+	t.VerifyData()
+	return t, nil
+}
+
 // DropArchive stops seeding/downloading an active torrent cleanly and releases its handles.
 // Matches by v1/v2 infohash or canonical torrent root name, returning the torrent root name if dropped.
 func (e *Engine) DropArchive(infoHashV2, infoHashV1, torrentName string) (string, bool) {
@@ -188,11 +223,23 @@ func isPadPath(rel string) bool {
 // multi-file OpenFace torrent (leveraging BEP-52 piece padding for exact zero-waste alignment)
 // and writes the verified bytes atomically to destPath.
 func (e *Engine) FetchFile(ctx context.Context, entry *catalog.Entry, relPath, destPath string) error {
-	if entry == nil || entry.Manifest.MagnetURI == "" {
-		return fmt.Errorf("p2p: missing magnet URI")
+	return e.FetchFileWithTorrent(ctx, entry, nil, relPath, destPath)
+}
+
+// FetchFileWithTorrent selectively downloads ONLY relPath, preferring raw .torrent bytes
+// (zero magnet metadata latency) when available and falling back to MagnetURI.
+func (e *Engine) FetchFileWithTorrent(ctx context.Context, entry *catalog.Entry, torrentBytes []byte, relPath, destPath string) error {
+	if entry == nil || (len(torrentBytes) == 0 && entry.Manifest.MagnetURI == "") {
+		return fmt.Errorf("p2p: missing torrent blob and magnet URI")
 	}
 
-	t, err := e.AddMagnet(entry.Manifest.MagnetURI)
+	var t *torrent.Torrent
+	var err error
+	if len(torrentBytes) > 0 {
+		t, err = e.AddTorrentBytes(torrentBytes)
+	} else {
+		t, err = e.AddMagnet(entry.Manifest.MagnetURI)
+	}
 	if err != nil {
 		return err
 	}

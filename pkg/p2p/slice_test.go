@@ -3,6 +3,8 @@ package p2p
 import (
 	"bytes"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -83,5 +85,86 @@ func TestSeedArchiveSliceAppliesExactFilePriorities(t *testing.T) {
 				t.Fatalf("unassigned/pad file %s priority=%v want None", rel, prio)
 			}
 		}
+	}
+}
+
+func TestSeedExistingLocalZeroCopySymlinkTree(t *testing.T) {
+	// Simulate ~/.cache/huggingface/hub/models--Qwen--Tiny/{blobs,snapshots/<rev>}/
+	hfCache := t.TempDir()
+	blobsDir := filepath.Join(hfCache, "models--Qwen--Tiny", "blobs")
+	snapDir := filepath.Join(hfCache, "models--Qwen--Tiny", "snapshots", "abc123def456")
+	if err := os.MkdirAll(blobsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	blob1 := filepath.Join(blobsDir, "blob_cfg")
+	blob2 := filepath.Join(blobsDir, "blob_weights")
+	_ = os.WriteFile(blob1, []byte(`{"arch":"qwen3"}`), 0o644)
+	_ = os.WriteFile(blob2, bytes.Repeat([]byte("W"), 40*1024), 0o644)
+	if err := os.Symlink(blob1, filepath.Join(snapDir, "config.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(blob2, filepath.Join(snapDir, "model.safetensors")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pack canonical torrent directly from HF snapshot (zero-copy dereferenced).
+	res, err := torrentpack.PackDirectory(snapDir, torrentpack.PackOptions{
+		Name:        torrentpack.CanonicalRepoName("Qwen/Tiny", "abc123def456"),
+		PieceLength: 16 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("PackDirectory failed: %v", err)
+	}
+
+	// Stage zero-copy symlink tree under a separate seedRoot so hfCache is NEVER mutated.
+	seedRoot := t.TempDir()
+	repoRoot := filepath.Join(seedRoot, res.Name)
+	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range res.Files {
+		realSrc, err := filepath.EvalSymlinks(filepath.Join(snapDir, filepath.FromSlash(f.Path)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realSrc, filepath.Join(repoRoot, filepath.FromSlash(f.Path))); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tc := torrent.NewDefaultClientConfig()
+	tc.DataDir = seedRoot
+	tc.DefaultStorage = storage.NewFile(seedRoot)
+	tc.Seed = true
+	tc.NoDHT = true
+	tc.DisableTCP = true
+	tc.DisableUTP = true
+	tc.NoDefaultPortForwarding = true
+	cl, err := torrent.NewClient(tc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{client: cl, dataDir: seedRoot}
+	defer eng.Close()
+
+	tor, err := eng.SeedExistingLocal(res.TorrentBytes)
+	if err != nil {
+		t.Fatalf("SeedExistingLocal failed: %v", err)
+	}
+	if tor.BytesCompleted() != tor.Length() {
+		t.Fatalf("expected 100%% verified local completion for zero-copy seeding, got %d / %d", tor.BytesCompleted(), tor.Length())
+	}
+
+	// Verify ~/.cache/huggingface/hub snapshot dir was NEVER polluted with .pad or temp files!
+	snapEntries, err := os.ReadDir(snapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapEntries) != 2 {
+		t.Fatalf("expected HF snapshot dir untouched with 2 entries, got %d", len(snapEntries))
 	}
 }

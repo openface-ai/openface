@@ -14,7 +14,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -35,7 +34,7 @@ import (
 	"github.com/openface-ai/openface/pkg/worker"
 )
 
-const version = "0.2.1"
+const version = "0.2.2"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -115,7 +114,7 @@ func cmdPull(args []string) error {
 	concurrency := fs.Int("concurrency", fastfetch.DefaultConcurrency, "Parallel HTTP range connections per file")
 	useP2P := fs.Bool("p2p", false, "Use embedded BitTorrent P2P + DHT + WebSeed swarm download")
 	token := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token for WebSeed fallback")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"p2p": true, "h": true, "help": true})); err != nil {
 		return err
 	}
 	if *repoID == "" && fs.NArg() > 0 {
@@ -136,29 +135,35 @@ func cmdPull(args []string) error {
 	defer stop()
 
 	apiBase := strings.TrimRight(*catalogAPI, "/")
+	metaClient := &http.Client{Timeout: 30 * time.Second}
 	entryURL := fmt.Sprintf("%s/api/v1/repos/%s/%s", apiBase, *repoType, *repoID)
 	if strings.TrimSpace(*subset) != "" {
 		entryURL += "?subset=" + url.QueryEscape(strings.TrimSpace(*subset))
 	}
 	var entry *catalog.Entry
-	if resp, err := http.Get(entryURL); err == nil {
-		if resp.StatusCode == http.StatusOK {
-			var e catalog.Entry
-			if json.NewDecoder(resp.Body).Decode(&e) == nil {
-				entry = &e
+	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, entryURL, nil); err == nil {
+		if resp, err := metaClient.Do(req); err == nil {
+			if resp.StatusCode == http.StatusOK {
+				var e catalog.Entry
+				if json.NewDecoder(io.LimitReader(resp.Body, 25<<20)).Decode(&e) == nil {
+					entry = &e
+				}
 			}
+			resp.Body.Close()
 		}
-		resp.Body.Close()
 	}
 
 	// Mode A: Native embedded BitTorrent P2P + WebSeed swarm pull
-	if *useP2P && entry != nil {
+	if *useP2P && entry != nil && entry.HasTorrentBlob {
 		fmt.Printf("[openface] joining P2P swarm for %s (seeders=%d, health=%s)...\n", *repoID, entry.SeederCount, entry.Health)
 		var tBytes []byte
-		if entry.HasTorrentBlob {
-			if r, err := http.Get(fmt.Sprintf("%s/api/v1/torrents/%s.torrent", apiBase, entry.Manifest.InfoHashV2)); err == nil {
+		if tReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/v1/torrents/%s.torrent", apiBase, entry.Manifest.InfoHashV2), nil); err == nil {
+			if r, err := metaClient.Do(tReq); err == nil {
 				if r.StatusCode == http.StatusOK {
-					tBytes, _ = io.ReadAll(r.Body)
+					raw, _ := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+					if _, gotV2, verr := torrentpack.VerifyTorrentInfoHashes(raw); verr == nil && strings.EqualFold(gotV2, entry.Manifest.InfoHashV2) {
+						tBytes = raw
+					}
 				}
 				r.Body.Close()
 			}
@@ -185,10 +190,14 @@ func cmdPull(args []string) error {
 		fmt.Printf("[OK] P2P download complete into %s\n", *outDir)
 		return nil
 	}
+	if *useP2P {
+		fmt.Printf("[openface] notice: %s is not yet indexed with a verified .torrent on %s; falling back to SHA-256 verified parallel HTTP pull\n", *repoID, apiBase)
+	}
 
-	// Mode B: 16x Parallel Multi-Range WebSeed accelerated pull with mandatory SHA-256 verification
+	// Mode B: Parallel Multi-Range WebSeed accelerated pull with mandatory SHA-256 verification
 	type pullFile struct {
 		path   string
+		size   int64
 		sha256 string
 		urls   []string
 	}
@@ -208,10 +217,10 @@ func cmdPull(args []string) error {
 				}
 			}
 			urls = append(urls, hf.ResolveFileURL(*repoType, *repoID, entry.Manifest.Revision, f.Path))
-			files = append(files, pullFile{path: f.Path, sha256: f.SHA256, urls: urls})
+			files = append(files, pullFile{path: f.Path, size: f.SizeBytes, sha256: f.SHA256, urls: urls})
 		}
 	} else {
-		// Fall back to Hugging Face file tree metadata + 16x parallel acceleration!
+		// Fall back to Hugging Face file tree metadata + parallel range acceleration.
 		fmt.Printf("[openface] fetching file tree for %s via Hugging Face metadata...\n", *repoID)
 		meta, err := hf.FetchRepoMeta(ctx, *repoType, *repoID)
 		if err != nil {
@@ -232,6 +241,7 @@ func cmdPull(args []string) error {
 			}
 			files = append(files, pullFile{
 				path:   te.Path,
+				size:   te.Size,
 				sha256: sha,
 				urls:   []string{hf.ResolveFileURL(*repoType, *repoID, rev, te.Path)},
 			})
@@ -245,6 +255,17 @@ func cmdPull(args []string) error {
 		dest, err := safeJoinUnder(*outDir, pf.path)
 		if err != nil {
 			return fmt.Errorf("unsafe remote file path %q: %w", pf.path, err)
+		}
+		// Resume / idempotency: skip already-present files whose size & SHA-256 verify intact.
+		if pf.sha256 != "" {
+			if fi, statErr := os.Stat(dest); statErr == nil && fi.Mode().IsRegular() && (pf.size <= 0 || fi.Size() == pf.size) {
+				if gotSHA, hashErr := sha256File(dest); hashErr == nil && strings.EqualFold(gotSHA, pf.sha256) {
+					totalBytes += fi.Size()
+					fmt.Printf("  [%d/%d] %-45s %8.1f MB  (cached & verified)\n",
+						i+1, len(files), pf.path, float64(fi.Size())/1e6)
+					continue
+				}
+			}
 		}
 		res, err := fastfetch.Download(ctx, fastfetch.Options{
 			URLs:           pf.urls,
@@ -338,7 +359,10 @@ func cmdMirrorSync(args []string) error {
 		return err
 	}
 
-	base := strings.TrimRight(*upstream, "/")
+	base := strings.TrimRight(strings.TrimSpace(*upstream), "/")
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		return fmt.Errorf("--upstream must use http:// or https:// (got %q)", *upstream)
+	}
 	store, err := catalog.NewStore(*dataDir)
 	if err != nil {
 		return err
@@ -365,13 +389,10 @@ func cmdMirrorSync(args []string) error {
 	fmt.Printf("[OK] imported %d catalog entries into %s\n", n, *dataDir)
 
 	if *withTorrents {
-		entries := store.Search(catalog.QueryFilters{Tier: -1, Limit: 5000})
+		missing := store.MissingTorrentInfoHashes()
 		downloaded := 0
-		for _, e := range entries {
-			if !e.HasTorrentBlob {
-				continue
-			}
-			tURL := fmt.Sprintf("%s/api/v1/torrents/%s.torrent", base, e.Manifest.InfoHashV2)
+		for _, ih := range missing {
+			tURL := fmt.Sprintf("%s/api/v1/torrents/%s.torrent", base, ih)
 			r, err := httpClient.Get(tURL)
 			if err != nil || r.StatusCode != http.StatusOK {
 				if r != nil {
@@ -379,15 +400,20 @@ func cmdMirrorSync(args []string) error {
 				}
 				continue
 			}
-			tb, _ := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+			tb, readErr := io.ReadAll(io.LimitReader(r.Body, 32<<20))
 			r.Body.Close()
-			if _, err := store.UpsertManifest(e.Manifest, tb); err == nil {
-				downloaded++
+			if readErr != nil || len(tb) == 0 {
+				continue
 			}
+			if err := store.SaveTorrentBlob(ih, tb); err != nil {
+				fmt.Printf("  warning: skipped invalid torrent %s: %v\n", ih[:12], err)
+				continue
+			}
+			downloaded++
 		}
-		fmt.Printf("[OK] mirrored %d verified .torrent blobs\n", downloaded)
+		fmt.Printf("[OK] mirrored %d new verified .torrent blobs\n", downloaded)
 	}
-	fmt.Printf("Run your independent mirror now:\n  openface-api --data-dir %s --addr :8080\n", *dataDir)
+	fmt.Printf("Run your independent mirror now:\n  openface-api --data-dir %s --upstream-mirror %s --addr :8080\n", *dataDir, base)
 	return nil
 }
 
@@ -688,8 +714,17 @@ func cmdIndexHF(args []string) error {
 func cmdSeedHFCache(args []string) error {
 	fs := flag.NewFlagSet("seed-hf-cache", flag.ExitOnError)
 	cacheDir := fs.String("cache-dir", hfclient.DefaultHFCacheDir(), "Hugging Face hub cache path")
-	outDir := fs.String("out", "./openface-cache-torrents", "Output directory for generated .torrent files")
+	outDir := fs.String("out", "./openface-cache-torrents", "Output directory for generated .torrent files and zero-copy symlink tree")
+	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL for swarm matching and heartbeats")
+	webseedGW := fs.String("webseed-gateway", "https://openface.co", "BEP-19 WebSeed redirector gateway URL")
+	seedLive := fs.Bool("seed", false, "Start zero-copy embedded BitTorrent/DHT seeder + live swarm heartbeats (Ctrl+C to stop)")
+	listenPort := fs.Int("listen-port", 6881, "BitTorrent TCP/UDP listen port when --seed is enabled (0 = ephemeral)")
+	peerID := fs.String("peer-id", os.Getenv("OPENFACE_PEER_ID"), "Optional seeder node identifier for heartbeats")
+	region := fs.String("region", "global", "Geographic region label for heartbeats (e.g. us-east, eu-central)")
 	publishURL := fs.String("publish", "", "Optional OpenFace API URL to publish manifests + torrents")
+	publishToken := fs.String("publish-token", os.Getenv("OPENFACE_PUBLISH_TOKEN"), "Optional Bearer publish token")
+	signKey := fs.String("sign-key", "", "Optional Ed25519 witness key file when using --publish")
+	witnessID := fs.String("witness-id", "hf-cache-witness", "Witness ID when using --sign-key")
 	dryRun := fs.Bool("dry-run", false, "Only list discovered cached repos without hashing")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -712,24 +747,77 @@ func cmdSeedHFCache(args []string) error {
 		return nil
 	}
 
+	var priv ed25519.PrivateKey
+	if *signKey != "" {
+		priv, err = loadPrivateKeyHex(*signKey)
+		if err != nil {
+			return err
+		}
+	}
+
 	if err := os.MkdirAll(*outDir, 0o755); err != nil {
 		return err
 	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	apiBase := strings.TrimRight(strings.TrimSpace(*apiURL), "/")
+	gwBase := strings.TrimRight(strings.TrimSpace(*webseedGW), "/")
+	httpClient := &http.Client{Timeout: 15 * time.Second}
 	hf := hfclient.NewClient("")
+
+	type packedCacheItem struct {
+		snap         hfclient.CachedSnapshot
+		pack         *torrentpack.PackResult
+		matchedSwarm bool
+	}
+	var ready []packedCacheItem
+
 	for i, s := range snaps {
 		fmt.Printf("[%d/%d] packing cached %s@%s (zero-copy dereferenced)...\n", i+1, len(snaps), s.RepoID, s.Revision)
-		ws := hf.ResolveBaseURL(s.RepoType, s.RepoID, s.Revision)
+		var webSeeds []string
+		if gwBase != "" {
+			webSeeds = append(webSeeds, fmt.Sprintf("%s/ws/%s/%s/%s/", gwBase, s.RepoType, s.RepoID, s.Revision))
+		}
+		webSeeds = append(webSeeds, hf.ResolveBaseURL(s.RepoType, s.RepoID, s.Revision))
+
 		packRes, err := torrentpack.PackDirectory(s.SnapshotPath, torrentpack.PackOptions{
 			Name:     torrentpack.CanonicalRepoName(s.RepoID, s.Revision),
-			WebSeeds: []string{ws},
+			WebSeeds: webSeeds,
 		})
 		if err != nil {
 			fmt.Printf("  skipped (%v)\n", err)
 			continue
 		}
 		tPath := filepath.Join(*outDir, packRes.Name+".openface.torrent")
-		_ = os.WriteFile(tPath, packRes.TorrentBytes, 0o644)
-		fmt.Printf("  -> %s (infohash_v2=%s)\n", tPath, packRes.InfoHashV2[:16]+"...")
+		if err := os.WriteFile(tPath, packRes.TorrentBytes, 0o644); err != nil {
+			return err
+		}
+
+		// Check if our local HF cache produces the exact canonical infohash_v2 on openface.co.
+		matched := false
+		if apiBase != "" {
+			lookupURL := fmt.Sprintf("%s/api/v1/repos/%s/%s", apiBase, s.RepoType, s.RepoID)
+			if req, err := http.NewRequestWithContext(ctx, http.MethodGet, lookupURL, nil); err == nil {
+				if resp, err := httpClient.Do(req); err == nil {
+					if resp.StatusCode == http.StatusOK {
+						var e catalog.Entry
+						if json.NewDecoder(io.LimitReader(resp.Body, 25<<20)).Decode(&e) == nil &&
+							e.HasTorrentBlob && strings.EqualFold(e.Manifest.InfoHashV2, packRes.InfoHashV2) {
+							matched = true
+						}
+					}
+					resp.Body.Close()
+				}
+			}
+		}
+		statusLabel := "LOCAL ONLY"
+		if matched {
+			statusLabel = "SWARM MATCH"
+		}
+		fmt.Printf("  -> %s [%s] (%.1f MB, infohash_v2=%s)\n", tPath, statusLabel, float64(packRes.TotalBytes)/1e6, packRes.InfoHashV2[:16]+"...")
+		ready = append(ready, packedCacheItem{snap: s, pack: packRes, matchedSwarm: matched})
 
 		if *publishURL != "" {
 			files := make([]manifest.FileEntry, 0, len(packRes.Files))
@@ -753,18 +841,156 @@ func cmdSeedHFCache(args []string) error {
 				InfoHashV1:     packRes.InfoHashV1,
 				InfoHashV2:     packRes.InfoHashV2,
 				MagnetURI:      packRes.MagnetURI,
-				WebSeeds:       []string{ws},
+				WebSeeds:       webSeeds,
 				Trackers:       torrentpack.DefaultTrackers,
 				Files:          files,
 				Security:       manifest.AuditSecurity(files),
 				CreatedAt:      time.Now().UTC().Truncate(time.Second),
 			}
-			if err := publishToCatalog(*publishURL, os.Getenv("OPENFACE_PUBLISH_TOKEN"), m, packRes.TorrentBytes); err != nil {
+			if len(priv) > 0 {
+				if err := m.Sign(*witnessID, priv); err != nil {
+					return err
+				}
+			}
+			if err := publishToCatalog(*publishURL, *publishToken, m, packRes.TorrentBytes); err != nil {
 				fmt.Printf("  publish warning: %v\n", err)
 			}
 		}
 	}
-	fmt.Printf("[OK] wrote canonical torrents to %s\n", *outDir)
+	fmt.Printf("[OK] wrote %d canonical torrents to %s\n", len(ready), *outDir)
+
+	if !*seedLive {
+		if len(ready) > 0 {
+			fmt.Printf("Tip: re-run with --seed to actively seed these %d cached repos with 0 extra disk bytes:\n  openface seed-hf-cache --cache-dir %s --out %s --seed\n",
+				len(ready), *cacheDir, *outDir)
+		}
+		return nil
+	}
+	if len(ready) == 0 {
+		return nil
+	}
+
+	// Stage zero-copy symlink tree under <outDir>/seed-links/<CanonicalRepoName>/ so
+	// ~/.cache/huggingface/hub is NEVER modified and zero weight bytes are duplicated.
+	seedRoot := filepath.Join(*outDir, "seed-links")
+	if err := os.MkdirAll(seedRoot, 0o755); err != nil {
+		return err
+	}
+	for _, item := range ready {
+		if err := stageZeroCopySymlinkTree(item.snap.SnapshotPath, filepath.Join(seedRoot, item.pack.Name), item.pack.Files); err != nil {
+			return fmt.Errorf("stage zero-copy tree for %s: %w", item.snap.RepoID, err)
+		}
+	}
+
+	eng, err := p2p.NewEngine(p2p.Config{
+		DataDir:    seedRoot,
+		ListenPort: *listenPort,
+		Seed:       true,
+	})
+	if err != nil {
+		return err
+	}
+	defer eng.Close()
+
+	var matchedHashes []string
+	activeCount := 0
+	for _, item := range ready {
+		t, err := eng.SeedExistingLocal(item.pack.TorrentBytes)
+		if err != nil {
+			fmt.Printf("  [seed] skipped %s: %v\n", item.snap.RepoID, err)
+			continue
+		}
+		activeCount++
+		pct := 0.0
+		if t.Length() > 0 {
+			pct = float64(t.BytesCompleted()) * 100 / float64(t.Length())
+		}
+		fmt.Printf("[openface-hf-seeder] seeding %s (%.1f%% verified on disk, 0 extra bytes copied)\n", item.pack.Name, pct)
+		if item.matchedSwarm {
+			matchedHashes = append(matchedHashes, item.pack.InfoHashV2)
+		}
+	}
+	if activeCount == 0 {
+		return fmt.Errorf("no cached snapshots could be verified for seeding")
+	}
+
+	pid := strings.TrimSpace(*peerID)
+	if pid == "" {
+		host, _ := os.Hostname()
+		if host == "" {
+			host = "local"
+		}
+		pid = "hfcache-" + host
+	}
+	sendHB := func() {
+		if apiBase == "" || len(matchedHashes) == 0 {
+			return
+		}
+		body, _ := json.Marshal(map[string]any{
+			"peer_id":    pid,
+			"region":     *region,
+			"infohashes": matchedHashes,
+		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiBase+"/api/v1/swarm/heartbeat", bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := httpClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}
+
+	sendHB()
+	fmt.Printf("[openface-hf-seeder] live zero-copy seeding %d cached repos (%d matched on %s) on port %d — press Ctrl+C to stop\n",
+		activeCount, len(matchedHashes), apiBase, *listenPort)
+
+	ticker := time.NewTicker(3 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			fmt.Println("\n[openface-hf-seeder] shutting down cleanly...")
+			return nil
+		case <-ticker.C:
+			sendHB()
+			st := eng.Stats()
+			fmt.Printf("[openface-hf-seeder] active=%d peers=%d uploaded=%.1f MB\n",
+				st.ActiveTorrents, st.ConnectedPeers, float64(st.BytesWritten)/1e6)
+		}
+	}
+}
+
+// stageZeroCopySymlinkTree constructs <targetRoot>/<file> symlinks pointing directly to each
+// resolved file inside snapshotDir so BitTorrent reads existing HF cache blobs with zero disk copy
+// and never writes metadata or .pad files inside ~/.cache/huggingface/hub.
+func stageZeroCopySymlinkTree(snapshotDir, targetRoot string, files []torrentpack.PackedFile) error {
+	absSnap, err := filepath.Abs(snapshotDir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(targetRoot, 0o755); err != nil {
+		return err
+	}
+	for _, f := range files {
+		src := filepath.Join(absSnap, filepath.FromSlash(f.Path))
+		realSrc, err := filepath.EvalSymlinks(src)
+		if err != nil {
+			realSrc = src
+		}
+		dst, err := safeJoinUnder(targetRoot, f.Path)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		_ = os.Remove(dst)
+		if err := os.Symlink(realSrc, dst); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -775,6 +1001,7 @@ func cmdServe(args []string) error {
 	cacheDir := fs.String("cache-dir", filepath.Join(os.TempDir(), "openface-proxy-cache"), "Verified local cache directory")
 	concurrency := fs.Int("concurrency", fastfetch.DefaultConcurrency, "Parallel multi-range HTTP connections per file")
 	enableP2P := fs.Bool("p2p", false, "Enable embedded BitTorrent P2P + DHT selective file engine alongside parallel WebSeeds")
+	hfToken := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token (sent strictly to huggingface.co only)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -784,6 +1011,7 @@ func cmdServe(args []string) error {
 		return err
 	}
 	srv.Concurrency = *concurrency
+	srv.AuthToken = *hfToken
 
 	if *enableP2P {
 		eng, err := p2p.NewEngine(p2p.Config{
@@ -795,12 +1023,31 @@ func cmdServe(args []string) error {
 		}
 		defer eng.Close()
 		srv.P2P = eng
-		fmt.Printf("[openface] embedded BitTorrent P2P + Mainline DHT engine active\n")
+		fmt.Printf("[openface] embedded BitTorrent P2P + Mainline DHT engine active (automatic anti-shutdown failover enabled)\n")
 	}
+
+	httpSrv := &http.Server{
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+	}()
 
 	fmt.Printf("[openface] drop-in HF_ENDPOINT proxy listening on http://%s (concurrency=%dx)\n", *addr, *concurrency)
 	fmt.Printf("           export HF_ENDPOINT=http://%s\n", *addr)
-	log.Fatal(http.ListenAndServe(*addr, srv.Handler()))
+	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		return err
+	}
 	return nil
 }
 
@@ -923,6 +1170,34 @@ func safeJoinUnder(baseDir, relPath string) (string, error) {
 		return "", fmt.Errorf("path escapes destination directory")
 	}
 	return target, nil
+}
+
+// reorderFlags moves positional arguments after flags so commands like
+// `openface pull Qwen/Qwen3-0.6B-FP8 --out ./q --p2p` parse identically to
+// `openface pull --repo Qwen/Qwen3-0.6B-FP8 --out ./q --p2p`.
+func reorderFlags(args []string, boolFlags map[string]bool) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			flags = append(flags, a)
+			name := strings.TrimLeft(a, "-")
+			if strings.Contains(name, "=") || boolFlags[name] {
+				continue
+			}
+			if i+1 < len(args) {
+				flags = append(flags, args[i+1])
+				i++
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
 }
 
 func maxFloat(a, b float64) float64 {

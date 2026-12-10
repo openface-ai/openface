@@ -10,27 +10,38 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/fastfetch"
+	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
 // P2PFileFetcher allows an optional native BitTorrent/DHT engine to supply verified
-// individual files on demand (with exact BEP-52 piece alignment) before falling back to WebSeeds.
+// individual files on demand (with exact BEP-52 piece alignment) before or after WebSeeds.
 type P2PFileFetcher interface {
 	FetchFile(ctx context.Context, entry *catalog.Entry, relPath, destPath string) error
 }
 
+// P2PTorrentFetcher is an optional extension implemented by p2p.Engine so raw cached
+// .torrent bytes can be passed directly for zero-latency metadata resolution.
+type P2PTorrentFetcher interface {
+	FetchFileWithTorrent(ctx context.Context, entry *catalog.Entry, torrentBytes []byte, relPath, destPath string) error
+}
+
 // Server serves Hugging Face Hub compatible endpoints backed by local verified cache,
-// native BitTorrent P2P swarm, and 16x parallel multi-range WebSeed acceleration.
+// native BitTorrent P2P swarm, and parallel multi-range WebSeed acceleration.
 type Server struct {
 	CatalogAPI  string // e.g. "http://127.0.0.1:8080" or "https://openface.co"
 	CacheDir    string
 	UpstreamHF  string
+	AuthToken   string // Optional HF_TOKEN (sent strictly to huggingface.co only)
 	Concurrency int
 	HTTPClient  *http.Client
 	LocalStore  *catalog.Store
@@ -71,17 +82,54 @@ func (s *Server) handleRepoMeta(repoType string) http.HandlerFunc {
 		prefix = "/api/datasets/"
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		repoID := strings.Trim(strings.TrimPrefix(r.URL.Path, prefix), "/")
-		if idx := strings.Index(repoID, "/revision/"); idx >= 0 {
-			repoID = repoID[:idx]
+		rawPath := strings.Trim(strings.TrimPrefix(r.URL.Path, prefix), "/")
+		isTree := false
+		treePrefix := ""
+		repoID := rawPath
+
+		if idx := strings.Index(rawPath, "/tree/"); idx >= 0 {
+			isTree = true
+			repoID = rawPath[:idx]
+			afterTree := rawPath[idx+len("/tree/"):]
+			if slash := strings.Index(afterTree, "/"); slash >= 0 {
+				treePrefix = strings.Trim(afterTree[slash+1:], "/")
+			}
+		} else if idx := strings.Index(rawPath, "/revision/"); idx >= 0 {
+			repoID = rawPath[:idx]
 		}
 		if repoID == "" || strings.Contains(repoID, "..") || strings.ContainsAny(repoID, "\\\r\n ") {
 			http.NotFound(w, r)
 			return
 		}
 
-		entry, ok := s.lookupEntry(repoType, repoID)
+		entry, ok := s.lookupEntry(r.Context(), repoType, repoID)
 		if ok && len(entry.Manifest.Files) > 0 {
+			if isTree {
+				items := make([]map[string]any, 0, len(entry.Manifest.Files))
+				for _, f := range entry.Manifest.Files {
+					if treePrefix != "" && !strings.HasPrefix(f.Path, treePrefix+"/") && f.Path != treePrefix {
+						continue
+					}
+					item := map[string]any{
+						"type": "file",
+						"oid":  f.SHA256,
+						"size": f.SizeBytes,
+						"path": f.Path,
+					}
+					if f.SHA256 != "" {
+						item["lfs"] = map[string]any{
+							"oid":  f.SHA256,
+							"size": f.SizeBytes,
+						}
+					}
+					items = append(items, item)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-OpenFace-Source", "catalog")
+				_ = json.NewEncoder(w).Encode(items)
+				return
+			}
+
 			siblings := make([]map[string]any, 0, len(entry.Manifest.Files))
 			for _, f := range entry.Manifest.Files {
 				siblings = append(siblings, map[string]any{
@@ -150,12 +198,14 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var expectedSHA string
+	var matchedFile *manifest.FileEntry
 	var candidates []string
-	entry, hasEntry := s.lookupEntry(repoType, repoID)
+	entry, hasEntry := s.lookupEntry(r.Context(), repoType, repoID)
 	if hasEntry {
-		for _, f := range entry.Manifest.Files {
-			if f.Path == filePath {
-				expectedSHA = f.SHA256
+		for i := range entry.Manifest.Files {
+			if entry.Manifest.Files[i].Path == filePath {
+				matchedFile = &entry.Manifest.Files[i]
+				expectedSHA = matchedFile.SHA256
 				break
 			}
 		}
@@ -179,13 +229,30 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	candidates = append(candidates, hfURL)
 
 	if r.Method == http.MethodHead {
+		if matchedFile != nil {
+			w.Header().Set("Content-Length", strconv.FormatInt(matchedFile.SizeBytes, 10))
+			w.Header().Set("X-Linked-Size", strconv.FormatInt(matchedFile.SizeBytes, 10))
+			if matchedFile.SHA256 != "" {
+				w.Header().Set("ETag", `"`+matchedFile.SHA256+`"`)
+				w.Header().Set("X-Linked-ETag", `"`+matchedFile.SHA256+`"`)
+			}
+			if entry.Manifest.Revision != "" {
+				w.Header().Set("X-Repo-Commit", entry.Manifest.Revision)
+			}
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("X-OpenFace-Source", "catalog")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		s.proxyUpstreamHEAD(w, r, candidates[0])
 		return
 	}
 
-	// 2. If native P2P engine is enabled and the swarm is healthy, attempt selective P2P file fetch first.
-	if s.P2P != nil && hasEntry && entry.SeederCount >= 3 {
-		if err := s.P2P.FetchFile(r.Context(), entry, filePath, cachePath); err == nil {
+	// 2. If native P2P engine is enabled and the swarm is healthy (>=3 seeders), prefer P2P first.
+	p2pTried := false
+	if s.P2P != nil && hasEntry && entry.HasTorrentBlob && entry.SeederCount >= 3 {
+		p2pTried = true
+		if err := s.fetchViaP2P(r.Context(), entry, filePath, cachePath); err == nil {
 			w.Header().Set("X-OpenFace-Cache", "MISS-P2P-VERIFIED")
 			http.ServeFile(w, r, cachePath)
 			return
@@ -194,15 +261,28 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 3. 16x Parallel Multi-Range HTTP/WebSeed accelerated fetch with mandatory SHA-256 verification.
+	// 3. Parallel multi-range HTTP/WebSeed accelerated fetch with mandatory SHA-256 verification.
 	res, err := fastfetch.Download(r.Context(), fastfetch.Options{
 		URLs:           candidates,
 		DestPath:       cachePath,
 		ExpectedSHA256: expectedSHA,
 		Concurrency:    s.Concurrency,
+		AuthToken:      s.AuthToken,
 		HTTPClient:     s.HTTPClient,
 	})
 	if err != nil {
+		// 4. Anti-shutdown failover: if upstream WebSeeds fail (origin offline/blocked),
+		// always attempt P2P swarm recovery even with 1-2 seeders or DHT-only discovery.
+		if !p2pTried && s.P2P != nil && hasEntry && entry.HasTorrentBlob {
+			log.Printf("[hfproxy] WebSeeds unavailable for %s/%s (%v); attempting P2P swarm recovery...", repoID, filePath, err)
+			if p2pErr := s.fetchViaP2P(r.Context(), entry, filePath, cachePath); p2pErr == nil {
+				w.Header().Set("X-OpenFace-Cache", "MISS-P2P-FAILOVER")
+				http.ServeFile(w, r, cachePath)
+				return
+			} else {
+				log.Printf("[hfproxy] P2P failover also failed for %s/%s: %v", repoID, filePath, p2pErr)
+			}
+		}
 		log.Printf("[hfproxy] fetch failed for %s@%s/%s: %v", repoID, rev, filePath, err)
 		http.Error(w, fmt.Sprintf("openface proxy fetch failed: %v", err), http.StatusBadGateway)
 		return
@@ -213,7 +293,59 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, cachePath)
 }
 
-func (s *Server) lookupEntry(repoType, repoID string) (*catalog.Entry, bool) {
+func (s *Server) fetchViaP2P(ctx context.Context, entry *catalog.Entry, filePath, cachePath string) error {
+	if tf, ok := s.P2P.(P2PTorrentFetcher); ok && entry.HasTorrentBlob {
+		if tb := s.lookupTorrentBytes(ctx, entry.Manifest.InfoHashV2); len(tb) > 0 {
+			return tf.FetchFileWithTorrent(ctx, entry, tb, filePath, cachePath)
+		}
+	}
+	return s.P2P.FetchFile(ctx, entry, filePath, cachePath)
+}
+
+func (s *Server) lookupTorrentBytes(ctx context.Context, infoHashV2 string) []byte {
+	ih := strings.ToLower(strings.TrimSpace(infoHashV2))
+	if len(ih) != 64 {
+		return nil
+	}
+	if s.LocalStore != nil {
+		if b, err := s.LocalStore.ReadTorrentBytes(ih); err == nil && len(b) > 0 {
+			return b
+		}
+	}
+	tCache := filepath.Join(s.CacheDir, "_torrents", ih+".torrent")
+	if b, err := os.ReadFile(tCache); err == nil && len(b) > 0 {
+		return b
+	}
+	if s.CatalogAPI == "" {
+		return nil
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(tCtx, http.MethodGet, fmt.Sprintf("%s/api/v1/torrents/%s.torrent", s.CatalogAPI, ih), nil)
+	if err != nil {
+		return nil
+	}
+	resp, err := s.HTTPClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return nil
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	if _, gotV2, err := torrentpack.VerifyTorrentInfoHashes(raw); err != nil || !strings.EqualFold(gotV2, ih) {
+		return nil
+	}
+	_ = os.MkdirAll(filepath.Dir(tCache), 0o755)
+	_ = os.WriteFile(tCache, raw, 0o644)
+	return raw
+}
+
+func (s *Server) lookupEntry(ctx context.Context, repoType, repoID string) (*catalog.Entry, bool) {
 	if s.LocalStore != nil {
 		if e, ok := s.LocalStore.Get(repoType, repoID); ok {
 			return e, true
@@ -222,8 +354,14 @@ func (s *Server) lookupEntry(repoType, repoID string) (*catalog.Entry, bool) {
 	if s.CatalogAPI == "" {
 		return nil, false
 	}
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	u := fmt.Sprintf("%s/api/v1/repos/%s/%s", s.CatalogAPI, repoType, repoID)
-	resp, err := s.HTTPClient.Get(u)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, false
+	}
+	resp, err := s.HTTPClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		if resp != nil {
 			resp.Body.Close()
@@ -232,10 +370,19 @@ func (s *Server) lookupEntry(repoType, repoID string) (*catalog.Entry, bool) {
 	}
 	defer resp.Body.Close()
 	var e catalog.Entry
-	if err := json.NewDecoder(resp.Body).Decode(&e); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 25<<20)).Decode(&e); err != nil {
 		return nil, false
 	}
 	return &e, true
+}
+
+func isHFTargetHost(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "huggingface.co" || strings.HasSuffix(h, ".huggingface.co")
 }
 
 func (s *Server) proxyUpstreamGET(w http.ResponseWriter, r *http.Request, target string) {
@@ -245,6 +392,9 @@ func (s *Server) proxyUpstreamGET(w http.ResponseWriter, r *http.Request, target
 		return
 	}
 	req.Header.Set("User-Agent", "openface-proxy/1.0 (+https://openface.co)")
+	if s.AuthToken != "" && isHFTargetHost(target) {
+		req.Header.Set("Authorization", "Bearer "+s.AuthToken)
+	}
 	resp, err := s.HTTPClient.Do(req)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -265,13 +415,16 @@ func (s *Server) proxyUpstreamHEAD(w http.ResponseWriter, r *http.Request, targe
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	if s.AuthToken != "" && isHFTargetHost(target) {
+		req.Header.Set("Authorization", "Bearer "+s.AuthToken)
+	}
 	resp, err := s.HTTPClient.Do(req)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
-	for _, h := range []string{"Content-Length", "Content-Type", "ETag", "X-Linked-Size", "X-Linked-ETag"} {
+	for _, h := range []string{"Content-Length", "Content-Type", "ETag", "X-Linked-Size", "X-Linked-ETag", "X-Repo-Commit"} {
 		if v := resp.Header.Get(h); v != "" {
 			w.Header().Set(h, v)
 		}

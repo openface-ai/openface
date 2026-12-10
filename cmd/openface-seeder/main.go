@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -21,7 +22,7 @@ func main() {
 	peerID := flag.String("peer-id", envOr("OPENFACE_PEER_ID", ""), "Unique seeder node identifier")
 	region := flag.String("region", envOr("OPENFACE_REGION", "global"), "Geographic region label (e.g. eu-central, us-east)")
 	dataDir := flag.String("data-dir", envOr("OPENFACE_DATA_DIR", "/data"), "Local storage directory")
-	watchDir := flag.String("watch-dir", envOr("TORRENT_WATCH_DIR", "/data/watch"), "Optional BitTorrent client watch folder")
+	watchDir := flag.String("watch-dir", envOr("TORRENT_WATCH_DIR", ""), "Optional BitTorrent client watch folder (defaults to <data-dir>/watch)")
 	budgetStr := flag.String("budget", envOr("STORAGE_BUDGET", "500GB"), "Maximum storage budget (e.g. 100GB, 500GB, 2TB)")
 	strategy := flag.String("strategy", envOr("STRATEGY", "endangered-first"), "Replication strategy: endangered-first or tier0-only")
 	enableP2P := flag.Bool("p2p", envOr("ENABLE_P2P", "true") == "true", "Run embedded BitTorrent + Mainline DHT + WebSeed engine")
@@ -44,12 +45,17 @@ func main() {
 		log.Fatalf("invalid REBALANCE_MIN_HOLD %q: %v", *minHoldStr, err)
 	}
 
+	resolvedWatchDir := strings.TrimSpace(*watchDir)
+	if resolvedWatchDir == "" {
+		resolvedWatchDir = filepath.Join(*dataDir, "watch")
+	}
+
 	d, err := seeder.NewDaemon(seeder.Config{
 		PeerID:                  *peerID,
 		Region:                  *region,
 		CatalogAPI:              *api,
 		DataDir:                 *dataDir,
-		WatchDir:                *watchDir,
+		WatchDir:                resolvedWatchDir,
 		StorageBudget:           budgetBytes,
 		Strategy:                *strategy,
 		PollInterval:            time.Duration(*pollSec) * time.Second,

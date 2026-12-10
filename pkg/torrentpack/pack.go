@@ -80,12 +80,33 @@ func PackDirectory(dir string, opts PackOptions) (*PackResult, error) {
 	return PackStream(specs, opts)
 }
 
-// CollectDirectoryFiles gathers all canonical files inside dir, dereferencing symlinks.
+// CollectDirectoryFiles gathers all canonical files inside dir, dereferencing symlinks
+// safely with cycle detection so symlink loops can never cause unbounded recursion.
 func CollectDirectoryFiles(dir string) ([]FileSpec, error) {
+	specs, err := collectDirectoryFilesVisited(dir, make(map[string]bool))
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(specs, func(i, j int) bool {
+		return specs[i].RelPath < specs[j].RelPath
+	})
+	return specs, nil
+}
+
+func collectDirectoryFilesVisited(dir string, visited map[string]bool) ([]FileSpec, error) {
 	absRoot, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		realRoot = absRoot
+	}
+	if visited[realRoot] {
+		return nil, nil
+	}
+	visited[realRoot] = true
+
 	var specs []FileSpec
 	err = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -113,8 +134,8 @@ func CollectDirectoryFiles(dir string) ([]FileSpec, error) {
 		}
 		if info.IsDir() {
 			if d.Type()&os.ModeSymlink != 0 {
-				// Walk symlinked subdirectory manually if present.
-				subSpecs, err := CollectDirectoryFiles(path)
+				// Walk symlinked subdirectory with shared cycle guard.
+				subSpecs, err := collectDirectoryFilesVisited(path, visited)
 				if err != nil {
 					return err
 				}
@@ -142,10 +163,6 @@ func CollectDirectoryFiles(dir string) ([]FileSpec, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	sort.Slice(specs, func(i, j int) bool {
-		return specs[i].RelPath < specs[j].RelPath
-	})
 	return specs, nil
 }
 
@@ -412,7 +429,8 @@ func insertFileTree(root map[string]any, pathParts []string, length int64, piece
 
 func shouldExcludePath(normPath string) bool {
 	if normPath == ".git" || strings.HasPrefix(normPath, ".git/") ||
-		normPath == ".huggingface" || strings.HasPrefix(normPath, ".huggingface/") {
+		normPath == ".huggingface" || strings.HasPrefix(normPath, ".huggingface/") ||
+		normPath == ".no_exist" || strings.HasPrefix(normPath, ".no_exist/") {
 		return true
 	}
 	base := normPath
@@ -423,7 +441,9 @@ func shouldExcludePath(normPath string) bool {
 	case ".DS_Store", "Thumbs.db", "openface.manifest.v1.json":
 		return true
 	}
-	if strings.HasSuffix(base, ".tmp") || strings.HasSuffix(base, ".part") || strings.HasSuffix(base, ".openface.torrent") {
+	if strings.HasSuffix(base, ".tmp") || strings.HasSuffix(base, ".part") ||
+		strings.HasSuffix(base, ".incomplete") || strings.HasSuffix(base, ".lock") ||
+		strings.HasSuffix(base, ".metadata") || strings.HasSuffix(base, ".openface.torrent") {
 		return true
 	}
 	return false

@@ -53,10 +53,14 @@ export HF_ENDPOINT=http://127.0.0.1:8081
 ### 3. Seed Models You Already Downloaded (Zero Extra Disk)
 
 ```bash
-openface seed-hf-cache
+# Scan ~/.cache/huggingface/hub, match verified swarms, and seed live via zero-copy symlinks
+openface seed-hf-cache --seed
+
+# Or preview what snapshots are discovered first without hashing
+openface seed-hf-cache --dry-run
 ```
 
-Scans `~/.cache/huggingface/hub/` and generates canonical `.torrent` files referencing your existing snapshots without copying weights.
+Dereferences existing Hugging Face blobs through a lightweight symlink tree without copying weights or mutating `~/.cache/huggingface/hub/`, automatically joins matching `openface.co` swarms, and sends live Swarm Health heartbeats.
 
 ---
 
@@ -121,11 +125,24 @@ openface verify --torrent archive.openface.torrent --manifest archive.manifest.v
 
 OpenFace is designed so no single operator or domain is a single point of failure.
 
-### Clone the Public Catalog Snapshot
+### Launch an Independent Mirror in 1 Command (Docker)
 
 ```bash
+docker run -d --name openface-mirror --restart unless-stopped \
+  --security-opt no-new-privileges:true \
+  -p 8080:8080 -v openface-mirror:/data \
+  -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
+  ghcr.io/openface-ai/openface-api:latest
+```
+
+Automatically clones and continuously syncs both `catalog.jsonl` and cryptographically verified `.torrent` blobs every 5 minutes.
+
+### Or Run a Native Binary Mirror (No Docker)
+
+```bash
+curl -fsSL https://openface.co/install.sh | OPENFACE_INSTALL_ALL=1 sh
 openface mirror-sync --upstream https://openface.co --data-dir ./openface-mirror --with-torrents
-openface-api --data-dir ./openface-mirror --addr :8080
+openface-api --data-dir ./openface-mirror --upstream-mirror https://openface.co --addr :8080
 ```
 
 ### Self-Host a Mirror on Your Own Domain

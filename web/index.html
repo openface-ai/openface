@@ -74,7 +74,7 @@
                 <button class="qtab active" data-qcmd="curl -fsSL https://openface.co/install.sh | sh">Install CLI</button>
                 <button class="qtab" data-qcmd="openface pull Qwen/Qwen3-0.6B-FP8">CLI Pull</button>
                 <button class="qtab" data-qcmd="openface serve --addr localhost:8081  # then: export HF_ENDPOINT=http://localhost:8081">Local HF Proxy</button>
-                <button class="qtab" data-qcmd="openface seed-hf-cache --out ./openface-torrents">Seed HF Cache</button>
+                <button class="qtab" data-qcmd="openface seed-hf-cache --seed">Seed HF Cache</button>
               </div>
               <div class="quick-cmd-line">
                 <code id="quick-cmd-text">curl -fsSL https://openface.co/install.sh | sh</code>
@@ -285,22 +285,52 @@
         <div class="rescue-planner">
           <div class="planner-controls">
             <h3>Storage Pledge Planner</h3>
-            <p class="subcopy">Pick how much spare storage you want to allocate. Your Docker node automatically adopts the highest-priority under-seeded models that fit.</p>
+            <p class="subcopy">Pick how much spare storage you want to allocate. Your node immediately seeds verified archives that fit and automatically grows into upcoming Tier-0 releases up to your disk cap.</p>
             <div class="pledge-pills" id="budget-buttons">
+              <button class="pledge-btn" data-budget="50GB">50 GB</button>
               <button class="pledge-btn" data-budget="100GB">100 GB</button>
               <button class="pledge-btn active" data-budget="500GB">500 GB</button>
               <button class="pledge-btn" data-budget="2TB">2 TB</button>
               <button class="pledge-btn" data-budget="20TB">20 TB (Full Ark)</button>
             </div>
 
+            <div class="planner-options-row">
+              <label class="planner-opt">
+                <span>Custom Budget</span>
+                <input type="text" id="custom-budget-input" class="mini-input" placeholder="e.g. 250GB, 4TB" aria-label="Custom storage budget" />
+              </label>
+              <label class="planner-opt">
+                <span>Region</span>
+                <select id="planner-region-select" class="minimal-select" aria-label="Seeder region">
+                  <option value="global">global</option>
+                  <option value="us-east">us-east</option>
+                  <option value="us-west">us-west</option>
+                  <option value="eu-central">eu-central</option>
+                  <option value="eu-north">eu-north</option>
+                  <option value="ap-east">ap-east</option>
+                </select>
+              </label>
+            </div>
+
             <div class="planner-summary" id="planner-summary">Calculating models matching your budget...</div>
 
-            <div class="code-surface">
+            <div class="drawer-tabs" id="planner-runtime-tabs" style="margin-bottom:8px;">
+              <button class="dtab active" data-runtime="docker">Docker (Recommended)</button>
+              <button class="dtab" data-runtime="native">Native Binary</button>
+              <button class="dtab" data-runtime="watchdir">Existing Torrent Client</button>
+            </div>
+
+            <div class="code-surface" style="margin-top:0;">
               <div class="code-surface-head">
-                <span>Auto-Healing Docker Seeder</span>
+                <span id="planner-cmd-label">Auto-Healing Docker Seeder</span>
                 <button class="copy-chip" id="copy-docker-cmd">Copy</button>
               </div>
               <pre id="seeder-docker-cmd"></pre>
+            </div>
+
+            <div class="planner-agent-cta">
+              <span>Prefer automated setup?</span>
+              <button class="link-btn" data-view-link="contribute">Have your AI agent configure this node →</button>
             </div>
           </div>
 
@@ -451,37 +481,52 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
           <div class="surface-card">
             <span class="card-num">01</span>
             <h3>Seed Your Existing HF Cache</h3>
-            <p class="subcopy">Already downloaded open weights via Hugging Face? Generate canonical torrents straight from <code>~/.cache/huggingface/hub</code> using <strong>zero extra disk space</strong>.</p>
-            <div class="code-surface">
+            <p class="subcopy">Already downloaded open weights via Hugging Face? Seed them directly from <code>~/.cache/huggingface/hub</code> via zero-copy symlinks using <strong>zero extra disk space</strong> — matches verified OpenFace swarms and reports live health automatically.</p>
+            <div class="drawer-tabs" id="cache-mode-tabs" style="margin-top:12px;margin-bottom:8px;">
+              <button class="dtab active" data-cache-mode="seed">Live Zero-Copy Seed</button>
+              <button class="dtab" data-cache-mode="dryrun">Dry-Run Scan</button>
+            </div>
+            <div class="code-surface" style="margin-top:0;">
               <div class="code-surface-head">
-                <span>CLI Command</span>
+                <span id="cache-cmd-label">Zero-Copy Live HF Cache Seeder</span>
                 <button class="copy-chip" id="copy-cache-cmd">Copy</button>
               </div>
-              <pre id="cache-cmd">openface seed-hf-cache --out ./openface-torrents</pre>
+              <pre id="cache-cmd">openface seed-hf-cache --seed</pre>
             </div>
           </div>
 
           <div class="surface-card">
             <span class="card-num">02</span>
             <h3>Launch an Independent Mirror</h3>
-            <p class="subcopy"><code>openface.co</code> is designed to be completely forkable. Clone the full catalog snapshot and run an independent mirror on any domain, university host, or Tor <code>.onion</code>.</p>
-            <div class="code-surface">
+            <p class="subcopy"><code>openface.co</code> is completely forkable. Continuously mirror the full catalog JSONL and cryptographically verified <code>.torrent</code> blobs on any domain, university host, or Tor <code>.onion</code>.</p>
+            <div class="drawer-tabs" id="mirror-mode-tabs" style="margin-top:12px;margin-bottom:8px;">
+              <button class="dtab active" data-mirror-mode="docker">Docker (1 Command)</button>
+              <button class="dtab" data-mirror-mode="native">Native Binary</button>
+            </div>
+            <div class="code-surface" style="margin-top:0;">
               <div class="code-surface-head">
-                <span>Mirror Sync</span>
+                <span id="mirror-cmd-label">Auto-Syncing Docker Mirror</span>
                 <button class="copy-chip" id="copy-mirror-cmd">Copy</button>
               </div>
-              <pre id="mirror-cmd">openface mirror-sync --upstream https://openface.co --data-dir ./mirror
-openface-api --data-dir ./mirror --addr :8080</pre>
+              <pre id="mirror-cmd">docker run -d --name openface-mirror --restart unless-stopped \
+  --security-opt no-new-privileges:true \
+  -p 8080:8080 -v openface-mirror:/data \
+  -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
+  ghcr.io/openface-ai/openface-api:latest</pre>
             </div>
           </div>
 
           <div class="surface-card">
             <span class="card-num">03</span>
             <h3>Install the OpenFace CLI</h3>
-            <p class="subcopy">Single static binary for macOS and Linux with parallel WebSeed pulls, native BitTorrent P2P/DHT, drop-in <code>HF_ENDPOINT</code> proxy, and Ed25519 manifest tools.</p>
-            <div class="code-surface">
+            <p class="subcopy">SHA-256 verified static binaries for macOS and Linux with parallel WebSeed pulls, native BitTorrent P2P/DHT, drop-in <code>HF_ENDPOINT</code> proxy, zero-copy HF cache seeding, and Ed25519 manifest tools.</p>
+            <div class="drawer-tabs" id="install-mode-tabs" style="margin-top:12px;margin-bottom:8px;">
+              <button class="dtab active" data-install-mode="cli">CLI Only</button>
+              <button class="dtab" data-install-mode="all">Full Suite (CLI + Seeder + API)</button>
+            </div>
+            <div class="code-surface" style="margin-top:0;">
               <div class="code-surface-head">
-                <span>Install Script</span>
+                <span id="install-cmd-label">SHA-256 Verified Install Script</span>
                 <button class="copy-chip" id="copy-install-cmd">Copy</button>
               </div>
               <pre id="install-cmd">curl -fsSL https://openface.co/install.sh | sh</pre>

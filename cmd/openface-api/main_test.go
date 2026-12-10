@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -412,4 +413,87 @@ func TestHardeningClientIPSpoofingDotfilesCSPAndJobValidation(t *testing.T) {
 	if recBadJob.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for malicious repo_id job, got %d", recBadJob.Code)
 	}
+}
+
+func TestMirrorSyncTransfersCatalogAndVerifiedTorrents(t *testing.T) {
+	// 1. Set up upstream openface-api with a verified repository and .torrent blob.
+	upStore, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "config.json",
+			Size:    18,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader([]byte(`{"model":"mirror"}`))), nil },
+		},
+	}, torrentpack.PackOptions{Name: "Qwen--MirrorDemo@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = upStore.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "Qwen/MirrorDemo",
+		RepoType:       "model",
+		Revision:       "rev1",
+		Tier:           0,
+		TotalSizeBytes: pack.TotalBytes,
+		PieceLength:    pack.PieceLength,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+	}, pack.TorrentBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upHandler := buildRouter(upStore, "", apiConfig{upstreamHF: "https://huggingface.co"})
+
+	// 2. Sync into a fresh independent mirror store via in-process RoundTripper (no host socket needed).
+	mirrorStore, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{
+		Transport: roundTripHandler{h: upHandler},
+	}
+	nEntries, nTorrents, err := syncMirrorOnce(context.Background(), client, mirrorStore, "https://upstream.openface.test")
+	if err != nil {
+		t.Fatalf("syncMirrorOnce failed: %v", err)
+	}
+	if nEntries != 1 || nTorrents != 1 {
+		t.Fatalf("expected 1 entry and 1 mirrored torrent, got entries=%d torrents=%d", nEntries, nTorrents)
+	}
+
+	// 3. Independent mirror must now serve the exact .torrent blob and /ws/ redirect on its own!
+	mirrorHandler := buildRouter(mirrorStore, "", apiConfig{upstreamHF: "https://huggingface.co"})
+	recTor := httptest.NewRecorder()
+	mirrorHandler.ServeHTTP(recTor, httptest.NewRequest(http.MethodGet, "/api/v1/torrents/"+pack.InfoHashV2+".torrent", nil))
+	if recTor.Code != http.StatusOK || !bytes.Equal(recTor.Body.Bytes(), pack.TorrentBytes) {
+		t.Fatalf("mirror .torrent response mismatch: status=%d len=%d", recTor.Code, recTor.Body.Len())
+	}
+
+	recWS := httptest.NewRecorder()
+	mirrorHandler.ServeHTTP(recWS, httptest.NewRequest(http.MethodGet, "/ws/model/Qwen/MirrorDemo/rev1/Qwen--MirrorDemo@rev1/config.json", nil))
+	if recWS.Code != http.StatusFound {
+		t.Fatalf("expected 302 from mirror /ws/, got %d", recWS.Code)
+	}
+
+	// 4. Second sync must be idempotent (0 new torrents needed).
+	_, nTorrents2, err := syncMirrorOnce(context.Background(), client, mirrorStore, "https://upstream.openface.test")
+	if err != nil || nTorrents2 != 0 {
+		t.Fatalf("expected 0 new torrents on second sync, got %d (err=%v)", nTorrents2, err)
+	}
+
+	// 5. Tampered torrent blob with mismatched infohash MUST be rejected!
+	if err := mirrorStore.SaveTorrentBlob(strings.Repeat("a", 64), pack.TorrentBytes); err == nil {
+		t.Fatal("expected SaveTorrentBlob to reject mismatched infohash_v2")
+	}
+}
+
+type roundTripHandler struct{ h http.Handler }
+
+func (rt roundTripHandler) RoundTrip(r *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	rt.h.ServeHTTP(rec, r)
+	return rec.Result(), nil
 }

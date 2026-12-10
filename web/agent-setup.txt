@@ -118,21 +118,22 @@ PATH A: DOCKER AUTO-HEALING SEEDER (RECOMMENDED)
 ===============================================================================
 PATH B: NATIVE STATIC BINARY (NO DOCKER)
 ===============================================================================
-1. Install the static `openface` CLI (macOS/Linux, amd64/arm64, SHA-256 verified):
-     curl -fsSL https://openface.co/install.sh | sh
+1. Install the static `openface` CLI + `openface-seeder` binary (macOS/Linux, amd64/arm64, SHA-256 verified):
+     curl -fsSL https://openface.co/install.sh | OPENFACE_BINS="openface openface-seeder" sh
      openface version
 
-2. To run the standalone `openface-seeder` daemon natively without Docker:
-   - Option B1 (Build from Go 1.24+ source — pure Go, zero CGO dependencies):
-       git clone https://github.com/openface-ai/openface.git
-       cd openface
-       CGO_ENABLED=0 go build -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
-   - Run once in dry-run mode to preview what it will adopt:
+2. (Alternative — build from Go 1.24+ source, pure Go, zero CGO dependencies):
+     git clone https://github.com/openface-ai/openface.git
+     cd openface
+     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
+
+3. Run `openface-seeder` natively without Docker:
+   - Dry-run preview (writes nothing):
        openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --dry-run --once
    - Run continuously:
-       openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --strategy endangered-first
+       openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --strategy endangered-first --region global
 
-3. Optional persistence:
+4. Optional persistence:
    - Linux (systemd user service): create `~/.config/systemd/user/openface-seeder.service`
      with `ExecStart=%h/.local/bin/openface-seeder --api https://openface.co --data-dir %h/.openface-seeder --budget 100GB`,
      then `systemctl --user enable --now openface-seeder`.
@@ -150,13 +151,14 @@ Ideal when `~/.cache/huggingface/hub/` already contains downloaded models!
 2. Dry-run scan to see discovered local snapshots (writes nothing):
      openface seed-hf-cache --dry-run
 
-3. Generate canonical BEP-52 `.torrent` files dereferencing existing HF blobs
-   without copying weights:
-     openface seed-hf-cache --out ~/openface-cache-torrents
+3. Start live zero-copy seeding directly from ~/.cache/huggingface/hub (creates
+   lightweight symlinks in ~/openface-cache-torrents/seed-links — 0 extra weight
+   bytes copied, never mutates ~/.cache/huggingface/hub, matches verified swarms,
+   and sends live heartbeats to https://openface.co):
+     openface seed-hf-cache --api https://openface.co --out ~/openface-cache-torrents --seed
 
-4. Load the generated `.torrent` files into your preferred BitTorrent client
-   pointing at the existing snapshot directories (with hash-check enabled, zero
-   redownload).
+   (Omit `--seed` if you only want to export `.openface.torrent` files for an
+   external BitTorrent client.)
 
 ===============================================================================
 PATH D: EXISTING TORRENT CLIENT WATCH-DIR HANDOFF
@@ -198,9 +200,18 @@ PATH E: ZERO-DISK INDEXING (MULTI-TB SUBSETS) & INDEPENDENT MIRRORING
      openface serve --addr 127.0.0.1:8081 --catalog https://openface.co
      export HF_ENDPOINT=http://127.0.0.1:8081
 
-4. Clone and run a 100% independent mirror of the entire OpenFace catalog:
-     openface mirror-sync --upstream https://openface.co --data-dir ./openface-mirror --with-torrents
-     openface-api --data-dir ./openface-mirror --addr :8080
+4. Clone and run a 100% independent mirror of the entire OpenFace catalog
+   (auto-syncs BOTH `catalog.jsonl` AND cryptographically verified `.torrent` blobs):
+   - Docker (1 command, multi-arch amd64/arm64):
+       docker run -d --name openface-mirror --restart unless-stopped \
+         --security-opt no-new-privileges:true \
+         -p 8080:8080 -v openface-mirror:/data \
+         -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
+         ghcr.io/openface-ai/openface-api:latest
+   - Native binary (no Docker):
+       curl -fsSL https://openface.co/install.sh | OPENFACE_INSTALL_ALL=1 sh
+       openface mirror-sync --upstream https://openface.co --data-dir ./openface-mirror --with-torrents
+       openface-api --data-dir ./openface-mirror --upstream-mirror https://openface.co --addr :8080
 
 ===============================================================================
 SECTION 2: MANDATORY VERIFICATION STEPS (RUN AFTER SETUP)

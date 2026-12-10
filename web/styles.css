@@ -793,6 +793,51 @@ code, pre, .mono { font-family: var(--mono); }
 .pledge-btn:hover { color: var(--text); border-color: var(--border-strong); }
 .pledge-btn.active { background: var(--text); color: var(--bg); border-color: var(--text); font-weight: 600; }
 
+.planner-options-row {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  margin-bottom: 14px;
+}
+.planner-opt {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.74rem;
+  color: var(--text-tertiary);
+}
+.mini-input {
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  padding: 7px 10px;
+  border-radius: 7px;
+  width: 145px;
+}
+.mini-input:focus { outline: none; border-color: rgba(255, 255, 255, 0.4); }
+.planner-agent-cta {
+  margin-top: 10px;
+  font-size: 0.8rem;
+  color: var(--text-tertiary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--safe);
+  font-size: 0.8rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+.link-btn:hover { text-decoration: underline; }
+
 .planner-summary {
   font-size: 0.86rem;
   color: var(--text);

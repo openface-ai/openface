@@ -467,6 +467,71 @@ func (s *Store) ReadTorrentBytes(infoHashV2 string) ([]byte, error) {
 	return os.ReadFile(s.torrentPath(strings.ToLower(infoHashV2)))
 }
 
+// MissingTorrentInfoHashes returns the lowercase infohash_v2 values of catalog entries
+// that claim a verified .torrent blob (HasTorrentBlob) whose raw file is not yet on disk.
+// Used by independent mirrors to fetch and cryptographically verify missing .torrent blobs.
+func (s *Store) MissingTorrentInfoHashes() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	seen := make(map[string]bool)
+	var missing []string
+	for _, e := range s.entries {
+		if !e.HasTorrentBlob {
+			continue
+		}
+		ih := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
+		if len(ih) != 64 || seen[ih] {
+			continue
+		}
+		seen[ih] = true
+		if fi, err := os.Stat(s.torrentPath(ih)); err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+			missing = append(missing, ih)
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
+// SaveTorrentBlob cryptographically verifies that raw is a valid canonical .torrent whose
+// SHA-256 infohash_v2 matches expectedInfoHashV2 before writing it atomically to disk.
+func (s *Store) SaveTorrentBlob(expectedInfoHashV2 string, raw []byte) error {
+	want := strings.ToLower(strings.TrimSpace(expectedInfoHashV2))
+	if len(want) != 64 {
+		return fmt.Errorf("catalog: invalid infohash_v2 %q", expectedInfoHashV2)
+	}
+	_, gotV2, err := torrentpack.VerifyTorrentInfoHashes(raw)
+	if err != nil {
+		return fmt.Errorf("catalog: invalid torrent blob: %w", err)
+	}
+	if !strings.EqualFold(gotV2, want) {
+		return fmt.Errorf("catalog: torrent infohash_v2 mismatch: got %s want %s", gotV2, want)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tPath := s.torrentPath(want)
+	tmpPath := fmt.Sprintf("%s.%d.tmp", tPath, time.Now().UnixNano())
+	if err := os.WriteFile(tmpPath, raw, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, tPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	changed := false
+	for _, e := range s.entries {
+		if strings.EqualFold(e.Manifest.InfoHashV2, want) && !e.HasTorrentBlob {
+			e.HasTorrentBlob = true
+			changed = true
+		}
+	}
+	if changed {
+		return s.saveLocked()
+	}
+	return nil
+}
+
 // Search filters and ranks archived repositories.
 func (s *Store) Search(f QueryFilters) []*Entry {
 	s.mu.RLock()
