@@ -272,4 +272,44 @@ func TestTier0PreservationMultiWitnessAndNonDestructiveSeed(t *testing.T) {
 	if !after.HasTorrentBlob || after.VerifiedWitness != 2 || after.Manifest.InfoHashV2 != pack.InfoHashV2 {
 		t.Fatalf("SeedFromFile clobbered verified archive! got %+v", after)
 	}
+
+	// Publishing a verified subset for a multi-TB dataset (e.g. fineweb-2 [isl_Latn]) MUST prune
+	// the redundant unindexed parent placeholder and never re-duplicate it on SeedFromFile!
+	subPack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "data/isl_Latn/train/000_00000.parquet",
+			Size:    24,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("P"), 24))), nil },
+		},
+	}, torrentpack.PackOptions{Name: "HuggingFaceFW--fineweb-2--isl_Latn@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subEntry, err := store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "HuggingFaceFW/fineweb-2",
+		RepoType:       "dataset",
+		Revision:       "rev1",
+		Subset:         "isl_Latn",
+		Tier:           1,
+		TotalSizeBytes: subPack.TotalBytes,
+		PieceLength:    subPack.PieceLength,
+		InfoHashV1:     subPack.InfoHashV1,
+		InfoHashV2:     subPack.InfoHashV2,
+		MagnetURI:      subPack.MagnetURI,
+	}, subPack.TorrentBytes)
+	if err != nil {
+		t.Fatalf("UpsertManifest fineweb-2 subset failed: %v", err)
+	}
+	if subEntry.Manifest.Tier != 0 {
+		t.Fatalf("expected fineweb-2 subset to inherit Tier 0 from parent target, got Tier %d", subEntry.Manifest.Tier)
+	}
+	// Re-running SeedFromFile must NOT re-insert the unindexed parent placeholder.
+	if _, err := store.SeedFromFile(seedPath); err != nil {
+		t.Fatal(err)
+	}
+	fwResults := store.Search(QueryFilters{Query: "fineweb-2", Tier: -1})
+	if len(fwResults) != 1 || fwResults[0].Manifest.Subset != "isl_Latn" {
+		t.Fatalf("expected exactly 1 fineweb-2 entry (isl_Latn) with no duplicate parent placeholder, got %d entries", len(fwResults))
+	}
 }

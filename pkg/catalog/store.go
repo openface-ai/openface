@@ -164,6 +164,16 @@ func entrySubsetKey(repoType, repoID, subset string) string {
 	return base + "::" + sub
 }
 
+func (s *Store) hasVerifiedSubsetLocked(repoType, repoID string) bool {
+	prefix := entryKey(repoType, repoID) + "::"
+	for k, e := range s.entries {
+		if strings.HasPrefix(k, prefix) && e.HasTorrentBlob {
+			return true
+		}
+	}
+	return false
+}
+
 // SeedFromFile non-destructively merges curated Noah's Ark targets into the store.
 // Already-verified archives (HasTorrentBlob == true) and their live heartbeats are never modified;
 // new frontier targets are added and unindexed placeholders refresh their metadata.
@@ -197,9 +207,16 @@ func (s *Store) SeedFromFile(seedJSONPath string) (int, error) {
 	updated := 0
 	for _, item := range seeds {
 		k := entryKey(item.RepoType, item.RepoID)
+		hasVerifiedSubset := s.hasVerifiedSubsetLocked(item.RepoType, item.RepoID)
 		if existing, exists := s.entries[k]; exists {
 			if existing.HasTorrentBlob {
 				// Never alter cryptographically verified archives, witness signatures, or heartbeats.
+				continue
+			}
+			if hasVerifiedSubset {
+				// Remove redundant unindexed parent placeholder once a verified subset archive exists.
+				delete(s.entries, k)
+				updated++
 				continue
 			}
 			// Refresh unindexed placeholder metadata (real byte sizes, summaries, tags, tier) when updated.
@@ -220,6 +237,10 @@ func (s *Store) SeedFromFile(seedJSONPath string) (int, error) {
 				existing.UpdatedAt = now
 				updated++
 			}
+			continue
+		}
+		if hasVerifiedSubset {
+			// A verified subset archive for this multi-TB repo already exists; skip unindexed parent placeholder.
 			continue
 		}
 
@@ -359,9 +380,20 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		if !hasTorrent {
 			hasTorrent = existing.HasTorrentBlob
 		}
-	} else if m.Subset != "" && m.Summary == "" {
-		if parent, ok := s.entries[entryKey(m.RepoType, m.RepoID)]; ok && parent.Manifest.Summary != "" {
-			m.Summary = fmt.Sprintf("Subset %s — %s", m.Subset, parent.Manifest.Summary)
+	} else if m.Subset != "" {
+		parentKey := entryKey(m.RepoType, m.RepoID)
+		if parent, ok := s.entries[parentKey]; ok {
+			if m.Summary == "" && parent.Manifest.Summary != "" {
+				m.Summary = fmt.Sprintf("Subset %s — %s", m.Subset, parent.Manifest.Summary)
+			}
+			if parent.Manifest.Tier == 0 && m.Tier > 0 {
+				m.Tier = 0
+			}
+			// If a verified subset archive replaces an unindexed parent placeholder, prune the
+			// unindexed placeholder so the dataset is not listed twice in the catalog.
+			if hasTorrent && !parent.HasTorrentBlob {
+				delete(s.entries, parentKey)
+			}
 		}
 	}
 
@@ -1390,7 +1422,13 @@ func (s *Store) load() error {
 		s.sliceHeartbeats = st.SliceHeartbeats
 	}
 	now := time.Now().UTC()
-	for _, e := range s.entries {
+	prunedPlaceholder := false
+	for k, e := range s.entries {
+		if !e.HasTorrentBlob && e.Manifest.Subset == "" && s.hasVerifiedSubsetLocked(e.Manifest.RepoType, e.Manifest.RepoID) {
+			delete(s.entries, k)
+			prunedPlaceholder = true
+			continue
+		}
 		e.VerifiedWitness = e.Manifest.VerifiedWitnessCount()
 		if e.HasTorrentBlob {
 			// Ensure verified entries always have up-to-date SliceHealth and witness counts after upgrades/restarts.
@@ -1402,6 +1440,9 @@ func (s *Store) load() error {
 			e.Health = ClassifyHealth(0)
 			e.SliceHealth = nil
 		}
+	}
+	if prunedPlaceholder {
+		_ = s.saveLocked()
 	}
 	return nil
 }
