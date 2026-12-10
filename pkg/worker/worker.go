@@ -20,16 +20,19 @@ import (
 	"github.com/openface-ai/openface/pkg/hfclient"
 )
 
+const DefaultMaxWorkerRepoBytes int64 = 250_000_000_000 // 250 GB safety cap against multi-TB queue DoS
+
 // Config controls a distributed OpenFace streaming indexer worker.
 type Config struct {
-	CatalogAPI   string
-	WorkerID     string
-	PublishToken string
-	HFToken      string
-	WitnessID    string
-	SignKey      ed25519.PrivateKey
-	PollInterval time.Duration
-	MaxRepoBytes int64 // Optional safety cap per repo (0 = unlimited)
+	CatalogAPI     string // Internal or public Catalog API URL for claiming jobs and publishing
+	WebSeedGateway string // Public BEP-19 WebSeed gateway URL embedded in generated .torrent files (e.g. "https://openface.co")
+	WorkerID       string
+	PublishToken   string
+	HFToken        string
+	WitnessID      string
+	SignKey        ed25519.PrivateKey
+	PollInterval   time.Duration
+	MaxRepoBytes   int64 // Safety cap per queued repo (0 defaults to DefaultMaxWorkerRepoBytes; <0 = unlimited)
 }
 
 // Worker claims archival jobs and executes zero-disk streaming indexing.
@@ -45,6 +48,14 @@ func New(cfg Config) *Worker {
 		cfg.CatalogAPI = "https://openface.co"
 	}
 	cfg.CatalogAPI = strings.TrimRight(cfg.CatalogAPI, "/")
+	if cfg.WebSeedGateway == "" {
+		if strings.HasPrefix(cfg.CatalogAPI, "https://") {
+			cfg.WebSeedGateway = cfg.CatalogAPI
+		} else {
+			cfg.WebSeedGateway = "https://openface.co"
+		}
+	}
+	cfg.WebSeedGateway = strings.TrimRight(cfg.WebSeedGateway, "/")
 	if cfg.WorkerID == "" {
 		cfg.WorkerID = "openface-worker"
 	}
@@ -53,6 +64,9 @@ func New(cfg Config) *Worker {
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 15 * time.Second
+	}
+	if cfg.MaxRepoBytes == 0 {
+		cfg.MaxRepoBytes = DefaultMaxWorkerRepoBytes
 	}
 	return &Worker{
 		cfg:        cfg,
@@ -92,13 +106,17 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 	}
 
 	log.Printf("[openface-worker] claimed job #%s: %s (%s@%s)", job.ID, job.RepoID, job.RepoType, job.Revision)
+	maxBytes := w.cfg.MaxRepoBytes
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
 	res, indexErr := w.hf.StreamIndexRepo(ctx, hfclient.IndexOptions{
 		RepoType:       job.RepoType,
 		RepoID:         job.RepoID,
 		Revision:       job.Revision,
 		Tier:           2,
-		MaxTotalSize:   w.cfg.MaxRepoBytes,
-		WebSeedGateway: w.cfg.CatalogAPI,
+		MaxTotalSize:   maxBytes,
+		WebSeedGateway: w.cfg.WebSeedGateway,
 		OnFileStart: func(path string, size int64, idx, total int) {
 			log.Printf("[openface-worker] job #%s [%d/%d] streaming %s (%d bytes)", job.ID, idx, total, path, size)
 		},

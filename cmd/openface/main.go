@@ -196,10 +196,16 @@ func cmdPull(args []string) error {
 	hf := hfclient.NewClient(*token)
 
 	if entry != nil && len(entry.Manifest.Files) > 0 {
+		canonRoot := torrentpack.CanonicalSubsetName(entry.Manifest.RepoID, entry.Manifest.Subset, entry.Manifest.Revision)
 		for _, f := range entry.Manifest.Files {
 			var urls []string
 			for _, ws := range entry.Manifest.WebSeeds {
-				urls = append(urls, strings.TrimRight(ws, "/")+"/"+f.Path)
+				base := strings.TrimRight(ws, "/")
+				if strings.Contains(base, "/ws/") {
+					urls = append(urls, base+"/"+canonRoot+"/"+f.Path)
+				} else {
+					urls = append(urls, base+"/"+f.Path)
+				}
 			}
 			urls = append(urls, hf.ResolveFileURL(*repoType, *repoID, entry.Manifest.Revision, f.Path))
 			files = append(files, pullFile{path: f.Path, sha256: f.SHA256, urls: urls})
@@ -264,15 +270,26 @@ func cmdPull(args []string) error {
 func cmdWorker(args []string) error {
 	fs := flag.NewFlagSet("worker", flag.ExitOnError)
 	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL")
+	webseedGW := fs.String("webseed-gateway", "https://openface.co", "Public BEP-19 WebSeed redirector gateway URL embedded in generated torrents")
 	workerID := fs.String("worker-id", "openface-worker", "Worker identifier")
 	witnessID := fs.String("witness-id", "", "Witness identifier used when signing manifests")
 	signKeyPath := fs.String("sign-key", "", "Optional Ed25519 private key file (hex) for manifest attestation")
 	publishToken := fs.String("publish-token", os.Getenv("OPENFACE_PUBLISH_TOKEN"), "Optional Bearer token for worker claim/publish auth")
 	hfToken := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token")
+	maxRepoSizeStr := fs.String("max-repo-size", "250GB", "Maximum total repo size accepted from the public archive queue (e.g. 250GB)")
 	pollSec := fs.Int("poll-seconds", 15, "Queue poll interval in seconds")
 	once := fs.Bool("once", false, "Process at most one job and exit")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	var maxRepoBytes int64
+	if strings.TrimSpace(*maxRepoSizeStr) != "" {
+		sz, err := seeder.ParseByteSize(*maxRepoSizeStr)
+		if err != nil {
+			return fmt.Errorf("invalid --max-repo-size: %w", err)
+		}
+		maxRepoBytes = sz
 	}
 
 	var priv ed25519.PrivateKey
@@ -285,13 +302,15 @@ func cmdWorker(args []string) error {
 	}
 
 	w := worker.New(worker.Config{
-		CatalogAPI:   *apiURL,
-		WorkerID:     *workerID,
-		PublishToken: *publishToken,
-		WitnessID:    *witnessID,
-		SignKey:      priv,
-		HFToken:      *hfToken,
-		PollInterval: time.Duration(*pollSec) * time.Second,
+		CatalogAPI:     *apiURL,
+		WebSeedGateway: *webseedGW,
+		WorkerID:       *workerID,
+		PublishToken:   *publishToken,
+		WitnessID:      *witnessID,
+		SignKey:        priv,
+		HFToken:        *hfToken,
+		MaxRepoBytes:   maxRepoBytes,
+		PollInterval:   time.Duration(*pollSec) * time.Second,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

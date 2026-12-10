@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -276,9 +277,7 @@ func fetchChunkWithRetries(
 		}
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", br.start, br.end))
 		req.Header.Set("User-Agent", "openface-fastfetch/1.0 (+https://openface.co)")
-		if authToken != "" {
-			req.Header.Set("Authorization", "Bearer "+authToken)
-		}
+		attachAuthIfHF(req, authToken)
 
 		resp, err := client.Do(req)
 		if err != nil {
@@ -350,9 +349,7 @@ func downloadSingleStream(ctx context.Context, client *http.Client, urls []strin
 			continue
 		}
 		req.Header.Set("User-Agent", "openface-fastfetch/1.0 (+https://openface.co)")
-		if opts.AuthToken != "" {
-			req.Header.Set("Authorization", "Bearer "+opts.AuthToken)
-		}
+		attachAuthIfHF(req, opts.AuthToken)
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
@@ -391,6 +388,10 @@ func probeMirrors(ctx context.Context, client *http.Client, urls []string, authT
 	defer cancel()
 
 	for _, rawURL := range urls {
+		parsed, err := url.Parse(rawURL)
+		if err != nil || (!strings.EqualFold(parsed.Scheme, "https") && !strings.EqualFold(parsed.Scheme, "http")) {
+			continue
+		}
 		u := rawURL
 		wg.Add(1)
 		go func() {
@@ -401,9 +402,7 @@ func probeMirrors(ctx context.Context, client *http.Client, urls []string, authT
 				return
 			}
 			req.Header.Set("User-Agent", "openface-fastfetch/1.0 (+https://openface.co)")
-			if authToken != "" {
-				req.Header.Set("Authorization", "Bearer "+authToken)
-			}
+			attachAuthIfHF(req, authToken)
 			resp, err := client.Do(req)
 			if err != nil {
 				return
@@ -413,6 +412,10 @@ func probeMirrors(ctx context.Context, client *http.Client, urls []string, authT
 				return
 			}
 			cl, _ := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
+			const maxSaneFileBytes int64 = 10 << 40 // 10 TiB sanity bound
+			if cl < 0 || cl > maxSaneFileBytes {
+				return
+			}
 			ar := strings.EqualFold(resp.Header.Get("Accept-Ranges"), "bytes")
 			mu.Lock()
 			out = append(out, probeInfo{
@@ -449,5 +452,17 @@ func backoffSleep(ctx context.Context, attempt int) {
 	select {
 	case <-ctx.Done():
 	case <-time.After(d):
+	}
+}
+
+// attachAuthIfHF only attaches a Hugging Face Bearer token to huggingface.co hosts so credentials
+// are never leaked to third-party WebSeeds or presigned object-storage mirrors.
+func attachAuthIfHF(req *http.Request, token string) {
+	if token == "" || req == nil || req.URL == nil {
+		return
+	}
+	host := strings.ToLower(req.URL.Hostname())
+	if host == "huggingface.co" || strings.HasSuffix(host, ".huggingface.co") {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 }

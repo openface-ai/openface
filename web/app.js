@@ -120,32 +120,39 @@ async function loadSiteConfig() {
   renderRescuePlanner();
 }
 
+function safeHTTPSURL(raw) {
+  const s = String(raw || "").trim();
+  return /^https:\/\/[^\s"'<>]+$/i.test(s) ? s : "";
+}
+
 function renderFundingChannels() {
   const box = $("#fund-channels-list");
   if (!box) return;
   const cfg = state.siteConfig;
   const rows = [];
 
-  if (cfg.opencollective_url) {
+  const ocURL = safeHTTPSURL(cfg.opencollective_url);
+  if (ocURL) {
     rows.push(`
       <div class="fund-row">
         <div>
           <strong>Open Source Collective</strong>
           <div class="subcopy-sm">Transparent public ledger for recurring community backing</div>
         </div>
-        <a class="btn-outline-sm" href="${escapeHTML(cfg.opencollective_url)}" target="_blank" rel="noopener">Sponsor</a>
+        <a class="btn-outline-sm" href="${escapeHTML(ocURL)}" target="_blank" rel="noopener">Sponsor</a>
       </div>
     `);
   }
 
-  if (cfg.github_sponsors_url) {
+  const ghSponsorsURL = safeHTTPSURL(cfg.github_sponsors_url);
+  if (ghSponsorsURL) {
     rows.push(`
       <div class="fund-row">
         <div>
           <strong>GitHub Sponsors</strong>
           <div class="subcopy-sm">Directly fund OpenFace development and seed infrastructure</div>
         </div>
-        <a class="btn-outline-sm" href="${escapeHTML(cfg.github_sponsors_url)}" target="_blank" rel="noopener">Sponsor</a>
+        <a class="btn-outline-sm" href="${escapeHTML(ghSponsorsURL)}" target="_blank" rel="noopener">Sponsor</a>
       </div>
     `);
   }

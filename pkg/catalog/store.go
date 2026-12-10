@@ -560,6 +560,10 @@ func (s *Store) RecordHeartbeatV2(peerID, region string, infoHashes []string, sl
 	if peerID == "" || len(peerID) > 128 || (len(infoHashes) == 0 && len(sliceReports) == 0) {
 		return 0
 	}
+	region = strings.TrimSpace(region)
+	if len(region) > 64 {
+		region = region[:64]
+	}
 	if len(infoHashes) > 500 {
 		infoHashes = infoHashes[:500]
 	}
@@ -830,27 +834,56 @@ func boolToInt(b bool) int {
 // SubmitArchiveJob enqueues a user-submitted Hugging Face repo for distributed streaming indexing.
 func (s *Store) SubmitArchiveJob(repoType, repoID, revision, submittedBy string) (*ArchiveJob, error) {
 	repoID = strings.Trim(strings.TrimSpace(repoID), "/")
-	if repoID == "" || !strings.Contains(repoID, "/") {
-		return nil, errors.New("catalog: repo_id must be in org/name format")
+	parts := strings.Split(repoID, "/")
+	if len(parts) != 2 || !isSafeRepoPart(parts[0]) || !isSafeRepoPart(parts[1]) {
+		return nil, errors.New("catalog: repo_id must be a valid org/name identifier")
 	}
 	if repoType != "dataset" {
 		repoType = "model"
 	}
+	revision = strings.TrimSpace(revision)
 	if revision == "" {
 		revision = "main"
+	}
+	if len(revision) > 128 || strings.Contains(revision, "..") || strings.ContainsAny(revision, "/\\?#@\r\n\t ") {
+		return nil, errors.New("catalog: invalid revision identifier")
+	}
+	submittedBy = strings.TrimSpace(submittedBy)
+	if len(submittedBy) > 64 {
+		submittedBy = submittedBy[:64]
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	activeQueued := 0
 	// Deduplicate active queued/indexing submissions for the exact same repo@revision.
 	for _, existing := range s.jobs {
-		if strings.EqualFold(existing.RepoType, repoType) &&
-			strings.EqualFold(existing.RepoID, repoID) &&
-			strings.EqualFold(existing.Revision, revision) &&
-			(existing.Status == "queued" || existing.Status == "indexing") {
-			cp := *existing
-			return &cp, nil
+		if existing.Status == "queued" || existing.Status == "indexing" {
+			activeQueued++
+			if strings.EqualFold(existing.RepoType, repoType) &&
+				strings.EqualFold(existing.RepoID, repoID) &&
+				strings.EqualFold(existing.Revision, revision) {
+				cp := *existing
+				return &cp, nil
+			}
+		}
+	}
+	if activeQueued >= 200 {
+		return nil, errors.New("catalog: archive queue is temporarily full (200 active jobs); please retry later")
+	}
+
+	// Prune oldest completed/failed jobs if total job history exceeds 500 entries.
+	if len(s.jobs) >= 500 {
+		var done []*ArchiveJob
+		for _, j := range s.jobs {
+			if j.Status == "completed" || j.Status == "failed" {
+				done = append(done, j)
+			}
+		}
+		sort.Slice(done, func(i, j int) bool { return done[i].UpdatedAt.Before(done[j].UpdatedAt) })
+		for i := 0; i < len(done) && len(s.jobs) >= 450; i++ {
+			delete(s.jobs, done[i].ID)
 		}
 	}
 
@@ -872,6 +905,20 @@ func (s *Store) SubmitArchiveJob(repoType, repoID, revision, submittedBy string)
 	}
 	cp := *job
 	return &cp, nil
+}
+
+func isSafeRepoPart(s string) bool {
+	if s == "" || len(s) > 120 || s == "." || s == ".." || strings.Contains(s, "..") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // ListArchiveJobs returns recent archive submissions ordered newest-first.
@@ -1079,13 +1126,16 @@ func (s *Store) CompleteArchiveJob(jobID, status, errMsg string) (*ArchiveJob, e
 	return &cp, nil
 }
 
-// UpdateTrackerScrape incorporates live BEP-15 UDP tracker seeder counts into catalog health.
+// UpdateTrackerScrape incorporates live BEP-15 UDP tracker seeder counts into verified catalog entries only.
 func (s *Store) UpdateTrackerScrape(infoHashV1 string, seeders int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	h := strings.ToLower(strings.TrimSpace(infoHashV1))
 	for _, e := range s.entries {
+		if !e.HasTorrentBlob {
+			continue
+		}
 		if strings.ToLower(e.Manifest.InfoHashV1) == h {
 			if seeders > e.SeederCount {
 				e.SeederCount = seeders
@@ -1100,13 +1150,13 @@ func (s *Store) UpdateTrackerScrape(infoHashV1 string, seeders int) bool {
 	return false
 }
 
-// ListInfoHashesV1 returns all v1 infohashes in the catalog for periodic tracker scraping.
+// ListInfoHashesV1 returns v1 infohashes for verified catalog entries only (never unindexed placeholders).
 func (s *Store) ListInfoHashesV1() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]string, 0, len(s.entries))
 	for _, e := range s.entries {
-		if len(e.Manifest.InfoHashV1) == 40 {
+		if e.HasTorrentBlob && len(e.Manifest.InfoHashV1) == 40 {
 			out = append(out, e.Manifest.InfoHashV1)
 		}
 	}

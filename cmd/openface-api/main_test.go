@@ -7,6 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -123,6 +126,13 @@ func TestTrustedWitnessPublishEnforcement(t *testing.T) {
 	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/v1/repos", bytes.NewReader(signedBody)))
 	if rec2.Code != http.StatusCreated {
 		t.Fatalf("expected 201 for trusted witness publish, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+
+	// 3. Worker claim MUST fail closed (403) when trustedWitnesses is enabled without publishToken.
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/api/v1/archive/jobs/claim", bytes.NewReader([]byte(`{"worker_id":"unauth"}`))))
+	if rec3.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for worker claim when witness auth enabled without publish token, got %d", rec3.Code)
 	}
 }
 
@@ -349,5 +359,57 @@ func TestAdminPatchDeleteAndTakedownDisablesWebSeed(t *testing.T) {
 	h.ServeHTTP(recTorAfter, httptest.NewRequest(http.MethodGet, "/api/v1/torrents/"+pack.InfoHashV2+".torrent", nil))
 	if recTorAfter.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on .torrent after DELETE takedown, got %d", recTorAfter.Code)
+	}
+}
+
+func TestHardeningClientIPSpoofingDotfilesCSPAndJobValidation(t *testing.T) {
+	// 1. Spoofed X-Forwarded-For leftmost IP & untrusted CF-Connecting-IP must NOT bypass clientIP!
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.RemoteAddr = "172.18.0.5:43210"
+	req.Header.Set("CF-Connecting-IP", "1.1.1.1")
+	req.Header.Set("X-Forwarded-For", "9.9.9.9, 203.0.113.42")
+	if got := clientIP(req, apiConfig{trustProxy: true, trustCloudflare: false}); got != "203.0.113.42" {
+		t.Fatalf("expected rightmost proxy-appended IP 203.0.113.42, got %q", got)
+	}
+	// X-Real-IP set directly by Caddy takes precedence over XFF when not behind Cloudflare.
+	req.Header.Set("X-Real-IP", "198.51.100.7")
+	if got := clientIP(req, apiConfig{trustProxy: true, trustCloudflare: false}); got != "198.51.100.7" {
+		t.Fatalf("expected X-Real-IP 198.51.100.7, got %q", got)
+	}
+	// When trustCloudflare=true, CF-Connecting-IP is honored.
+	if got := clientIP(req, apiConfig{trustProxy: true, trustCloudflare: true}); got != "1.1.1.1" {
+		t.Fatalf("expected CF-Connecting-IP 1.1.1.1 when trustCloudflare=true, got %q", got)
+	}
+
+	// 2. Static server must reject dotfiles (.env) and serve CSP + Permissions-Policy headers.
+	webDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(webDir, ".env"), []byte("SECRET=1"), 0o644)
+	_ = os.WriteFile(filepath.Join(webDir, "agent-setup.txt"), []byte("hello"), 0o644)
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := buildRouter(store, webDir, apiConfig{upstreamHF: "https://huggingface.co"})
+
+	recDot := httptest.NewRecorder()
+	h.ServeHTTP(recDot, httptest.NewRequest(http.MethodGet, "/.env", nil))
+	if recDot.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for dotfile /.env, got %d", recDot.Code)
+	}
+
+	recTxt := httptest.NewRecorder()
+	h.ServeHTTP(recTxt, httptest.NewRequest(http.MethodGet, "/agent-setup.txt", nil))
+	if recTxt.Code != http.StatusOK || !strings.HasPrefix(recTxt.Header().Get("Content-Type"), "text/plain") {
+		t.Fatalf("expected 200 text/plain for /agent-setup.txt, got %d %q", recTxt.Code, recTxt.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(recTxt.Header().Get("Content-Security-Policy"), "script-src 'self'") {
+		t.Fatalf("missing strict CSP header: %q", recTxt.Header().Get("Content-Security-Policy"))
+	}
+
+	// 3. Invalid archive job repo_id / revision must return 400.
+	recBadJob := httptest.NewRecorder()
+	h.ServeHTTP(recBadJob, httptest.NewRequest(http.MethodPost, "/api/v1/archive/jobs", bytes.NewReader([]byte(`{"repo_id":"../etc/passwd","revision":"main"}`))))
+	if recBadJob.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malicious repo_id job, got %d", recBadJob.Code)
 	}
 }

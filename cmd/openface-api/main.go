@@ -35,6 +35,7 @@ type apiConfig struct {
 	trustedWitnesses map[string]bool
 	publishToken     string
 	trustProxy       bool
+	trustCloudflare  bool
 	upstreamHF       string
 }
 
@@ -47,7 +48,8 @@ func main() {
 	scrapeTrackers := flag.Bool("scrape-trackers", envOr("OPENFACE_SCRAPE_TRACKERS", "false") == "true", "Periodically scrape public BEP-15 UDP trackers for live global seeder counts")
 	trustedCSV := flag.String("trusted-witnesses", envOr("OPENFACE_TRUSTED_WITNESSES", ""), "Comma-separated Ed25519 public keys (hex) authorized to publish verified manifests")
 	publishToken := flag.String("publish-token", envOr("OPENFACE_PUBLISH_TOKEN", ""), "Optional Bearer token authorizing trusted workers to claim jobs and publish manifests")
-	trustProxy := flag.Bool("trust-proxy", envOr("OPENFACE_TRUST_PROXY", "false") == "true", "Trust CF-Connecting-IP / X-Forwarded-For headers from reverse proxy (enable behind Caddy/Cloudflare)")
+	trustProxy := flag.Bool("trust-proxy", envOr("OPENFACE_TRUST_PROXY", "false") == "true", "Trust reverse-proxy forwarded IP headers from Caddy/nginx (enable behind reverse proxy)")
+	trustCloudflare := flag.Bool("trust-cloudflare", envOr("OPENFACE_TRUST_CLOUDFLARE", "false") == "true", "Trust CF-Connecting-IP header (enable ONLY when behind Cloudflare orange-cloud proxy)")
 	flag.Parse()
 
 	store, err := catalog.NewStore(*dataDir)
@@ -66,6 +68,7 @@ func main() {
 		trustedWitnesses: parseKeySet(*trustedCSV),
 		publishToken:     strings.TrimSpace(*publishToken),
 		trustProxy:       *trustProxy,
+		trustCloudflare:  *trustCloudflare,
 		upstreamHF:       "https://huggingface.co",
 	}
 	if len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "" {
@@ -89,7 +92,10 @@ func main() {
 		Addr:              *addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20, // 1 MiB
 	}
 
 	go func() {
@@ -192,7 +198,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			})
 
 		case http.MethodPost:
-			if !pubLimiter.allow(clientIP(r, cfg.trustProxy)) {
+			if !pubLimiter.allow(clientIP(r, cfg)) {
 				writeError(w, http.StatusTooManyRequests, "rate limit exceeded for publishing")
 				return
 			}
@@ -249,7 +255,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeJSON(w, http.StatusOK, entry)
 
 		case http.MethodPatch:
-			if !pubLimiter.allow(clientIP(r, cfg.trustProxy)) {
+			if !pubLimiter.allow(clientIP(r, cfg)) {
 				writeError(w, http.StatusTooManyRequests, "admin rate limit exceeded")
 				return
 			}
@@ -282,7 +288,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeJSON(w, http.StatusOK, entry)
 
 		case http.MethodDelete:
-			if !pubLimiter.allow(clientIP(r, cfg.trustProxy)) {
+			if !pubLimiter.allow(clientIP(r, cfg)) {
 				writeError(w, http.StatusTooManyRequests, "admin rate limit exceeded")
 				return
 			}
@@ -357,7 +363,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		if !hbLimiter.allow(clientIP(r, cfg.trustProxy)) {
+		if !hbLimiter.allow(clientIP(r, cfg)) {
 			writeError(w, http.StatusTooManyRequests, "heartbeat rate limit exceeded")
 			return
 		}
@@ -384,7 +390,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		if !pubLimiter.allow(clientIP(r, cfg.trustProxy)) {
+		if !pubLimiter.allow(clientIP(r, cfg)) {
 			writeError(w, http.StatusTooManyRequests, "worker rate limit exceeded")
 			return
 		}
@@ -412,7 +418,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		if !pubLimiter.allow(clientIP(r, cfg.trustProxy)) {
+		if !pubLimiter.allow(clientIP(r, cfg)) {
 			writeError(w, http.StatusTooManyRequests, "worker rate limit exceeded")
 			return
 		}
@@ -451,7 +457,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				"items": jobs,
 			})
 		case http.MethodPost:
-			if !jobsLimiter.allow(clientIP(r, cfg.trustProxy)) {
+			if !jobsLimiter.allow(clientIP(r, cfg)) {
 				writeError(w, http.StatusTooManyRequests, "archive submission rate limit exceeded; please retry in a minute")
 				return
 			}
@@ -586,7 +592,7 @@ func authorizePublish(r *http.Request, m *manifest.Manifest, cfg apiConfig) bool
 }
 
 func authorizeWorker(r *http.Request, cfg apiConfig) bool {
-	if cfg.publishToken == "" {
+	if len(cfg.trustedWitnesses) == 0 && cfg.publishToken == "" {
 		return true
 	}
 	return checkBearerToken(r, cfg.publishToken)
@@ -676,13 +682,26 @@ func (rl *rateLimiter) allow(ip string) bool {
 	return true
 }
 
-func clientIP(r *http.Request, trustProxy bool) string {
-	if trustProxy {
+func clientIP(r *http.Request, cfg apiConfig) string {
+	if cfg.trustCloudflare {
 		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
 			return cf
 		}
+	}
+	if cfg.trustProxy {
+		// Prefer X-Real-IP set directly by Caddy (`header_up X-Real-IP {remote_host}`),
+		// falling back to the RIGHTMOST X-Forwarded-For entry appended by the trusted proxy
+		// (never the leftmost entry, which is trivially spoofable by clients).
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			return xri
+		}
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			return strings.TrimSpace(strings.Split(xff, ",")[0])
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if ip := strings.TrimSpace(parts[i]); ip != "" {
+					return ip
+				}
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -704,12 +723,20 @@ func serveStaticBuffered(webDir string) http.Handler {
 		if rel == "" {
 			rel = "index.html"
 		}
+		// Never expose hidden dotfiles (.env, .DS_Store, .git) via static handler.
+		for _, seg := range strings.Split(rel, "/") {
+			if strings.HasPrefix(seg, ".") {
+				http.NotFound(w, r)
+				return
+			}
+		}
 		target := filepath.Join(absRoot, filepath.FromSlash(rel))
 		if !strings.HasPrefix(target, rootPrefix) {
 			http.NotFound(w, r)
 			return
 		}
-		fi, err := os.Stat(target)
+		// Reject symlinks so static serving can never escape webDir.
+		fi, err := os.Lstat(target)
 		if err != nil || !fi.Mode().IsRegular() {
 			http.NotFound(w, r)
 			return
@@ -732,7 +759,7 @@ func serveStaticBuffered(webDir string) http.Handler {
 			w.Header().Set("Content-Type", "image/svg+xml")
 		case ".png":
 			w.Header().Set("Content-Type", "image/png")
-		case ".sh":
+		case ".sh", ".txt":
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		default:
 			w.Header().Set("Content-Type", http.DetectContentType(data))
@@ -760,7 +787,7 @@ func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, upstream strin
 			}
 			return
 		}
-		raw, err := io.ReadAll(resp.Body)
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 100<<20))
 		resp.Body.Close()
 		if err != nil {
 			return
@@ -850,6 +877,8 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -857,7 +886,7 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -872,7 +901,7 @@ func withLogging(next http.Handler) http.Handler {
 		start := time.Now()
 		next.ServeHTTP(w, r)
 		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") {
-			log.Printf("[api] %s %s (%s)", r.Method, r.URL.RequestURI(), time.Since(start).Round(time.Millisecond))
+			log.Printf("[api] %s %q (%s)", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
 		}
 	})
 }

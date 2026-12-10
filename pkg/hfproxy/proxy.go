@@ -16,6 +16,7 @@ import (
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/fastfetch"
+	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
 // P2PFileFetcher allows an optional native BitTorrent/DHT engine to supply verified
@@ -74,7 +75,7 @@ func (s *Server) handleRepoMeta(repoType string) http.HandlerFunc {
 		if idx := strings.Index(repoID, "/revision/"); idx >= 0 {
 			repoID = repoID[:idx]
 		}
-		if repoID == "" {
+		if repoID == "" || strings.Contains(repoID, "..") || strings.ContainsAny(repoID, "\\\r\n ") {
 			http.NotFound(w, r)
 			return
 		}
@@ -158,9 +159,15 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		canonRoot := torrentpack.CanonicalSubsetName(entry.Manifest.RepoID, entry.Manifest.Subset, entry.Manifest.Revision)
 		for _, ws := range entry.Manifest.WebSeeds {
 			if strings.HasPrefix(ws, "https://") || strings.HasPrefix(ws, "http://") {
-				candidates = append(candidates, strings.TrimRight(ws, "/")+"/"+filePath)
+				base := strings.TrimRight(ws, "/")
+				if strings.Contains(base, "/ws/") {
+					candidates = append(candidates, base+"/"+canonRoot+"/"+filePath)
+				} else {
+					candidates = append(candidates, base+"/"+filePath)
+				}
 			}
 		}
 	}
