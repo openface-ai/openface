@@ -56,11 +56,19 @@ type Config struct {
 
 // Daemon runs the self-healing replication loop.
 type Daemon struct {
-	cfg        Config
-	httpClient *http.Client
-	p2pEngine  *p2p.Engine
-	adopted    map[string]adoptedRepo // infohash_v2 -> adopted repo (full or sliced)
-	usedBytes  int64
+	cfg              Config
+	httpClient       *http.Client
+	p2pEngine        *p2p.Engine
+	adopted          map[string]adoptedRepo // infohash_v2 -> adopted repo (full or sliced)
+	usedBytes        int64
+	progress         map[string]*transferTracker // key (torrent name or infohash) -> progress state
+	lastHeartbeatSig string
+}
+
+type transferTracker struct {
+	lastBytes      int64
+	lastSample     time.Time
+	loggedComplete bool
 }
 
 type adoptedRepo struct {
@@ -149,6 +157,7 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 		cfg:        cfg,
 		httpClient: &http.Client{Timeout: 30 * time.Second},
 		adopted:    make(map[string]adoptedRepo),
+		progress:   make(map[string]*transferTracker),
 	}
 	if cfg.EnableEmbeddedP2P && !cfg.DryRun {
 		eng, err := p2p.NewEngine(p2p.Config{
@@ -181,19 +190,139 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if err := d.SyncOnce(ctx); err != nil {
 		log.Printf("[openface-seeder] initial sync warning: %v", err)
 	}
+	d.logTransferProgress()
 
 	ticker := time.NewTicker(d.cfg.PollInterval)
 	defer ticker.Stop()
+	progressTicker := time.NewTicker(5 * time.Second)
+	defer progressTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			log.Printf("[openface-seeder] shutting down gracefully")
 			return nil
+		case <-progressTicker.C:
+			d.logTransferProgress()
 		case <-ticker.C:
 			if err := d.SyncOnce(ctx); err != nil {
 				log.Printf("[openface-seeder] sync error: %v", err)
 			}
 		}
+	}
+}
+
+func (d *Daemon) logTransferProgress() {
+	if d.p2pEngine == nil || d.cfg.DryRun {
+		return
+	}
+	items := d.p2pEngine.Progress()
+	if len(items) == 0 {
+		return
+	}
+	now := time.Now()
+	seen := make(map[string]bool, len(items))
+	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
+
+	for _, tp := range items {
+		key := tp.Name
+		if key == "" {
+			key = tp.InfoHash
+		}
+		seen[key] = true
+		label := d.labelForProgress(tp)
+		tr, ok := d.progress[key]
+		if !ok {
+			tr = &transferTracker{lastBytes: tp.BytesCompleted, lastSample: now}
+			d.progress[key] = tr
+			if tp.Seeding {
+				tr.loggedComplete = true
+				log.Printf("[openface-seeder] verified & seeding %s (%s, 100%% verified, peers=%d)",
+					label, formatHumanBytes(tp.TargetBytes), tp.ActivePeers)
+			}
+			continue
+		}
+
+		if tp.Seeding {
+			if !tr.loggedComplete {
+				tr.loggedComplete = true
+				log.Printf("[openface-seeder] verified & seeding %s (%s, 100%% verified, peers=%d)",
+					label, formatHumanBytes(tp.TargetBytes), tp.ActivePeers)
+			}
+			tr.lastBytes = tp.BytesCompleted
+			tr.lastSample = now
+			continue
+		}
+
+		tr.loggedComplete = false
+		if tp.TargetBytes <= 0 {
+			continue
+		}
+		dt := now.Sub(tr.lastSample).Seconds()
+		var rateBps float64
+		if dt > 0 && tp.BytesCompleted >= tr.lastBytes {
+			rateBps = float64(tp.BytesCompleted-tr.lastBytes) / dt
+		}
+		pct := (float64(tp.BytesCompleted) / float64(tp.TargetBytes)) * 100
+		if pct > 100 {
+			pct = 100
+		}
+		log.Printf("[openface-seeder] downloading %s: %.1f%% (%s / %s, %s/s, peers=%d)",
+			label, pct, formatHumanBytes(tp.BytesCompleted), formatHumanBytes(tp.TargetBytes),
+			formatHumanBytes(int64(rateBps)), tp.ActivePeers)
+		tr.lastBytes = tp.BytesCompleted
+		tr.lastSample = now
+	}
+
+	for key := range d.progress {
+		if !seen[key] {
+			delete(d.progress, key)
+		}
+	}
+}
+
+func (d *Daemon) labelForProgress(tp p2p.TorrentProgress) string {
+	for _, rec := range d.adopted {
+		if (rec.TorrentName != "" && rec.TorrentName == tp.Name) ||
+			(rec.InfoHashV1 != "" && strings.EqualFold(rec.InfoHashV1, tp.InfoHash)) ||
+			(len(tp.InfoHash) == 40 && strings.HasPrefix(rec.InfoHashV2, tp.InfoHash)) {
+			lbl := rec.RepoID
+			if rec.Subset != "" {
+				lbl += " [" + rec.Subset + "]"
+			}
+			if !rec.Full && len(rec.Slices) > 0 {
+				lbl += fmt.Sprintf(" (%d slice(s))", len(rec.Slices))
+			}
+			return lbl
+		}
+	}
+	if tp.Name != "" {
+		return tp.Name
+	}
+	return tp.InfoHash
+}
+
+func formatHumanBytes(n int64) string {
+	if n < 0 {
+		n = 0
+	}
+	const (
+		kb = 1000.0
+		mb = 1000.0 * kb
+		gb = 1000.0 * mb
+		tb = 1000.0 * gb
+	)
+	f := float64(n)
+	switch {
+	case f >= tb:
+		return fmt.Sprintf("%.2f TB", f/tb)
+	case f >= gb:
+		return fmt.Sprintf("%.2f GB", f/gb)
+	case f >= mb:
+		return fmt.Sprintf("%.1f MB", f/mb)
+	case f >= kb:
+		return fmt.Sprintf("%.1f KB", f/kb)
+	default:
+		return fmt.Sprintf("%d B", n)
 	}
 }
 
@@ -749,6 +878,12 @@ func (d *Daemon) sendHeartbeat(ctx context.Context) error {
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("heartbeat HTTP %d", resp.StatusCode)
+	}
+	sig := fmt.Sprintf("full=%d|slices=%d|%s", len(fullHashes), len(sliceReports), strings.Join(fullHashes, ","))
+	if sig != d.lastHeartbeatSig {
+		d.lastHeartbeatSig = sig
+		log.Printf("[openface-seeder] heartbeat synced with %s (peer=%s, full=%d, slices=%d)",
+			d.cfg.CatalogAPI, d.cfg.PeerID, len(fullHashes), len(sliceReports))
 	}
 	return nil
 }

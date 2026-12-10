@@ -6,11 +6,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -37,6 +41,17 @@ type SwarmStats struct {
 	BytesWritten   int64 `json:"bytes_written"`
 }
 
+// TorrentProgress captures live download/verification/seeding progress for a single torrent.
+type TorrentProgress struct {
+	InfoHash       string
+	Name           string
+	BytesCompleted int64
+	TargetBytes    int64
+	TotalBytes     int64
+	ActivePeers    int
+	Seeding        bool
+}
+
 // Engine manages native BitTorrent/DHT/WebSeed swarms inside OpenFace binaries.
 type Engine struct {
 	client  *torrent.Client
@@ -59,6 +74,41 @@ func NewEngine(cfg Config) (*Engine, error) {
 	tc.NoDHT = cfg.DisableDHT
 	tc.ListenPort = cfg.ListenPort
 	tc.HTTPUserAgent = "openface-p2p/1.0 (+https://openface.co)"
+
+	// Tune BEP-19 WebSeed HTTP transport for high-throughput parallel range downloads:
+	// Use dedicated parallel HTTP/1.1 TCP streams (empty TLSNextProto avoids HTTP/2
+	// single-connection window throttling on high-RTT links), large per-host pools,
+	// and DisableCompression so binary weight shards stream directly without gzip overhead.
+	tc.WebTransport = &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   32,
+		MaxConnsPerHost:       32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ReadBufferSize:        256 * 1024,
+		WriteBufferSize:       64 * 1024,
+		DisableCompression:    true,
+	}
+
+	hashers := runtime.NumCPU()
+	if hashers < 4 {
+		hashers = 4
+	}
+	if hashers > 8 {
+		hashers = 8
+	}
+	tc.PieceHashersPerTorrent = hashers
+	tc.EstablishedConnsPerTorrent = 80
+	tc.HalfOpenConnsPerTorrent = 40
 
 	cl, err := torrent.NewClient(tc)
 	if err != nil {
@@ -393,4 +443,46 @@ func (e *Engine) Stats() SwarmStats {
 		st.BytesWritten += ts.BytesWrittenData.Int64()
 	}
 	return st
+}
+
+// Progress returns live download, verification, and seeding progress per active torrent.
+// For partial slice torrents, TargetBytes reflects only the assigned non-padding files.
+func (e *Engine) Progress() []TorrentProgress {
+	if e == nil || e.client == nil {
+		return nil
+	}
+	torrents := e.client.Torrents()
+	out := make([]TorrentProgress, 0, len(torrents))
+	for _, t := range torrents {
+		tp := TorrentProgress{
+			InfoHash:    strings.ToLower(t.InfoHash().HexString()),
+			Name:        t.Name(),
+			ActivePeers: t.Stats().ActivePeers,
+		}
+		if t.Info() != nil {
+			tp.TotalBytes = t.Length()
+			rootPrefix := strings.Trim(filepath.ToSlash(t.Name()), "/")
+			var done, target int64
+			for _, f := range t.Files() {
+				dp := normalizeTorrentRelPath(rootPrefix, f.DisplayPath())
+				if isPadPath(dp) {
+					continue
+				}
+				if f.Priority() == torrent.PiecePriorityNone {
+					continue
+				}
+				done += f.BytesCompleted()
+				target += f.Length()
+			}
+			if target == 0 && tp.TotalBytes > 0 {
+				done = t.BytesCompleted()
+				target = tp.TotalBytes
+			}
+			tp.BytesCompleted = done
+			tp.TargetBytes = target
+			tp.Seeding = target > 0 && done >= target
+		}
+		out = append(out, tp)
+	}
+	return out
 }
