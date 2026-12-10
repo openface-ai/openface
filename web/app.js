@@ -571,12 +571,33 @@ function renderSubsetChip(m) {
   return `<span class="tag-chip tag-subset">subset: ${escapeHTML(m.subset)}${extra}</span>`;
 }
 
+function isHFGated(m) {
+  return (m.tags || []).some((t) => String(t).toLowerCase() === "hf-gated");
+}
+
+function isOversizedForPublicWorker(m) {
+  return (m.total_size_bytes || 0) > 250e9;
+}
+
+function buildCLIIndexCommand(m, origin) {
+  const tokenPrefix = isHFGated(m) ? "HF_TOKEN=<your-hf-token> " : "";
+  const chunkFlag = isOversizedForPublicWorker(m) ? " --max-archive-size 250GB" : "";
+  return `${tokenPrefix}openface index-hf --type ${m.repo_type} --repo ${m.repo_id} --tier ${m.tier}${chunkFlag} --publish ${origin}`;
+}
+
 function renderRowActions(entry, idx) {
   if (entry.has_torrent_blob) {
     return `
       <button class="row-act-btn" data-action="magnet" data-idx="${idx}">Magnet</button>
       <button class="row-act-btn" data-action="pull" data-idx="${idx}">Pull</button>
     `;
+  }
+  const m = entry.manifest;
+  if (isHFGated(m)) {
+    return `<button class="row-act-btn" data-action="cli-index" data-idx="${idx}">HF-Gated · CLI</button>`;
+  }
+  if (isOversizedForPublicWorker(m)) {
+    return `<button class="row-act-btn" data-action="cli-index" data-idx="${idx}">CLI Partition</button>`;
   }
   return `
     <button class="row-act-btn" data-action="queue" data-idx="${idx}">Queue Index</button>
@@ -714,10 +735,9 @@ function openAssetDrawer(entry) {
   const subsetFlag = m.subset ? ` --subset ${m.subset}` : "";
   const pullCmd = `openface pull --type ${m.repo_type} --repo ${m.repo_id}${subsetFlag} --catalog ${origin}`;
   const hfCmd = `# 1. Start local P2P + WebSeed proxy on your machine\nopenface serve --addr localhost:8081 --catalog ${origin}\n# 2. Point transformers / vllm / diffusers at your local proxy\nexport HF_ENDPOINT=http://localhost:8081`;
-  const isMultiTB = (m.total_size_bytes || 0) > 250e9;
-  const indexCmd = isMultiTB
-    ? `openface index-hf --type ${m.repo_type} --repo ${m.repo_id} --tier ${m.tier} --max-archive-size 250GB --publish ${origin}`
-    : `openface index-hf --type ${m.repo_type} --repo ${m.repo_id} --tier ${m.tier} --publish ${origin}`;
+  const isMultiTB = isOversizedForPublicWorker(m);
+  const gated = isHFGated(m);
+  const indexCmd = buildCLIIndexCommand(m, origin);
 
   let mainPanel = "";
   if (entry.has_torrent_blob) {
@@ -782,16 +802,24 @@ function openAssetDrawer(entry) {
       </details>
     `;
   } else {
+    const targetNote = gated
+      ? "Upstream Hugging Face requires accepting this model's license terms before downloading. Pass your own HF_TOKEN locally to stream-index it in RAM with zero disk writes."
+      : isMultiTB
+      ? "Exceeds the public worker's 250 GB single-job cap. Stream-index it in <=250 GB canonical partitions (--max-archive-size 250GB) or a specific prefix (--include-prefix) on any witness node."
+      : "No fake hashes or seeders are shown—queue it for a distributed witness worker or stream-index it directly in RAM with the CLI.";
+    const queueBtnHTML = (!gated && !isMultiTB)
+      ? `<button class="btn-primary-sm" id="drawer-queue-btn">Queue for Witness Indexing</button>`
+      : "";
     mainPanel = `
       <div class="surface-card" style="padding:16px;">
         <h4>Not Yet Cryptographically Indexed</h4>
-        <p class="subcopy" style="margin-bottom:14px;">This repository is on the curated Tier-${m.tier} Noah's Ark target list. ${isMultiTB ? "Because it exceeds 250 GB, you can index a language/prefix subset (--include-prefix) or auto-partition into <=250 GB sub-archives (--max-archive-size 250GB)." : "No fake hashes or seeders are shown—queue it for a distributed witness worker or stream-index it directly in RAM with the CLI."}</p>
-        <button class="btn-primary-sm" id="drawer-queue-btn">Queue for Witness Indexing</button>
+        <p class="subcopy" style="margin-bottom:${queueBtnHTML ? "14px" : "0"};">This repository is on the curated Tier-${m.tier} Noah's Ark target list. ${targetNote}</p>
+        ${queueBtnHTML}
       </div>
 
       <div class="code-surface">
         <div class="code-surface-head">
-          <span>${isMultiTB ? "Chunked Zero-Disk Streaming Index (<=250GB Parts)" : "Zero-Disk Streaming Index Command"}</span>
+          <span>${gated ? "Zero-Disk Streaming Index (HF_TOKEN Required)" : isMultiTB ? "Chunked Zero-Disk Streaming Index (<=250GB Parts)" : "Zero-Disk Streaming Index Command"}</span>
           <button class="copy-chip" data-copy="${escapeHTML(indexCmd)}">Copy</button>
         </div>
         <pre>${escapeHTML(indexCmd)}</pre>
@@ -1253,8 +1281,7 @@ function wireEvents() {
       } else if (action === "queue") {
         queueRepoForIndexing(entry);
       } else if (action === "cli-index") {
-        const chunkFlag = (entry.manifest.total_size_bytes || 0) > 250e9 ? " --max-archive-size 250GB" : "";
-        const cmd = `openface index-hf --type ${entry.manifest.repo_type} --repo ${entry.manifest.repo_id} --tier ${entry.manifest.tier}${chunkFlag} --publish ${window.location.origin}`;
+        const cmd = buildCLIIndexCommand(entry.manifest, window.location.origin);
         copyText(cmd, `Copied CLI index command for ${entry.manifest.repo_id}`);
       }
       return;

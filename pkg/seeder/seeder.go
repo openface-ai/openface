@@ -243,6 +243,10 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 		}
 	}
 
+	if d.cfg.DryRun {
+		return nil
+	}
+
 	if stateDirty {
 		d.saveState()
 	}
@@ -277,8 +281,10 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 	// Path A (v0.1 compatible): Whole archive fits within remaining budget -> seed whole!
 	if !already && (d.cfg.StorageBudget == 0 || sz <= rem) {
 		if d.cfg.DryRun {
-			log.Printf("[openface-seeder] [dry-run] would adopt FULL %s (%s, seeders=%d, size=%dB)",
-				entryLabel(entry), entry.Health, entry.SeederCount, sz)
+			d.usedBytes += sz
+			d.adopted[ih] = adoptedRepo{RepoID: entry.Manifest.RepoID, InfoHashV2: ih, SizeBytes: sz, Full: true}
+			log.Printf("[openface-seeder] [dry-run] would adopt FULL %s (%s, seeders=%d, size=%dB) -> simulated budget %d / %d bytes",
+				entryLabel(entry), entry.Health, entry.SeederCount, sz, d.usedBytes, d.cfg.StorageBudget)
 			return false
 		}
 		if err := d.adoptEntry(ctx, entry, nil); err != nil {
@@ -368,8 +374,10 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 	}
 
 	if d.cfg.DryRun {
-		log.Printf("[openface-seeder] [dry-run] would adopt SLICES %v of %s (added=%dB)",
-			mergedSliceIDs, entryLabel(entry), addedBytes)
+		d.usedBytes += addedBytes
+		d.adopted[ih] = adoptedRepo{RepoID: entry.Manifest.RepoID, InfoHashV2: ih, SizeBytes: existing.SizeBytes + addedBytes, Full: promotedFull, Slices: mergedSliceIDs}
+		log.Printf("[openface-seeder] [dry-run] would adopt SLICES %v of %s (added=%dB) -> simulated budget %d / %d bytes",
+			mergedSliceIDs, entryLabel(entry), addedBytes, d.usedBytes, d.cfg.StorageBudget)
 		return false
 	}
 
