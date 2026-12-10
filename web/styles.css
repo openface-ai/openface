@@ -262,6 +262,13 @@ code, pre, .mono { font-family: var(--mono); }
   border-radius: 5px;
   font-size: 0.86em;
 }
+.hero-ethos {
+  margin: 6px 0 0;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: var(--text-tertiary);
+  max-width: 560px;
+}
 
 /* Full-Width Catalog Search & Results Meta */
 .catalog-search-row {
