@@ -34,7 +34,7 @@ import (
 	"github.com/openface-ai/openface/pkg/worker"
 )
 
-const version = "0.2.5"
+const version = "0.2.6"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -50,6 +50,8 @@ func main() {
 		err = cmdVerify(os.Args[2:])
 	case "pull":
 		err = cmdPull(os.Args[2:])
+	case "seed":
+		err = cmdSeed(os.Args[2:])
 	case "index-hf":
 		err = cmdIndexHF(os.Args[2:])
 	case "seed-hf-cache":
@@ -90,6 +92,7 @@ Usage:
 
 Commands:
   pull           Download a verified model/dataset via BitTorrent v2 P2P or parallel WebSeeds
+  seed           Manage zero-copy background seeding for pulled models (on | off | status | rm)
   serve          Start drop-in local HF_ENDPOINT proxy (export HF_ENDPOINT=http://127.0.0.1:8081)
   pack           Deterministically pack a local directory into Hybrid BT v1+v2 .torrent + manifest
   verify         Verify .torrent infohashes, Ed25519 witness signatures, and file SHA-256 checksums
@@ -113,8 +116,10 @@ func cmdPull(args []string) error {
 	outDir := fs.String("out", "", "Destination directory (defaults to ./<repo-name>)")
 	concurrency := fs.Int("concurrency", fastfetch.DefaultConcurrency, "Parallel HTTP range connections per file")
 	useP2P := fs.Bool("p2p", false, "Use embedded BitTorrent P2P + DHT + WebSeed swarm download")
+	forceSeed := fs.Bool("seed", false, "Enable and register this pulled repo for zero-copy background seeding")
+	noSeed := fs.Bool("no-seed", false, "Skip background seeding and opt-in prompt after pull")
 	token := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token for WebSeed fallback")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"p2p": true, "h": true, "help": true})); err != nil {
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"p2p": true, "seed": true, "no-seed": true, "h": true, "help": true})); err != nil {
 		return err
 	}
 	if *repoID == "" && fs.NArg() > 0 {
@@ -215,7 +220,9 @@ func cmdPull(args []string) error {
 				}
 			}
 		}
+		eng.Close()
 		fmt.Printf("[OK] P2P download complete & SHA-256 verified into %s\n", *outDir)
+		maybeRegisterPulledArchive(ctx, apiBase, entry, *outDir, *forceSeed, *noSeed)
 		return nil
 	}
 	if *useP2P {
@@ -313,6 +320,7 @@ func cmdPull(args []string) error {
 	avgMBs := float64(totalBytes) / 1e6 / maxFloat(elapsed.Seconds(), 0.01)
 	fmt.Printf("[OK] verified & pulled %.1f MB in %s (avg %.1f MB/s) -> %s\n",
 		float64(totalBytes)/1e6, elapsed.Round(time.Millisecond), avgMBs, *outDir)
+	maybeRegisterPulledArchive(ctx, apiBase, entry, *outDir, *forceSeed, *noSeed)
 	return nil
 }
 

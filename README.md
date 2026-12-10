@@ -31,15 +31,25 @@ Or download pre-built static binaries (`linux/amd64`, `linux/arm64`, `darwin/arm
 
 ## Quickstart for Users
 
-### 1. Download a Verified Model or Dataset
+### 1. Download a Verified Model or Dataset (+ Optional Zero-Copy Auto-Seeding)
 
 ```bash
 # Multi-source parallel WebSeed pull with mandatory SHA-256 verification
 openface pull Qwen/Qwen3-0.6B-FP8
 
+# Pull and automatically seed in the background with 0 extra disk space
+openface pull Qwen/Qwen3-0.6B-FP8 --seed
+
 # Or join the live BitTorrent v2 + DHT + WebSeed swarm directly
 openface pull --p2p black-forest-labs/FLUX.2-klein-4B
+
+# Manage the lightweight background seeder anytime (optional upload cap)
+openface seed on --max-upload 10MB   # auto-seed every future pull (add --autostart for login startup)
+openface seed status                 # view running daemon, upload cap, and zero-copy seeded repos
+openface seed off                    # stop immediately (never deletes downloaded models)
 ```
+
+*(On your first interactive `openface pull`, the CLI asks once `[y/N]` whether you want to keep seeding pulled models in the background—strictly opt-in, never silent, and never blocks CI/non-TTY scripts; pass `--no-seed` to skip explicitly.)*
 
 ### 2. Drop-In `HF_ENDPOINT` Proxy (`transformers`, `vllm`, `diffusers`)
 

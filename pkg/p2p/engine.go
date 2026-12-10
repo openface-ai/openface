@@ -21,16 +21,18 @@ import (
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
+	"golang.org/x/time/rate"
 
 	"github.com/openface-ai/openface/pkg/catalog"
 )
 
 // Config configures the embedded OpenFace BitTorrent P2P swarm client.
 type Config struct {
-	DataDir    string
-	ListenPort int  // 0 = ephemeral port
-	Seed       bool // Continue seeding pieces back to the swarm
-	DisableDHT bool
+	DataDir              string
+	ListenPort           int   // 0 = ephemeral port
+	Seed                 bool  // Continue seeding pieces back to the swarm
+	DisableDHT           bool
+	MaxUploadBytesPerSec int64 // 0 = unlimited; caps peer upload bandwidth when > 0
 }
 
 // SwarmStats reports live telemetry from the embedded P2P engine.
@@ -109,6 +111,13 @@ func NewEngine(cfg Config) (*Engine, error) {
 	tc.PieceHashersPerTorrent = hashers
 	tc.EstablishedConnsPerTorrent = 80
 	tc.HalfOpenConnsPerTorrent = 40
+	if cfg.MaxUploadBytesPerSec > 0 {
+		burst := int(cfg.MaxUploadBytesPerSec)
+		if burst < 256*1024 {
+			burst = 256 * 1024
+		}
+		tc.UploadRateLimiter = rate.NewLimiter(rate.Limit(cfg.MaxUploadBytesPerSec), burst)
+	}
 
 	cl, err := torrent.NewClient(tc)
 	if err != nil {

@@ -90,7 +90,7 @@
             <div class="quick-cmd-bar">
               <div class="quick-cmd-tabs">
                 <button class="qtab active" data-qcmd="curl -fsSL https://openface.co/install.sh | sh">Install CLI</button>
-                <button class="qtab" data-qcmd="openface pull Qwen/Qwen3-0.6B-FP8">CLI Pull</button>
+                <button class="qtab" data-qcmd="openface pull Qwen/Qwen3-0.6B-FP8 --seed">Pull &amp; Seed</button>
                 <button class="qtab" data-qcmd="openface serve --addr localhost:8081  # then: export HF_ENDPOINT=http://localhost:8081">HF Proxy</button>
                 <button class="qtab" data-qcmd="openface seed-hf-cache --seed">Seed HF Cache</button>
               </div>
@@ -484,7 +484,7 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
           <div class="surface-card">
             <span class="card-num">03</span>
             <h3>Install the OpenFace CLI</h3>
-            <p class="subcopy">SHA-256 verified static binaries for macOS and Linux with parallel WebSeed pulls, native BitTorrent P2P/DHT, drop-in <code>HF_ENDPOINT</code> proxy, zero-copy HF cache seeding, and Ed25519 manifest tools.</p>
+            <p class="subcopy">SHA-256 verified static binaries for macOS, Linux, and Windows with parallel WebSeed pulls, native BitTorrent P2P/DHT, opt-in zero-copy auto-seeding (<code>openface seed on|off|status</code>), drop-in <code>HF_ENDPOINT</code> proxy, and HF cache seeding.</p>
             <div class="drawer-tabs" id="install-mode-tabs" style="margin-top:12px;margin-bottom:8px;">
               <button class="dtab active" data-install-mode="cli">CLI Only</button>
               <button class="dtab" data-install-mode="all">Full Suite (CLI + Seeder + API)</button>

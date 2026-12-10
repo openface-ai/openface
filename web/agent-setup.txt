@@ -54,10 +54,12 @@ SECTION 1: CHOOSE THE BEST SETUP PATH FOR THIS MACHINE
   Best for: Machines without Docker, minimal Linux servers, Raspberry Pi / ARM64,
   or macOS laptops running natively.
 
-- PATH C: Zero-Copy Hugging Face Cache Seeding (Zero Extra Disk)
+- PATH C: Zero-Copy Hugging Face Cache & Auto-Pull Seeding (Zero Extra Disk)
   Best for: GPU servers, ML workstations, and developers who ALREADY have models
-  cached under `~/.cache/huggingface/hub/`. Generates canonical `.torrent` files
-  pointing directly at existing weights without duplicating a single byte.
+  cached under `~/.cache/huggingface/hub/` or pull models via `openface pull`.
+  * `openface seed-hf-cache --seed` seeds existing HF caches with 0 extra disk.
+  * `openface seed on --max-upload 10MB` auto-seeds every future `openface pull`
+    in the background via zero-copy symlinks (`openface seed off` stops anytime).
 
 - PATH D: Existing BitTorrent Client (qBittorrent / Transmission / aria2c)
   Best for: Seedboxes or homelabs already running a BitTorrent daemon. Uses
