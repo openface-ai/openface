@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OpenFace — The Unstoppable Archive for Open-Source AI</title>
+  <title>OpenFace — The Permanent Archive for Open-Source AI</title>
   <meta name="description" content="Permanent, censorship-resistant archival and distribution for open-source AI models and datasets. Deterministic BitTorrent v2 swarms, HTTP WebSeeds, and drop-in HF_ENDPOINT compatibility." />
   <link rel="canonical" href="https://openface.co/" />
   <link rel="icon" type="image/png" href="/logo.png" />
@@ -18,7 +18,7 @@
   <meta property="og:image:type" content="image/png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
-  <meta property="og:image:alt" content="OpenFace — The permanent archive for open-source AI. Open models and datasets archived across BitTorrent v2 swarms, direct HTTP WebSeeds, and drop-in HF_ENDPOINT mirrors." />
+  <meta property="og:image:alt" content="OpenFace — The permanent archive for open-source AI." />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:site" content="@openface_ai" />
   <meta name="twitter:domain" content="openface.co" />
@@ -30,547 +30,468 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
-  <script src="/theme-init.js?v=33"></script>
-  <link rel="stylesheet" href="/styles.css?v=33" />
+  <script src="/theme-init.js?v=34"></script>
+  <link rel="stylesheet" href="/styles.css?v=34" />
 </head>
 <body>
-  <!-- App Top Navigation -->
+  <!-- Clean Top Navigation -->
   <header class="topbar">
     <div class="shell topbar-inner">
       <div class="topbar-left">
-        <a href="#explore" class="brand" data-view-link="explore">
-          <img src="/logo.png" alt="OpenFace logo" class="brand-logo-img" width="24" height="24" />
+        <a href="#home" class="brand" data-nav="home">
+          <img src="/logo.png" alt="OpenFace logo" width="24" height="24" class="brand-logo" />
           <span>openface<span class="brand-dot">.co</span></span>
         </a>
-
-        <nav class="app-nav" role="tablist" aria-label="Primary Views">
-          <button class="nav-tab active" data-view="explore" role="tab" aria-selected="true">Explore</button>
-          <button class="nav-tab" data-view="swarm" role="tab" aria-selected="false">
-            Swarm Health
-            <span class="nav-counter danger" id="nav-endangered-count">—</span>
-          </button>
-          <button class="nav-tab" data-view="archive" role="tab" aria-selected="false">Archive</button>
-          <button class="nav-tab" data-view="contribute" role="tab" aria-selected="false">Run a Node</button>
+        <nav class="nav" role="tablist" aria-label="Primary Views">
+          <button type="button" class="nav-link active" data-nav="home" role="tab" aria-selected="true">Home</button>
+          <button type="button" class="nav-link" data-nav="models" role="tab" aria-selected="false">Models</button>
+          <button type="button" class="nav-link" data-nav="datasets" role="tab" aria-selected="false">Datasets</button>
+          <button type="button" class="nav-link" data-nav="swarm" role="tab" aria-selected="false">Swarm</button>
+          <button type="button" class="nav-link" data-nav="archive" role="tab" aria-selected="false">Archive</button>
+          <button type="button" class="nav-link" data-nav="node" role="tab" aria-selected="false">Run a Node</button>
         </nav>
       </div>
-
       <div class="topbar-right">
-        <button type="button" class="theme-toggle-btn" id="theme-toggle" aria-label="Switch to light theme" title="Switch to light theme">
+        <button type="button" class="nav-search-trigger" id="nav-search-trigger" title="Search catalog (/)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <span>Search…</span>
+          <kbd>/</kbd>
+        </button>
+        <button type="button" class="icon-btn" id="theme-toggle" aria-label="Toggle theme" title="Switch light / dark theme">
           <svg class="icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
           <svg class="icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
         </button>
-        <a class="icon-btn" href="/api/v1/snapshot/catalog.jsonl" download="openface-catalog-snapshot.jsonl" title="Download the entire OpenFace metadata catalog as JSONL">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          <span>Clone Catalog</span>
-        </a>
-        <button class="btn-primary-sm" data-view-link="contribute">Contribute Storage</button>
+        <button type="button" class="btn-primary" data-nav="node" data-role="seeder">Seed Storage</button>
       </div>
     </div>
   </header>
 
   <main>
-    <!-- ================= VIEW 1: EXPLORE HUB ================= -->
-    <section class="view active" id="view-explore">
-      <!-- Streamlined Registry Header -->
-      <div class="hero-band">
-        <div class="shell hero-compact">
-          <div class="hero-copy">
-            <h1>The permanent archive for open-source AI.</h1>
+    <!-- ==================== VIEW 1: HOME (CALM MISSION LANDING) ==================== -->
+    <section class="view active" id="view-home">
+      <div class="home-hero">
+        <div class="shell home-hero-inner">
+          <h1>The permanent archive for open-source AI.</h1>
+          <p class="home-lead">
+            Open models and datasets preserved across BitTorrent v2 swarms, HTTP WebSeeds, and drop-in <code>HF_ENDPOINT</code> mirrors.
+          </p>
+          <p class="home-ethos">
+            MIT-licensed, non-commercial, zero central storage — anyone can mirror it.
+          </p>
 
-            <p class="hero-lead">
-              Open models and datasets via BitTorrent v2, HTTP WebSeeds, and drop-in <code>HF_ENDPOINT</code> mirrors.
-            </p>
-            <p class="hero-ethos">
-              MIT-licensed, non-commercial, zero central storage — anyone can mirror it.
-            </p>
-          </div>
+          <form class="home-search-form" id="home-search-form">
+            <svg class="search-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="text" inputmode="search" enterkeyhint="search" spellcheck="false" id="home-search-input" placeholder="Search models &amp; datasets (e.g. DeepSeek, Qwen, Wikipedia, FineWeb)…" autocomplete="off" />
+            <button type="submit" class="btn-primary">Search</button>
+          </form>
 
-          <!-- Compact 1-Line Quickstart Command -->
-          <div class="hero-quick-col">
-            <div class="quick-cmd-bar">
-              <div class="quick-cmd-tabs">
-                <button class="qtab active" data-qcmd="docker run -d --name openface-seeder --restart unless-stopped -v openface-data:/data -p 6881:6881/tcp -p 6881:6881/udp -e STORAGE_BUDGET=250GB ghcr.io/openface-ai/openface-seeder:latest">Seed Storage</button>
-                <button class="qtab" data-qcmd="curl -fsSL https://openface.co/install.sh | sh && openface seed-hf-cache --seed">Seed HF Cache</button>
-                <button class="qtab" data-qcmd="curl -fsSL https://openface.co/install.sh | sh">Install CLI</button>
-                <button class="qtab" data-qcmd="openface pull Qwen/Qwen3-0.6B-FP8 --seed">Pull &amp; Seed</button>
-                <button class="qtab" data-qcmd="openface serve --addr localhost:8081  # then: export HF_ENDPOINT=http://localhost:8081">HF Proxy</button>
-              </div>
-              <div class="quick-cmd-line">
-                <code id="quick-cmd-text">docker run -d --name openface-seeder --restart unless-stopped -v openface-data:/data -p 6881:6881/tcp -p 6881:6881/udp -e STORAGE_BUDGET=250GB ghcr.io/openface-ai/openface-seeder:latest</code>
-                <button class="copy-chip" id="copy-quick-cmd" aria-label="Copy command">Copy</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Truthful Live Telemetry Strip -->
-        <div class="shell">
-          <div class="telemetry-strip">
-            <div class="tele-item">
-              <span class="tele-label">Verified Archives</span>
-              <div class="tele-row">
-                <strong class="text-safe" id="stat-verified">—</strong>
-                <span class="tele-sub" id="stat-verified-bytes">Real .torrent &amp; SHA-256</span>
-              </div>
-            </div>
-            <div class="tele-divider"></div>
-            <div class="tele-item">
-              <span class="tele-label">Catalog</span>
-              <div class="tele-row">
-                <strong id="stat-repos">—</strong>
-                <span class="tele-sub" id="stat-breakdown">Loading...</span>
-              </div>
-            </div>
-            <div class="tele-divider"></div>
-            <div class="tele-item">
-              <span class="tele-label">Live Seeders</span>
-              <div class="tele-row">
-                <strong class="text-safe" id="stat-nodes">—</strong>
-                <span class="tele-sub" id="stat-queue-sub">Loading swarm...</span>
-              </div>
-            </div>
-            <div class="tele-divider"></div>
-            <div class="tele-item tele-progress-item">
-              <div class="tele-progress-head">
-                <span class="tele-label">Tier-0 Indexed</span>
-                <strong class="text-safe" id="stat-coverage">—</strong>
-              </div>
-              <div class="slim-bar"><div class="slim-bar-fill" id="stat-coverage-bar" style="width:0%"></div></div>
-            </div>
+          <div class="home-quick-links">
+            <span>Browse:</span>
+            <button type="button" class="quick-pill" data-nav="models" id="home-pill-models">All Models</button>
+            <button type="button" class="quick-pill" data-nav="datasets" id="home-pill-datasets">All Datasets</button>
+            <button type="button" class="quick-pill" data-jump-format="multimodal">Multimodal</button>
+            <button type="button" class="quick-pill" data-jump-format="gguf">GGUF Quants</button>
+            <button type="button" class="quick-pill" data-nav="swarm">Endangered Tier-0</button>
           </div>
         </div>
       </div>
 
-      <!-- Main Catalog Workspace -->
-      <div class="shell catalog-section">
-        <!-- Full-Width Multi-Token Hub Search -->
-        <div class="catalog-search-row">
-          <div class="hero-search-wrap catalog-search-wrap">
-            <svg class="search-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input type="text" inputmode="search" enterkeyhint="search" spellcheck="false" id="hero-search" class="hero-search-input" placeholder="Search models, datasets, orgs, tags, licenses, or infohashes..." autocomplete="off" />
-            <button type="button" id="search-clear-btn" class="search-clear-btn hidden" aria-label="Clear search">×</button>
-            <kbd class="search-kbd" id="search-kbd">/</kbd>
+      <!-- Live Telemetry Bar -->
+      <div class="shell">
+        <div class="stats-bar">
+          <div class="stat-cell">
+            <span class="stat-lbl">Verified Archives</span>
+            <strong class="stat-val text-safe" id="stat-verified">—</strong>
+            <span class="stat-sub" id="stat-verified-bytes">Real .torrent &amp; SHA-256</span>
           </div>
-          <div class="catalog-results-meta">
-            <div class="results-meta-left">
-              <span id="results-summary" class="results-summary">Loading catalog...</span>
-              <div id="active-filter-pills" class="active-filter-pills"></div>
-            </div>
-            <button type="button" id="reset-filters-btn" class="link-btn hidden">Reset filters</button>
+          <div class="stat-cell">
+            <span class="stat-lbl">Catalog</span>
+            <strong class="stat-val" id="stat-repos">—</strong>
+            <span class="stat-sub" id="stat-breakdown">Loading…</span>
           </div>
-        </div>
-
-        <!-- Dynamic Topic Chips -->
-        <div class="tag-filter-bar" id="tag-filter-bar" aria-label="Quick topic filters"></div>
-
-        <div class="catalog-toolbar">
-          <div class="toolbar-left">
-            <div class="segmented" id="status-filters" role="group" aria-label="Archive Status">
-              <button class="seg-btn active" data-status="">All</button>
-              <button class="seg-btn" data-status="verified"><span class="dot dot-safe"></span>Verified Ready</button>
-              <button class="seg-btn" data-status="target"><span class="dot dot-warn"></span>Needs Index</button>
-            </div>
-
-            <div class="segmented" id="type-filters" role="group" aria-label="Asset Type">
-              <button class="seg-btn active" data-type="">All Types</button>
-              <button class="seg-btn" data-type="model">Models</button>
-              <button class="seg-btn" data-type="dataset">Datasets</button>
-            </div>
+          <div class="stat-cell">
+            <span class="stat-lbl">Live Swarm</span>
+            <strong class="stat-val text-safe" id="stat-nodes">—</strong>
+            <span class="stat-sub" id="stat-queue-sub">Loading swarm…</span>
           </div>
-
-          <div class="toolbar-right">
-            <select id="size-select" class="minimal-select" aria-label="Filter archive size">
-              <option value="">All Sizes</option>
-              <option value="lt10g">&lt; 10 GB</option>
-              <option value="10g-50g">10 – 50 GB</option>
-              <option value="50g-250g">50 – 250 GB</option>
-              <option value="gt250g">250 GB+</option>
-            </select>
-
-            <select id="format-select" class="minimal-select" aria-label="Filter archive format">
-              <option value="">All Formats</option>
-              <option value="gguf">GGUF Quants</option>
-              <option value="safetensors">Safetensors</option>
-              <option value="parquet">Parquet / Datasets</option>
-              <option value="multimodal">Multimodal / Vision / Audio</option>
-            </select>
-
-            <select id="tier-select" class="minimal-select" aria-label="Filter tier">
-              <option value="-1">All Tiers</option>
-              <option value="0">Tier 0 · Noah's Ark</option>
-              <option value="1">Tier 1 · Ecosystem</option>
-              <option value="2">Tier 2 · On-Demand</option>
-            </select>
-
-            <select id="license-select" class="minimal-select" aria-label="Filter license">
-              <option value="">All Licenses</option>
-            </select>
-
-            <select id="health-select" class="minimal-select" aria-label="Filter swarm health">
-              <option value="">All Health</option>
-              <option value="endangered">Endangered (&lt;3)</option>
-              <option value="vulnerable">Vulnerable (3–9)</option>
-              <option value="immortal">Immortal (10+)</option>
-            </select>
-
-            <select id="sort-select" class="minimal-select" aria-label="Sort repositories">
-              <option value="endangered">Sort: Priority &amp; Verified</option>
-              <option value="relevance">Sort: Search Relevance</option>
-              <option value="size_desc">Sort: Largest First</option>
-              <option value="size_asc">Sort: Smallest First</option>
-              <option value="seeders_desc">Sort: Most Seeded</option>
-              <option value="recent">Sort: Recently Updated</option>
-              <option value="name_asc">Sort: Name (A–Z)</option>
-            </select>
-
-            <div class="segmented" id="layout-toggle" role="group" aria-label="Layout Mode">
-              <button class="seg-btn active" data-layout="list" title="Compact Hub List">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
-              </button>
-              <button class="seg-btn" data-layout="grid" title="Card Grid">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
-              </button>
-            </div>
+          <div class="stat-cell">
+            <span class="stat-lbl">Tier-0 Indexed</span>
+            <strong class="stat-val text-safe" id="stat-coverage">—</strong>
+            <div class="progress-track"><div class="progress-fill" id="stat-coverage-bar" style="width:0%"></div></div>
           </div>
         </div>
 
-        <div id="catalog-container" class="catalog-list">
-          <div class="empty-state">Loading OpenFace Catalog...</div>
+        <!-- Featured / Most Seeded Archives Shelf -->
+        <div class="shelf-section">
+          <div class="shelf-head">
+            <div>
+              <h2>Featured Archives</h2>
+              <p class="muted">Verified open weights and datasets actively swarming across the network.</p>
+            </div>
+            <button type="button" class="text-link" data-nav="models">Explore all models →</button>
+          </div>
+          <div class="card-grid-2" id="home-featured-grid">
+            <div class="panel muted">Loading featured archives…</div>
+          </div>
         </div>
 
-        <!-- Real Server-Side Pagination Footer -->
-        <div class="pagination-bar" id="pagination-bar">
-          <span class="pagination-info" id="pagination-info">—</span>
-          <div class="pagination-pages" id="pagination-pages" role="navigation" aria-label="Catalog pagination"></div>
-          <label class="pagination-size">
-            <span>Per page</span>
-            <select id="page-size-select" class="minimal-select" aria-label="Repositories per page">
-              <option value="25" selected>25</option>
-              <option value="50">50</option>
-              <option value="100">100</option>
-            </select>
-          </label>
+        <!-- Endangered Tier-0 Shelf -->
+        <div class="shelf-section">
+          <div class="shelf-head">
+            <div>
+              <h2>Endangered Tier-0</h2>
+              <p class="muted">High-priority archives with the fewest active copies — pledge spare disk to rescue them.</p>
+            </div>
+            <button type="button" class="text-link" data-nav="swarm">Open Pledge Simulator →</button>
+          </div>
+          <div class="card-grid-2" id="home-endangered-grid">
+            <div class="panel muted">Loading endangered Tier-0 archives…</div>
+          </div>
+        </div>
+
+        <!-- Clean 3-Card Get Started Strip -->
+        <div class="shelf-section">
+          <div class="shelf-head">
+            <div>
+              <h2>Get Started in Seconds</h2>
+              <p class="muted">Use OpenFace as a verified pull client, volunteer seeder, or independent mirror.</p>
+            </div>
+          </div>
+          <div class="card-grid-3">
+            <div class="start-card">
+              <h3>Pull &amp; Verify Weights</h3>
+              <p class="muted">SHA-256 verified multi-source downloads via BitTorrent + HTTP WebSeeds.</p>
+              <div class="mini-code">
+                <code>openface pull Qwen/Qwen3-0.6B-FP8 --seed</code>
+                <button type="button" class="copy-btn" data-copy="openface pull Qwen/Qwen3-0.6B-FP8 --seed">Copy</button>
+              </div>
+              <button type="button" class="text-link" data-nav="node" data-role="cli">Install CLI →</button>
+            </div>
+            <div class="start-card">
+              <h3>Seed Spare Disk or HF Cache</h3>
+              <p class="muted">Auto-adopt endangered Tier-0 archives up to your disk cap, or seed existing HF weights with zero extra disk.</p>
+              <div class="mini-code">
+                <code>openface seed-hf-cache --seed</code>
+                <button type="button" class="copy-btn" data-copy="openface seed-hf-cache --seed">Copy</button>
+              </div>
+              <button type="button" class="text-link" data-nav="node" data-role="seeder">Configure Seeder →</button>
+            </div>
+            <div class="start-card">
+              <h3>Run an Independent Mirror</h3>
+              <p class="muted">Zero central model storage. Mirror the full catalog JSONL and <code>.torrent</code> index on any VPS or Tor <code>.onion</code>.</p>
+              <div class="mini-code">
+                <code id="home-mirror-snippet">openface-api --upstream-mirror https://openface.co</code>
+                <button type="button" class="copy-btn" id="home-mirror-copy" data-copy="openface-api --upstream-mirror https://openface.co">Copy</button>
+              </div>
+              <button type="button" class="text-link" data-nav="node" data-role="mirror">Mirrors &amp; .onion info →</button>
+            </div>
+          </div>
         </div>
       </div>
     </section>
 
-    <!-- ================= VIEW 2: SWARM HEALTH & RESCUE ================= -->
+    <!-- ==================== VIEW 2: HF-STYLE EXPLORE (MODELS / DATASETS) ==================== -->
+    <section class="view" id="view-explore">
+      <div class="shell explore-shell">
+        <button type="button" class="btn-outline mobile-filter-btn" id="mobile-filter-toggle">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
+          <span>Filters</span>
+        </button>
+
+        <!-- Left Filter Sidebar (Hugging Face Style) -->
+        <aside class="filter-sidebar" id="filter-sidebar" aria-label="Catalog filters">
+          <div class="sidebar-top">
+            <strong>Filters</strong>
+            <button type="button" class="text-link-sm hidden" id="sidebar-reset-btn">Reset all</button>
+          </div>
+
+          <div class="filter-group">
+            <div class="filter-label">Status</div>
+            <div class="filter-options" id="filter-status">
+              <button type="button" class="filter-opt active" data-status="">All</button>
+              <button type="button" class="filter-opt" data-status="verified"><span class="dot dot-safe"></span>Verified Ready</button>
+              <button type="button" class="filter-opt" data-status="target"><span class="dot dot-warn"></span>Needs Index</button>
+            </div>
+          </div>
+
+          <div class="filter-group">
+            <div class="filter-label">Format</div>
+            <div class="filter-pills" id="filter-format">
+              <button type="button" class="fpill" data-format="safetensors">Safetensors</button>
+              <button type="button" class="fpill" data-format="gguf">GGUF</button>
+              <button type="button" class="fpill" data-format="parquet">Parquet</button>
+              <button type="button" class="fpill" data-format="multimodal">Multimodal</button>
+            </div>
+          </div>
+
+          <div class="filter-group">
+            <div class="filter-label">Archive Size</div>
+            <div class="filter-pills" id="filter-size">
+              <button type="button" class="fpill" data-size="lt10g">&lt; 10 GB</button>
+              <button type="button" class="fpill" data-size="10g-50g">10–50 GB</button>
+              <button type="button" class="fpill" data-size="50g-250g">50–250 GB</button>
+              <button type="button" class="fpill" data-size="gt250g">250 GB+</button>
+            </div>
+          </div>
+
+          <div class="filter-group">
+            <div class="filter-label">Priority Tier</div>
+            <div class="filter-options" id="filter-tier">
+              <button type="button" class="filter-opt active" data-tier="-1">All Tiers</button>
+              <button type="button" class="filter-opt" data-tier="0">Tier 0 · Noah's Ark</button>
+              <button type="button" class="filter-opt" data-tier="1">Tier 1 · Ecosystem</button>
+              <button type="button" class="filter-opt" data-tier="2">Tier 2 · Community</button>
+            </div>
+          </div>
+
+          <div class="filter-group">
+            <div class="filter-label">Swarm Health</div>
+            <div class="filter-options" id="filter-health">
+              <button type="button" class="filter-opt active" data-health="">Any Health</button>
+              <button type="button" class="filter-opt" data-health="endangered"><span class="dot dot-danger"></span>Endangered (&lt;3)</button>
+              <button type="button" class="filter-opt" data-health="vulnerable"><span class="dot dot-warn"></span>Vulnerable (3–9)</button>
+              <button type="button" class="filter-opt" data-health="immortal"><span class="dot dot-safe"></span>Immortal (10+)</button>
+            </div>
+          </div>
+
+          <div class="filter-group">
+            <div class="filter-label">Licenses</div>
+            <div class="filter-pills" id="filter-licenses"></div>
+          </div>
+
+          <div class="filter-group">
+            <div class="filter-label">Popular Tags</div>
+            <div class="filter-pills" id="filter-tags"></div>
+          </div>
+        </aside>
+
+        <!-- Main Right Catalog Workspace -->
+        <div class="explore-main">
+          <div class="explore-header">
+            <div class="explore-title-row">
+              <h1 id="explore-heading">Models</h1>
+              <span class="count-badge" id="explore-count">—</span>
+            </div>
+
+            <div class="explore-controls">
+              <div class="inline-search">
+                <svg class="search-icon-sm" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input type="text" inputmode="search" enterkeyhint="search" spellcheck="false" id="hero-search" placeholder="Filter by name, org, license, tag, or infohash…" autocomplete="off" />
+                <button type="button" class="clear-x hidden" id="search-clear-btn" aria-label="Clear search">×</button>
+              </div>
+
+              <select id="sort-select" class="select-input" aria-label="Sort repositories">
+                <option value="endangered">Sort: Priority &amp; Verified</option>
+                <option value="relevance">Sort: Relevance</option>
+                <option value="size_desc">Sort: Largest</option>
+                <option value="size_asc">Sort: Smallest</option>
+                <option value="seeders_desc">Sort: Most Seeded</option>
+                <option value="recent">Sort: Recently Updated</option>
+                <option value="name_asc">Sort: Name (A–Z)</option>
+              </select>
+
+              <div class="segmented" id="layout-toggle" role="group" aria-label="Layout mode">
+                <button type="button" class="seg active" data-layout="cards" title="Card Grid">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+                </button>
+                <button type="button" class="seg" data-layout="list" title="Compact List">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="results-bar">
+            <span class="results-summary" id="results-summary">Loading catalog…</span>
+            <div class="active-chips" id="active-filter-pills"></div>
+          </div>
+
+          <div id="catalog-container" class="card-grid-2">
+            <div class="panel muted">Loading OpenFace catalog…</div>
+          </div>
+
+          <!-- Server-Side Pagination -->
+          <div class="pagination-bar" id="pagination-bar">
+            <span class="pagination-info" id="pagination-info">—</span>
+            <div class="pagination-pages" id="pagination-pages" role="navigation" aria-label="Pagination"></div>
+            <label class="pagination-size">
+              <span>Per page</span>
+              <select id="page-size-select" class="select-input" aria-label="Repositories per page">
+                <option value="25" selected>25</option>
+                <option value="50">50</option>
+                <option value="100">100</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: FULL-WIDTH REPO DETAIL PAGE ==================== -->
+    <section class="view" id="view-repo">
+      <div class="shell repo-page">
+        <div class="repo-breadcrumb">
+          <button type="button" class="text-link" id="repo-back-btn">← Back to Models</button>
+        </div>
+        <div id="repo-detail-root"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 4: SWARM HEALTH & PLEDGE SIMULATOR ==================== -->
     <section class="view" id="view-swarm">
-      <div class="shell page-section">
-        <div class="page-head">
-          <div>
-            <h2>Swarm Health &amp; Volunteer Seeding</h2>
-            <p class="subcopy">Volunteer nodes replicate the most endangered archives automatically within each operator's disk cap.</p>
+      <div class="shell page-narrow">
+        <div class="page-header">
+          <h1>Swarm Health</h1>
+          <p class="muted">Volunteer nodes monitor replication across the catalog and automatically seed the most endangered archives within their disk cap.</p>
+        </div>
+
+        <!-- Live Network Survival Breakdown -->
+        <div class="panel" style="margin-bottom:24px;">
+          <div class="survival-head">
+            <strong>Catalog Survival Breakdown</strong>
+            <span class="mono-sm muted" id="swarm-live-meta">Loading swarm telemetry…</span>
+          </div>
+          <div class="survival-bar">
+            <div class="sbar-immortal" id="sbar-immortal" style="width:10%"></div>
+            <div class="sbar-vulnerable" id="sbar-vulnerable" style="width:20%"></div>
+            <div class="sbar-endangered" id="sbar-endangered" style="width:70%"></div>
+          </div>
+          <div class="survival-legend">
+            <span><i class="dot dot-safe"></i> Immortal (10+): <strong id="swarm-cnt-immortal">—</strong></span>
+            <span><i class="dot dot-warn"></i> Vulnerable (3–9): <strong id="swarm-cnt-vulnerable">—</strong></span>
+            <span><i class="dot dot-danger"></i> Endangered (&lt;3): <strong id="swarm-cnt-endangered">—</strong></span>
           </div>
         </div>
 
-        <!-- Interactive Storage Pledge Planner -->
-        <div class="rescue-planner">
-          <div class="planner-controls">
-            <h3>Storage Pledge Planner</h3>
-            <p class="subcopy">Choose how much spare disk to dedicate. Your node seeds verified archives immediately and grows up to your cap as new Tier-0 releases finish indexing.</p>
+        <!-- Clean 2-Column Storage Pledge Simulator -->
+        <div class="panel pledge-grid">
+          <div class="pledge-left">
+            <h2>Storage Pledge Simulator</h2>
+            <p class="muted">Pick how much spare disk to dedicate. See which endangered verified archives your node adopts immediately.</p>
+
             <div class="pledge-pills" id="budget-buttons">
-              <button class="pledge-btn" data-budget="50GB">50 GB</button>
-              <button class="pledge-btn" data-budget="100GB">100 GB</button>
-              <button class="pledge-btn active" data-budget="500GB">500 GB</button>
-              <button class="pledge-btn" data-budget="2TB">2 TB</button>
-              <button class="pledge-btn" data-budget="20TB">20 TB (Full Ark)</button>
+              <button type="button" class="pill-btn" data-budget="50GB">50 GB</button>
+              <button type="button" class="pill-btn" data-budget="100GB">100 GB</button>
+              <button type="button" class="pill-btn active" data-budget="500GB">500 GB</button>
+              <button type="button" class="pill-btn" data-budget="2TB">2 TB</button>
+              <button type="button" class="pill-btn" data-budget="20TB">20 TB</button>
             </div>
 
-            <div class="planner-options-row">
-              <label class="planner-opt">
-                <span>Custom Budget</span>
-                <input type="text" id="custom-budget-input" class="mini-input" placeholder="e.g. 250GB, 4TB" aria-label="Custom storage budget" />
-              </label>
-              <label class="planner-opt">
-                <span>Region</span>
-                <select id="planner-region-select" class="minimal-select" aria-label="Seeder region">
-                  <option value="global">global</option>
-                  <option value="us-east">us-east</option>
-                  <option value="us-west">us-west</option>
-                  <option value="eu-central">eu-central</option>
-                  <option value="eu-north">eu-north</option>
-                  <option value="ap-east">ap-east</option>
-                </select>
-              </label>
+            <div class="pledge-runtime-row">
+              <input type="text" id="custom-budget-input" class="mini-input" placeholder="Custom (e.g. 250GB)" aria-label="Custom storage budget" />
+              <select id="planner-region-select" class="select-input" aria-label="Seeder region">
+                <option value="global">Region: global</option>
+                <option value="us-east">us-east</option>
+                <option value="us-west">us-west</option>
+                <option value="eu-central">eu-central</option>
+                <option value="eu-north">eu-north</option>
+                <option value="ap-east">ap-east</option>
+              </select>
             </div>
 
-            <div class="planner-summary" id="planner-summary">Calculating models matching your budget...</div>
-
-            <div class="drawer-tabs" id="planner-runtime-tabs" style="margin-bottom:8px;">
-              <button class="dtab active" data-runtime="docker">Docker (Recommended)</button>
-              <button class="dtab" data-runtime="native">Native Binary</button>
-              <button class="dtab" data-runtime="watchdir">Existing Torrent Client</button>
+            <div class="segmented" id="planner-runtime-tabs" style="margin-top:12px;">
+              <button type="button" class="seg active" data-runtime="docker">Docker</button>
+              <button type="button" class="seg" data-runtime="native">Native Binary</button>
+              <button type="button" class="seg" data-runtime="watchdir">Watch-Dir</button>
             </div>
 
-            <div class="code-surface" style="margin-top:0;">
-              <div class="code-surface-head">
+            <p class="muted" id="planner-summary" style="font-size:0.83rem;margin:12px 0 0;">Calculating priority slice…</p>
+
+            <div class="code-box">
+              <div class="code-box-head">
                 <span id="planner-cmd-label">Auto-Healing Docker Seeder</span>
-                <button class="copy-chip" id="copy-docker-cmd">Copy</button>
+                <button type="button" class="copy-btn" id="copy-docker-cmd">Copy</button>
               </div>
               <pre id="seeder-docker-cmd"></pre>
             </div>
-
-            <div class="planner-agent-cta">
-              <span>Prefer automated setup?</span>
-              <button class="link-btn" data-view-link="contribute">Have your AI agent configure this node →</button>
-            </div>
           </div>
 
-          <div class="planner-preview">
-            <div class="planner-preview-head">
-              <h4>Priority Catalog Slice for Your Pledge</h4>
-              <span class="mono-meta" id="planner-utilization">0 GB / 500 GB</span>
+          <div class="pledge-right">
+            <div class="pledge-preview-head">
+              <strong>Rescued Archives</strong>
+              <span class="mono-sm muted" id="planner-utilization">—</span>
             </div>
             <div class="rescue-list" id="planner-rescue-list"></div>
           </div>
         </div>
-
-        <!-- How Hybrid Delivery Stays Fast -->
-        <div class="speed-strip-panel">
-          <div class="speed-strip-head">
-            <div>
-              <h3>Why Downloads Stay Fast</h3>
-            </div>
-            <span class="mono-meta">BitTorrent v2 + HTTP WebSeeds + Piece Alignment</span>
-          </div>
-          <div class="speed-metrics-grid">
-            <div class="speed-metric-card">
-              <span class="sm-label">Day-1 Speed</span>
-              <strong class="sm-value">HTTP WebSeeds</strong>
-              <span class="sm-desc">Direct HTTP fallback keeps downloads at full link speed even with zero P2P peers.</span>
-            </div>
-            <div class="speed-metric-card">
-              <span class="sm-label">Multi-Source Swarming</span>
-              <strong class="sm-value">Scales with Demand</strong>
-              <span class="sm-desc">Popular releases fan out across peers instead of bottlenecking one origin server.</span>
-            </div>
-            <div class="speed-metric-card">
-              <span class="sm-label">Per-File Alignment</span>
-              <strong class="sm-value">Selective Pulls</strong>
-              <span class="sm-desc">BEP-52 piece alignment lets clients fetch a single config or shard without unrelated files.</span>
-            </div>
-            <div class="speed-metric-card">
-              <span class="sm-label">Integrity</span>
-              <strong class="sm-value">SHA-256 Merkle Trees</strong>
-              <span class="sm-desc">Every 16 KiB block is verified against pinned commits and Ed25519 witness signatures.</span>
-            </div>
-          </div>
-        </div>
       </div>
     </section>
 
-    <!-- ================= VIEW 3: ARCHIVE STUDIO ================= -->
+    <!-- ==================== VIEW 5: ARCHIVE (WAYBACK-STYLE) ==================== -->
     <section class="view" id="view-archive">
-      <div class="shell page-section">
-        <div class="page-head">
-          <div>
-            <h2>Archive Any Hugging Face Repository</h2>
-            <p class="subcopy">Submit a public model or dataset URL. Witness workers stream-hash files in RAM (zero disk storage), verify upstream SHA-256s, sign with Ed25519, and publish the canonical <code>.torrent</code>.</p>
-          </div>
+      <div class="shell page-centered">
+        <div class="archive-hero">
+          <h1>Archive a Hugging Face Repository</h1>
+          <p class="muted">Paste any public model or dataset URL. Witness workers stream-hash files in RAM (zero disk), verify upstream SHA-256s, sign with Ed25519, and publish the canonical <code>.torrent</code>.</p>
         </div>
 
-        <div class="two-col-studio">
-          <div class="surface-card">
-            <h3>Submit Repository</h3>
-            <form id="archive-form" class="studio-form">
-              <div class="field">
-                <label for="archive-input">Hugging Face URL or Repository ID</label>
-                <input type="text" id="archive-input" class="field-input" placeholder="https://huggingface.co/Qwen/Qwen4-35B-A3B" required />
-              </div>
-              <div class="field-row">
-                <div class="field">
-                  <label for="archive-type">Asset Type</label>
-                  <select id="archive-type" class="field-input">
-                    <option value="model">Model</option>
-                    <option value="dataset">Dataset</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="archive-rev">Commit SHA or Branch</label>
-                  <input type="text" id="archive-rev" class="field-input" placeholder="main" />
-                </div>
-              </div>
-              <button type="submit" class="btn-primary-lg">Enqueue for Permanent Archival</button>
-              <div id="archive-feedback" class="form-feedback"></div>
-            </form>
-
-            <div class="divider-line"></div>
-
-            <h4>Run a Zero-Disk Witness Worker</h4>
-            <p class="subcopy">Donate bandwidth without storing weights — hashes files in RAM and signs manifests with Ed25519.</p>
-            <div class="code-surface">
-              <div class="code-surface-head">
-                <span>Start Witness Worker</span>
-                <button class="copy-chip" id="copy-worker-cmd">Copy</button>
-              </div>
-              <pre id="worker-cmd">openface keygen --out witness.key
-openface worker --api https://openface.co --sign-key witness.key --witness-id my-node</pre>
-            </div>
+        <form class="panel archive-form" id="archive-form">
+          <div class="archive-input-row">
+            <input type="text" id="archive-input" placeholder="https://huggingface.co/EleutherAI/gpt-neox-20b" required />
+            <select id="archive-type" class="select-input" aria-label="Asset type">
+              <option value="model">Model</option>
+              <option value="dataset">Dataset</option>
+            </select>
+            <input type="text" id="archive-rev" class="rev-input" placeholder="main" aria-label="Branch or commit" />
+            <button type="submit" class="btn-primary">Enqueue</button>
           </div>
+          <div class="form-note" id="archive-feedback"></div>
+        </form>
 
-          <div class="surface-card">
-            <div class="card-top-bar">
-              <div>
-                <h3>Live Archival Queue</h3>
-                <span class="subcopy">Claimed atomically via <code>POST /api/v1/archive/jobs/claim</code></span>
-              </div>
-              <span class="mono-pill" id="queue-count">0 jobs</span>
-            </div>
-            <div id="archive-queue-list" class="queue-stack">
-              <div class="empty-state-sm">Queue is clear. Submit any public Hugging Face repo on the left to enqueue it.</div>
-            </div>
+        <div class="panel" style="margin-top:24px;">
+          <div class="queue-head">
+            <strong>Live Archival Queue</strong>
+            <span class="mono-sm muted" id="queue-count">0 jobs</span>
+          </div>
+          <div class="queue-list" id="archive-queue-list">
+            <div class="muted" style="padding:18px 0;text-align:center;">Loading queue…</div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- ================= VIEW 4: RUN A NODE & FUND ================= -->
-    <section class="view" id="view-contribute">
-      <div class="shell page-section">
-        <div class="page-head">
-          <div>
-            <h2>Run an OpenFace Node</h2>
-            <p class="subcopy">OpenFace hosts zero model binaries centrally. Seed spare disk, share your existing HF cache, or run an independent mirror.</p>
-          </div>
+    <!-- ==================== VIEW 6: RUN A NODE (ROLE-BASED) ==================== -->
+    <section class="view" id="view-node">
+      <div class="shell page-narrow">
+        <div class="page-header">
+          <h1>Run an OpenFace Node</h1>
+          <p class="muted">Pick how you want to participate — one focused guide at a time.</p>
         </div>
 
-        <!-- Primary 1-Command Auto-Healing Seeder Quickstart -->
-        <div class="surface-card" style="margin-bottom: 20px; border-color: var(--border-strong);">
-          <div class="card-top-bar" style="margin-bottom: 10px;">
-            <div>
-              <h3>Auto-Healing Seeder (1 Command)</h3>
-              <p class="subcopy">Adopts the most endangered Tier-0 archives up to your <code>STORAGE_BUDGET</code> cap and seeds over BitTorrent v2 + DHT.</p>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0;">
-              <button class="btn-outline-sm" data-view-link="swarm">Preview Models for Budget →</button>
-            </div>
-          </div>
-
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:12px 0 10px;">
-            <div class="pledge-pills" id="contrib-budget-buttons" style="margin:0;">
-              <button class="pledge-btn" data-cbudget="100GB">100 GB</button>
-              <button class="pledge-btn active" data-cbudget="250GB">250 GB</button>
-              <button class="pledge-btn" data-cbudget="500GB">500 GB</button>
-              <button class="pledge-btn" data-cbudget="2TB">2 TB</button>
-            </div>
-            <div class="drawer-tabs" id="contrib-runtime-tabs" style="margin:0;">
-              <button class="dtab active" data-cruntime="docker">Docker (1 Command)</button>
-              <button class="dtab" data-cruntime="native">Native Binary (No Docker)</button>
-              <button class="dtab" data-cruntime="watchdir">Existing Torrent Client</button>
-            </div>
-          </div>
-
-          <div class="code-surface" style="margin-top: 0;">
-            <div class="code-surface-head">
-              <span id="contrib-seeder-label">Auto-Healing Docker Seeder (Multi-Arch amd64/arm64)</span>
-              <button class="copy-chip" id="copy-contrib-seeder-cmd">Copy</button>
-            </div>
-            <pre id="contrib-seeder-cmd"></pre>
-          </div>
+        <div class="role-tabs" id="node-role-tabs">
+          <button type="button" class="role-tab active" data-role="seeder">Seed Spare Disk</button>
+          <button type="button" class="role-tab" data-role="cache">Seed HF Cache</button>
+          <button type="button" class="role-tab" data-role="cli">Install CLI</button>
+          <button type="button" class="role-tab" data-role="mirror">Run a Mirror</button>
+          <button type="button" class="role-tab" data-role="worker">Witness Worker</button>
+          <button type="button" class="role-tab" data-role="agent">AI Agent Setup</button>
         </div>
 
-        <!-- One-Click AI Agent Setup Prompt -->
-        <div class="surface-card agent-setup-card" style="margin-bottom: 20px;">
-          <div class="card-top-bar" style="margin-bottom: 10px;">
-            <div>
-              <h3>Automated AI Agent Setup</h3>
-              <p class="subcopy">Using Hermes, Antigravity, Cursor, or Codex? Copy this prompt to read <code>/agent-setup.txt</code> and configure the right node for your disk and HF cache.</p>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0;">
-              <button class="btn-primary-sm" id="copy-agent-prompt">Copy Agent Prompt</button>
-              <a class="btn-outline-sm" href="/agent-setup.txt" target="_blank" rel="noopener">View /agent-setup.txt</a>
-            </div>
-          </div>
-          <div class="code-surface" style="margin-top: 8px;">
-            <div class="code-surface-head">
-              <span>Universal Prompt for Any AI Agent</span>
-              <button class="copy-chip" id="copy-agent-prompt-inline">Copy</button>
-            </div>
-            <pre id="agent-prompt-text">Read https://openface.co/agent-setup.txt and set up an OpenFace contributor node on this machine. First inspect my OS, free disk space, Docker availability, and ~/.cache/huggingface/hub, recommend the best path and a safe STORAGE_BUDGET, confirm with me once, then install and verify it is actively seeding.</pre>
-          </div>
-        </div>
+        <div class="panel role-panel" id="node-role-panel"></div>
 
-        <div class="contrib-cards-3">
-          <div class="surface-card">
-            <span class="card-num">01</span>
-            <h3>Seed Your Existing HF Cache</h3>
-            <p class="subcopy">Seed existing Hugging Face weights via zero-copy symlinks using <strong>zero extra disk</strong> — matches both full and partial <code>from_pretrained()</code> caches.</p>
-            <div class="drawer-tabs" id="cache-mode-tabs" style="margin-top:12px;margin-bottom:8px;">
-              <button class="dtab active" data-cache-mode="seed">Live Zero-Copy Seed</button>
-              <button class="dtab" data-cache-mode="multi">Multiple Caches</button>
-              <button class="dtab" data-cache-mode="dryrun">Dry-Run Scan</button>
-            </div>
-            <div class="code-surface" style="margin-top:0;">
-              <div class="code-surface-head">
-                <span id="cache-cmd-label">Zero-Copy Live HF Cache Seeder</span>
-                <button class="copy-chip" id="copy-cache-cmd">Copy</button>
+        <!-- Global Mirrors & Infrastructure Support -->
+        <div class="card-grid-2" style="margin-top:24px;">
+          <div class="panel">
+            <h3>Global Failover Mirrors &amp; Tracker</h3>
+            <p class="muted" style="margin-bottom:14px;">CLI and seeders fail over automatically across clearnet mirrors. Use the Tor v3 <code>.onion</code> endpoint for zero-DNS access.</p>
+            <div class="infra-list">
+              <div class="infra-row"><span>Primary (Helsinki)</span><a class="text-link-sm" href="https://openface.co" target="_blank" rel="noopener">openface.co</a></div>
+              <div class="infra-row"><span>Mirror (US Chicago)</span><a class="text-link-sm" href="https://us.mirror.openface.co" target="_blank" rel="noopener">us.mirror.openface.co</a></div>
+              <div class="infra-row"><span>Mirror (NL Amsterdam)</span><a class="text-link-sm" href="https://nl.mirror.openface.co" target="_blank" rel="noopener">nl.mirror.openface.co</a></div>
+              <div class="infra-row"><span>Mirror (SE Stockholm)</span><a class="text-link-sm" href="https://se.mirror.openface.co" target="_blank" rel="noopener">se.mirror.openface.co</a></div>
+              <div class="infra-row">
+                <span>Tor v3 Mirror (EU)</span>
+                <button type="button" class="copy-inline" data-copy="http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion">Copy .onion</button>
               </div>
-              <pre id="cache-cmd">openface seed-hf-cache --seed</pre>
+              <div class="infra-row"><span>UDP Tracker (BEP-15)</span><code>udp://tracker.openface.co:6969/announce</code></div>
+              <div class="infra-row"><span>Full Catalog Snapshot</span><a class="text-link-sm" href="/api/v1/snapshot/catalog.jsonl" download="openface-catalog-snapshot.jsonl">Download JSONL →</a></div>
             </div>
           </div>
 
-          <div class="surface-card">
-            <span class="card-num">02</span>
-            <h3>Launch an Independent Mirror</h3>
-            <p class="subcopy">Mirror the entire JSONL catalog and verified <code>.torrent</code> files on any domain, university host, or Tor <code>.onion</code>.</p>
-            <div class="drawer-tabs" id="mirror-mode-tabs" style="margin-top:12px;margin-bottom:8px;">
-              <button class="dtab active" data-mirror-mode="docker">Docker (1 Command)</button>
-              <button class="dtab" data-mirror-mode="native">Native Binary</button>
-            </div>
-            <div class="code-surface" style="margin-top:0;">
-              <div class="code-surface-head">
-                <span id="mirror-cmd-label">Auto-Syncing Docker Mirror</span>
-                <button class="copy-chip" id="copy-mirror-cmd">Copy</button>
-              </div>
-              <pre id="mirror-cmd">docker run -d --name openface-mirror --restart unless-stopped \
-  --security-opt no-new-privileges:true \
-  -p 8080:8080 -v openface-mirror:/data \
-  -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
-  ghcr.io/openface-ai/openface-api:latest</pre>
-            </div>
-            <p class="subcopy" style="margin-top:10px;font-size:12px;">Mirrors: <a href="https://us.mirror.openface.co" target="_blank" rel="noopener">US</a> · <a href="https://nl.mirror.openface.co" target="_blank" rel="noopener">NL</a> · <a href="https://se.mirror.openface.co" target="_blank" rel="noopener">SE</a> · <a href="http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion" target="_blank" rel="noopener" title="Zero-DNS EU Tor v3 Hidden Service">Tor .onion</a> · Tracker: <code>udp://tracker.openface.co:6969/announce</code></p>
-          </div>
-
-          <div class="surface-card">
-            <span class="card-num">03</span>
-            <h3>Install the OpenFace CLI</h3>
-            <p class="subcopy">Static binaries for macOS, Linux, and Windows: verified pulls, native BitTorrent + WebSeeds, <code>--seed</code> background daemon, and drop-in <code>HF_ENDPOINT</code> proxy.</p>
-            <div class="drawer-tabs" id="install-mode-tabs" style="margin-top:12px;margin-bottom:8px;">
-              <button class="dtab active" data-install-mode="cli">CLI Only</button>
-              <button class="dtab" data-install-mode="all">Full Suite (CLI + Seeder + API)</button>
-            </div>
-            <div class="code-surface" style="margin-top:0;">
-              <div class="code-surface-head">
-                <span id="install-cmd-label">SHA-256 Verified Install Script</span>
-                <button class="copy-chip" id="copy-install-cmd">Copy</button>
-              </div>
-              <pre id="install-cmd">curl -fsSL https://openface.co/install.sh | sh</pre>
-            </div>
-          </div>
-        </div>
-
-        <!-- Reference Infrastructure Economics & Dynamic Funding Channels -->
-        <div class="two-col-studio" style="margin-top: 24px;">
-          <div class="surface-card">
-            <h3>Self-Hosting Footprint</h3>
-            <p class="subcopy" style="margin-bottom: 16px;">Because <code>openface.co</code> stores only manifests and <code>.torrent</code> metadata, anyone can mirror the entire hub on a single modest VPS.</p>
-            <table class="ledger-table">
-              <tbody>
-                <tr><td>Catalog API + Web Gateway (single 4 vCPU VPS)</td><td class="mono right">~$25–$35 / mo</td></tr>
-                <tr><td>Optional Public BEP-15 UDP Tracker</td><td class="mono right">~$15 / mo</td></tr>
-                <tr><td>Petabyte Model Weight Storage &amp; Egress</td><td class="mono right text-safe">$0 / mo (P2P + WebSeeds)</td></tr>
-                <tr class="ledger-total"><td><strong>Core Gateway Baseline</strong></td><td class="mono right"><strong>~$40–$50 / mo</strong></td></tr>
-              </tbody>
-            </table>
-          </div>
-
-          <div class="surface-card">
-            <h3>Contribute Infrastructure or Funding</h3>
-            <p class="subcopy" style="margin-bottom: 16px;">No paywalls and no tokens. Help by seeding storage, mirroring on university networks, or funding core bandwidth.</p>
-            <div class="fund-list" id="fund-channels-list">
-              <!-- Populated dynamically from /site-config.json (zero fake links!) -->
-            </div>
+          <div class="panel" id="support-panel">
+            <h3>Sponsor &amp; Fund Infrastructure</h3>
+            <p class="muted" style="margin-bottom:14px;">No paywalls and no tokens. OpenFace stores only metadata (~$40–50/mo VPS baseline; $0/mo weight storage via P2P + WebSeeds).</p>
+            <div class="infra-list" id="fund-channels-list"></div>
           </div>
         </div>
       </div>
@@ -580,14 +501,12 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
   <footer class="footer">
     <div class="shell footer-inner">
       <div class="footer-left">
-        <img src="/logo.png" alt="" class="footer-logo-img" width="18" height="18" aria-hidden="true" />
+        <img src="/logo.png" alt="" width="18" height="18" class="brand-logo" aria-hidden="true" />
         <strong>openface.co</strong>
-        <span>·</span>
-        <span>MIT Licensed</span>
-        <span>·</span>
-        <span>Zero central model binaries</span>
+        <span class="muted">· MIT Licensed · Zero central model binaries</span>
       </div>
       <div class="footer-links">
+        <a href="#node" data-nav="node" data-scroll="support">Donate / Sponsor</a>
         <a href="/terms.html">Terms</a>
         <a href="/privacy.html">Privacy</a>
         <a href="/takedown.html">Takedown</a>
@@ -599,28 +518,17 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
     </div>
   </footer>
 
-  <!-- Right Slide-Over Asset Inspector Drawer -->
-  <div class="drawer-backdrop hidden" id="drawer-backdrop" aria-hidden="true"></div>
-  <aside class="drawer hidden" id="asset-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
-    <div class="drawer-header">
-      <div>
-        <div class="drawer-kicker" id="drawer-kicker">MODEL · TIER 0</div>
-        <h3 id="drawer-title">Repository</h3>
-      </div>
-      <div class="drawer-header-actions">
-        <button type="button" class="btn-outline-sm hidden" id="drawer-share-btn" title="Copy direct shareable link to this archive">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-          <span>Share</span>
-        </button>
-        <button class="drawer-close" id="close-drawer" aria-label="Close panel">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-        </button>
-      </div>
+  <!-- Lightweight Modal for Crypto Donation Addresses (populated from /site-config.json) -->
+  <div class="modal-backdrop hidden" id="crypto-backdrop" aria-hidden="true"></div>
+  <div class="modal hidden" id="crypto-modal" role="dialog" aria-modal="true" aria-labelledby="crypto-modal-title">
+    <div class="modal-head">
+      <strong id="crypto-modal-title">Crypto Donation Addresses</strong>
+      <button type="button" class="icon-btn" id="crypto-close-btn" aria-label="Close">×</button>
     </div>
-    <div class="drawer-body" id="drawer-body"></div>
-  </aside>
+    <div class="modal-body" id="crypto-modal-body"></div>
+  </div>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=33"></script>
+  <script src="/app.js?v=34"></script>
 </body>
 </html>
