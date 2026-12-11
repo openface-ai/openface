@@ -241,3 +241,68 @@ func TestTrackerScrapePreservedAcrossHeartbeatsAndDecays(t *testing.T) {
 			entry.SeederCount, entry.TrackerSeeders, entry.TrackerLeechers)
 	}
 }
+
+func TestStoreCompactJSONAndDebouncedFlush(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Flush() }()
+
+	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "model.safetensors"), []byte("compact-persistence-test"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	packRes, err := torrentpack.PackDirectory(srcDir, torrentpack.PackOptions{Name: "org--compact@r1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "org/compact",
+		RepoType:       "model",
+		Revision:       "r1",
+		License:        "Apache-2.0",
+		Tier:           0,
+		TotalSizeBytes: packRes.TotalBytes,
+		PieceLength:    packRes.PieceLength,
+		InfoHashV1:     packRes.InfoHashV1,
+		InfoHashV2:     packRes.InfoHashV2,
+		MagnetURI:      packRes.MagnetURI,
+		Files:          []manifest.FileEntry{{Path: "model.safetensors", SizeBytes: packRes.TotalBytes}},
+	}
+	if _, err := store.UpsertManifest(m, packRes.TorrentBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify compact JSON (no multi-line pretty-print indentation bloat).
+	raw, err := os.ReadFile(filepath.Join(dir, "catalog.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "\n  ") {
+		t.Fatalf("expected compact JSON catalog.json without pretty indentation")
+	}
+
+	// Telemetry updates debounce instead of synchronously blocking on disk; Flush() persists them cleanly.
+	store.RecordHeartbeatFromSource("node-fast", "eu-north", "198.51.100.5", []string{packRes.InfoHashV2}, nil)
+	store.UpdateTrackerScrapeBatch(map[string]TrackerCounts{
+		packRes.InfoHashV1: {Seeders: 5, Leechers: 9},
+	})
+	if err := store.Flush(); err != nil {
+		t.Fatalf("Flush failed: %v", err)
+	}
+
+	reloaded, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("reload NewStore failed: %v", err)
+	}
+	e, ok := reloaded.Get("model", "org/compact")
+	if !ok || e.SeederCount != 5 || e.TrackerSeeders != 5 || e.TrackerLeechers != 9 {
+		t.Fatalf("reloaded entry did not preserve flushed telemetry: ok=%v entry=%+v", ok, e)
+	}
+	if st := reloaded.Stats(); st.ActiveSeedNodes != 1 || st.MaxSwarmSeeders != 5 || st.ActiveSwarmLeechers != 9 {
+		t.Fatalf("reloaded stats mismatch: %+v", st)
+	}
+}

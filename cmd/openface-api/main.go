@@ -58,6 +58,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to open catalog store: %v", err)
 	}
+	defer func() {
+		if err := store.Flush(); err != nil {
+			log.Printf("[openface-api] flush warning on shutdown: %v", err)
+		}
+	}()
 	if *seedFile != "" {
 		if n, err := store.SeedFromFile(*seedFile); err != nil {
 			log.Printf("[openface-api] seed notice (%s): %v", *seedFile, err)
@@ -161,6 +166,9 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		fmt.Fprintf(w, "openface_vulnerable_repos %d\n", st.VulnerableCount)
 		fmt.Fprintf(w, "openface_immortal_repos %d\n", st.ImmortalCount)
 		fmt.Fprintf(w, "openface_active_seed_nodes %d\n", st.ActiveSeedNodes)
+		fmt.Fprintf(w, "openface_max_swarm_seeders %d\n", st.MaxSwarmSeeders)
+		fmt.Fprintf(w, "openface_active_swarm_seeders %d\n", st.ActiveSwarmSeeders)
+		fmt.Fprintf(w, "openface_active_swarm_leechers %d\n", st.ActiveSwarmLeechers)
 		fmt.Fprintf(w, "openface_queued_jobs %d\n", st.QueuedJobs)
 		fmt.Fprintf(w, "openface_tier0_coverage_pct %d\n", st.Tier0CoveragePct)
 	})
