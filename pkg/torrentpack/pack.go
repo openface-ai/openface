@@ -22,6 +22,7 @@ import (
 
 // DefaultTrackers provides resilient, public open trackers paired with Mainline DHT/PEX.
 var DefaultTrackers = []string{
+	"udp://tracker.openface.co:6969/announce",
 	"udp://tracker.opentrackr.org:1337/announce",
 	"udp://open.stealth.si:80/announce",
 	"udp://tracker.torrent.eu.org:451/announce",
