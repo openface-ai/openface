@@ -109,6 +109,10 @@ type QueryFilters struct {
 	Tier         int    // -1 = all
 	License      string
 	Tag          string // case-insensitive tag filter
+	Org          string // case-insensitive organization/author prefix filter (e.g. "Qwen")
+	Format       string // "", "gguf", "safetensors", "parquet", "multimodal"
+	MinBytes     int64  // optional inclusive lower bound on TotalSizeBytes
+	MaxBytes     int64  // optional inclusive upper bound on TotalSizeBytes
 	VerifiedOnly bool   // if true, return only entries with a verified .torrent blob
 	SortBy       string // "endangered", "relevance", "size_desc", "size_asc", "seeders_desc", "recent", "name_asc"
 	Limit        int
@@ -676,6 +680,8 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 	tokens := tokenizeSearchQuery(f.Query)
 	lic := strings.ToLower(strings.TrimSpace(f.License))
 	tag := strings.ToLower(strings.TrimSpace(f.Tag))
+	org := strings.ToLower(strings.TrimSpace(f.Org))
+	format := strings.ToLower(strings.TrimSpace(f.Format))
 	status := strings.ToLower(strings.TrimSpace(f.Status))
 	if f.VerifiedOnly {
 		status = "verified"
@@ -727,6 +733,18 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 			continue
 		}
 		if tag != "" && !entryHasTag(e, tag) {
+			continue
+		}
+		if org != "" && !strings.EqualFold(repoOrgPrefix(e.Manifest.RepoID), org) {
+			continue
+		}
+		if format != "" && !entryMatchesFormat(e, format) {
+			continue
+		}
+		if f.MinBytes > 0 && e.Manifest.TotalSizeBytes < f.MinBytes {
+			continue
+		}
+		if f.MaxBytes > 0 && e.Manifest.TotalSizeBytes > f.MaxBytes {
 			continue
 		}
 		score := 0
@@ -907,6 +925,64 @@ func entryHasTag(e *Entry, wantLower string) bool {
 		}
 	}
 	return false
+}
+
+func repoOrgPrefix(repoID string) string {
+	trimmed := strings.Trim(strings.TrimSpace(repoID), "/")
+	if slash := strings.IndexByte(trimmed, '/'); slash > 0 {
+		return trimmed[:slash]
+	}
+	return ""
+}
+
+func entryMatchesFormat(e *Entry, format string) bool {
+	repoLower := strings.ToLower(e.Manifest.RepoID)
+	summaryLower := strings.ToLower(e.Manifest.Summary)
+	switch format {
+	case "gguf":
+		if strings.Contains(repoLower, "gguf") || entryHasTag(e, "gguf") {
+			return true
+		}
+		for _, f := range e.Manifest.Files {
+			if strings.HasSuffix(strings.ToLower(f.Path), ".gguf") {
+				return true
+			}
+		}
+		return false
+	case "safetensors":
+		if entryHasTag(e, "safetensors") {
+			return true
+		}
+		for _, f := range e.Manifest.Files {
+			if strings.HasSuffix(strings.ToLower(f.Path), ".safetensors") {
+				return true
+			}
+		}
+		return false
+	case "parquet":
+		for _, f := range e.Manifest.Files {
+			p := strings.ToLower(f.Path)
+			if strings.HasSuffix(p, ".parquet") || strings.HasSuffix(p, ".arrow") {
+				return true
+			}
+		}
+		return strings.EqualFold(e.Manifest.RepoType, "dataset") && entryHasTag(e, "parquet")
+	case "multimodal":
+		keywords := []string{"multimodal", "vision", "image-to-text", "text-to-image", "text-to-video", "image-to-video", "audio", "speech", "automatic-speech-recognition", "text-to-speech", "diffusion", "ocr", "vlm", "video"}
+		for _, kw := range keywords {
+			if entryHasTag(e, kw) {
+				return true
+			}
+		}
+		for _, kw := range []string{"-vl-", "vl-", "vision", "flux", "wan2", "whisper", "kokoro", "chatterbox", "sam2", "stable-diffusion", "ocr", "qwen-image", "molmo"} {
+			if strings.Contains(repoLower, kw) || strings.Contains(summaryLower, kw) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
 }
 
 func scoreSearchTokens(e *Entry, tokens []string) (int, bool) {

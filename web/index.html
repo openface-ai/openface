@@ -31,7 +31,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="/theme-init.js"></script>
-  <link rel="stylesheet" href="/styles.css?v=29" />
+  <link rel="stylesheet" href="/styles.css?v=31" />
 </head>
 <body>
   <!-- App Top Navigation -->
@@ -157,7 +157,10 @@
             <kbd class="search-kbd" id="search-kbd">/</kbd>
           </div>
           <div class="catalog-results-meta">
-            <span id="results-summary" class="results-summary">Loading catalog...</span>
+            <div class="results-meta-left">
+              <span id="results-summary" class="results-summary">Loading catalog...</span>
+              <div id="active-filter-pills" class="active-filter-pills"></div>
+            </div>
             <button type="button" id="reset-filters-btn" class="link-btn hidden">Reset filters</button>
           </div>
         </div>
@@ -181,6 +184,22 @@
           </div>
 
           <div class="toolbar-right">
+            <select id="size-select" class="minimal-select" aria-label="Filter archive size">
+              <option value="">All Sizes</option>
+              <option value="lt10g">&lt; 10 GB</option>
+              <option value="10g-50g">10 – 50 GB</option>
+              <option value="50g-250g">50 – 250 GB</option>
+              <option value="gt250g">250 GB+</option>
+            </select>
+
+            <select id="format-select" class="minimal-select" aria-label="Filter archive format">
+              <option value="">All Formats</option>
+              <option value="gguf">GGUF Quants</option>
+              <option value="safetensors">Safetensors</option>
+              <option value="parquet">Parquet / Datasets</option>
+              <option value="multimodal">Multimodal / Vision / Audio</option>
+            </select>
+
             <select id="tier-select" class="minimal-select" aria-label="Filter tier">
               <option value="-1">All Tiers</option>
               <option value="0">Tier 0 · Noah's Ark</option>
@@ -600,14 +619,20 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
         <div class="drawer-kicker" id="drawer-kicker">MODEL · TIER 0</div>
         <h3 id="drawer-title">Repository</h3>
       </div>
-      <button class="drawer-close" id="close-drawer" aria-label="Close panel">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-      </button>
+      <div class="drawer-header-actions">
+        <button type="button" class="btn-outline-sm hidden" id="drawer-share-btn" title="Copy direct shareable link to this archive">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          <span>Share</span>
+        </button>
+        <button class="drawer-close" id="close-drawer" aria-label="Close panel">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
     </div>
     <div class="drawer-body" id="drawer-body"></div>
   </aside>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=29"></script>
+  <script src="/app.js?v=30"></script>
 </body>
 </html>

@@ -7,6 +7,12 @@ const state = {
   license: "",
   health: "",
   tag: "",
+  org: "",
+  format: "",
+  size: "",
+  openRepo: "",
+  openSubset: "",
+  drawerPullSeed: true,
   sort: "endangered",
   userPickedSort: false,
   page: 1,
@@ -169,6 +175,13 @@ function readExploreStateFromURL() {
   const hl = (params.get("health") || "").toLowerCase();
   state.health = hl === "endangered" || hl === "vulnerable" || hl === "immortal" ? hl : "";
   state.tag = (params.get("tag") || "").trim().toLowerCase();
+  state.org = (params.get("org") || "").trim();
+  const fm = (params.get("format") || "").toLowerCase();
+  state.format = ["gguf", "safetensors", "parquet", "multimodal"].includes(fm) ? fm : "";
+  const sz = (params.get("size") || "").toLowerCase();
+  state.size = ["lt10g", "10g-50g", "50g-250g", "gt250g"].includes(sz) ? sz : "";
+  state.openRepo = (params.get("repo") || "").trim();
+  state.openSubset = (params.get("subset") || "").trim();
   const so = (params.get("sort") || "").toLowerCase();
   const validSorts = new Set(["endangered", "relevance", "size_desc", "size_asc", "seeders_desc", "recent", "name_asc"]);
   if (validSorts.has(so)) {
@@ -194,6 +207,13 @@ function writeExploreStateToURL() {
   if (state.license) params.set("license", state.license);
   if (state.health) params.set("health", state.health);
   if (state.tag) params.set("tag", state.tag);
+  if (state.org) params.set("org", state.org);
+  if (state.format) params.set("format", state.format);
+  if (state.size) params.set("size", state.size);
+  if (state.openRepo) {
+    params.set("repo", state.openRepo);
+    if (state.openSubset) params.set("subset", state.openSubset);
+  }
   if (state.userPickedSort && state.sort !== "endangered") params.set("sort", state.sort);
   if (state.page > 1) params.set("page", String(state.page));
   if (state.limit !== 25) params.set("limit", String(state.limit));
@@ -212,6 +232,8 @@ function syncExploreControlsUI() {
   if ($("#tier-select")) $("#tier-select").value = state.tier;
   if ($("#license-select")) $("#license-select").value = state.license;
   if ($("#health-select")) $("#health-select").value = state.health;
+  if ($("#size-select")) $("#size-select").value = state.size;
+  if ($("#format-select")) $("#format-select").value = state.format;
   if ($("#sort-select")) $("#sort-select").value = state.sort;
   if ($("#page-size-select")) $("#page-size-select").value = String(state.limit);
 }
@@ -224,7 +246,10 @@ function hasActiveFilters() {
     state.tier !== "-1" ||
     state.license ||
     state.health ||
-    state.tag
+    state.tag ||
+    state.org ||
+    state.format ||
+    state.size
   );
 }
 
@@ -236,6 +261,9 @@ function resetExploreFilters() {
   state.license = "";
   state.health = "";
   state.tag = "";
+  state.org = "";
+  state.format = "";
+  state.size = "";
   state.sort = "endangered";
   state.userPickedSort = false;
   state.page = 1;
@@ -428,6 +456,9 @@ async function fetchRepos(scrollToTop = false) {
   if (state.license) params.set("license", state.license);
   if (state.health) params.set("health", state.health);
   if (state.tag) params.set("tag", state.tag);
+  if (state.org) params.set("org", state.org);
+  if (state.format) params.set("format", state.format);
+  if (state.size) params.set("size", state.size);
   if (state.sort) params.set("sort", state.sort);
   params.set("page", String(state.page));
   params.set("limit", String(state.limit));
@@ -494,12 +525,42 @@ function renderFacets() {
   }
 }
 
+const SIZE_LABELS = {
+  "lt10g": "< 10 GB",
+  "10g-50g": "10–50 GB",
+  "50g-250g": "50–250 GB",
+  "gt250g": "250 GB+",
+};
+
+const FORMAT_LABELS = {
+  "gguf": "GGUF",
+  "safetensors": "Safetensors",
+  "parquet": "Parquet",
+  "multimodal": "Multimodal",
+};
+
+function renderActiveFilterPills() {
+  const box = $("#active-filter-pills");
+  if (!box) return;
+  const pills = [];
+  if (state.org) pills.push({ key: "org", label: `org: ${state.org}` });
+  if (state.size) pills.push({ key: "size", label: `size: ${SIZE_LABELS[state.size] || state.size}` });
+  if (state.format) pills.push({ key: "format", label: `format: ${FORMAT_LABELS[state.format] || state.format}` });
+  if (state.tag) pills.push({ key: "tag", label: `tag: ${state.tag}` });
+  if (state.license) pills.push({ key: "license", label: `license: ${state.license}` });
+  if (state.health) pills.push({ key: "health", label: `health: ${state.health}` });
+  box.innerHTML = pills.map((p) =>
+    `<button type="button" class="filter-pill" data-clear-filter="${escapeHTML(p.key)}" title="Remove ${escapeHTML(p.label)} filter">${escapeHTML(p.label)} <span class="filter-pill-x">×</span></button>`
+  ).join("");
+}
+
 function renderResultsMeta() {
   const summaryEl = $("#results-summary");
   const resetBtn = $("#reset-filters-btn");
   const active = hasActiveFilters();
   resetBtn?.classList.toggle("hidden", !active);
   $("#search-clear-btn")?.classList.toggle("hidden", !state.q);
+  renderActiveFilterPills();
 
   if (!summaryEl) return;
   if (state.total === 0) {
@@ -513,7 +574,6 @@ function renderResultsMeta() {
   const noun = state.total === 1 ? "repository" : "repositories";
   let text = `Showing ${start}–${end} of ${state.total} ${noun}`;
   if (state.q) text += ` matching "${state.q}"`;
-  if (state.tag) text += ` · tag: ${state.tag}`;
   summaryEl.textContent = text;
 }
 
@@ -635,14 +695,35 @@ function buildCLIIndexCommand(m, origin) {
   return `${tokenPrefix}openface index-hf --type ${m.repo_type} --repo ${m.repo_id} --tier ${m.tier}${chunkFlag} --publish ${origin}`;
 }
 
+function buildPullCommand(m, origin, withSeed = true) {
+  const typeFlag = m.repo_type && m.repo_type !== "model" ? `--type ${m.repo_type} ` : "";
+  const subFlag = m.subset ? ` --subset ${m.subset}` : "";
+  const seedFlag = withSeed ? " --seed" : "";
+  const catFlag = origin && origin !== "https://openface.co" ? ` --catalog ${origin}` : "";
+  return `openface pull ${typeFlag}${m.repo_id}${subFlag}${seedFlag}${catFlag}`;
+}
+
+function renderRepoNameHTML(repoID) {
+  const s = String(repoID || "");
+  const idx = s.indexOf("/");
+  if (idx <= 0 || idx === s.length - 1) {
+    return `<span class="repo-name">${escapeHTML(s)}</span>`;
+  }
+  const org = s.slice(0, idx);
+  const name = s.slice(idx + 1);
+  return `<span class="repo-name"><button type="button" class="repo-org-btn" data-org="${escapeHTML(org)}" title="Filter all repositories by ${escapeHTML(org)}">${escapeHTML(org)}</button><span class="repo-slash">/</span>${escapeHTML(name)}</span>`;
+}
+
 function renderRowActions(entry, idx) {
+  const m = entry.manifest;
   if (entry.has_torrent_blob) {
+    const tHref = `/api/v1/torrents/${encodeURIComponent(m.infohash_v2)}.torrent`;
     return `
+      <a class="row-act-btn" href="${tHref}" download data-stop-open="1" title="Download canonical .torrent file">.torrent</a>
       <button class="row-act-btn" data-action="magnet" data-idx="${idx}">Magnet</button>
-      <button class="row-act-btn" data-action="pull" data-idx="${idx}">Pull</button>
+      <button class="row-act-btn" data-action="pull" data-idx="${idx}" title="Copy openface pull --seed command">Pull</button>
     `;
   }
-  const m = entry.manifest;
   if (isHFGated(m)) {
     return `<button class="row-act-btn" data-action="cli-index" data-idx="${idx}">HF-Gated · CLI</button>`;
   }
@@ -675,7 +756,7 @@ function renderCatalog() {
       return `
         <article class="repo-card" data-open-idx="${idx}">
           <div class="repo-row-title">
-            <span class="repo-name">${escapeHTML(m.repo_id)}</span>
+            ${renderRepoNameHTML(m.repo_id)}
             ${renderSubsetChip(m)}
           </div>
           <p class="repo-card-desc">${escapeHTML(m.summary || "Open-source AI repository tracked in OpenFace.")}</p>
@@ -707,7 +788,7 @@ function renderCatalog() {
       <div class="repo-row" data-open-idx="${idx}">
         <div class="repo-row-main">
           <div class="repo-row-title">
-            <span class="repo-name">${escapeHTML(m.repo_id)}</span>
+            ${renderRepoNameHTML(m.repo_id)}
             ${renderSubsetChip(m)}
             <span class="tag-chip">${escapeHTML(m.repo_type)}</span>
             ${tierChip}
@@ -771,10 +852,87 @@ function renderSliceCoveragePanel(entry) {
   `;
 }
 
+function buildFileDownloadURL(m, filePath) {
+  const cleanPath = String(filePath || "").replace(/^\/+/, "");
+  if (!cleanPath || cleanPath.includes("..")) return "";
+  const encodedPath = cleanPath.split("/").map((seg) => encodeURIComponent(seg)).join("/");
+  const rev = encodeURIComponent(m.revision || "main");
+  const typePrefix = m.repo_type === "dataset" ? "datasets/" : "";
+  return `https://huggingface.co/${typePrefix}${m.repo_id}/resolve/${rev}/${encodedPath}`;
+}
+
+function renderFileBrowserRows(m, files, query, showAll) {
+  const q = String(query || "").trim().toLowerCase();
+  const matched = q
+    ? files.filter((f) => String(f.path || "").toLowerCase().includes(q) || String(f.sha256 || "").toLowerCase().includes(q))
+    : files;
+  const limit = showAll ? matched.length : 50;
+  const slice = matched.slice(0, limit);
+
+  if (!slice.length) {
+    return {
+      countText: `0 / ${files.length} files`,
+      html: `<div class="empty-state-sm">No files match "${escapeHTML(query)}".</div>`,
+      hasMore: false,
+      remaining: 0,
+    };
+  }
+
+  const html = slice.map((f) => {
+    const dlURL = buildFileDownloadURL(m, f.path);
+    const sha = String(f.sha256 || "");
+    const shaSub = sha ? `<span class="file-sha-sub">sha256:${escapeHTML(sha.slice(0, 16))}…</span>` : "";
+    const shaBtn = sha
+      ? `<button type="button" class="file-mini-btn" data-copy-sha="${escapeHTML(sha)}" title="Copy full SHA-256 digest">SHA</button>`
+      : "";
+    const dlBtn = dlURL
+      ? `<a class="file-mini-btn" href="${escapeHTML(dlURL)}" target="_blank" rel="noopener" title="Direct file download (WebSeed / upstream)">DL</a>`
+      : "";
+    return `
+      <div class="file-row">
+        <div class="file-path-cell">
+          <span class="file-path-name" title="${escapeHTML(f.path)}">${escapeHTML(f.path)}</span>
+          ${shaSub}
+        </div>
+        <div class="file-row-right">
+          <span class="file-size-lbl">${formatBytes(f.size_bytes)}</span>
+          ${shaBtn}
+          ${dlBtn}
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  return {
+    countText: q ? `${matched.length} / ${files.length} files` : `${files.length} ${files.length === 1 ? "file" : "files"}`,
+    html,
+    hasMore: matched.length > limit,
+    remaining: matched.length - limit,
+  };
+}
+
+function buildShareURLForEntry(entry) {
+  const m = entry.manifest;
+  const params = new URLSearchParams();
+  params.set("repo", `${m.repo_type || "model"}/${m.repo_id}`);
+  if (m.subset) params.set("subset", m.subset);
+  return `${window.location.origin}${window.location.pathname}?${params.toString()}`;
+}
+
 /* ================= SLIDE-OVER ASSET INSPECTOR DRAWER ================= */
-function openAssetDrawer(entry) {
+function openAssetDrawer(entry, syncURL = true) {
   const m = entry.manifest;
   const origin = window.location.origin;
+
+  state.openRepo = `${m.repo_type || "model"}/${m.repo_id}`;
+  state.openSubset = m.subset || "";
+  if (syncURL) writeExploreStateToURL();
+
+  const shareBtn = $("#drawer-share-btn");
+  if (shareBtn) {
+    shareBtn.classList.remove("hidden");
+    shareBtn.onclick = () => copyText(buildShareURLForEntry(entry), `Copied direct link to ${m.repo_id}`);
+  }
 
   const subsetSuffix = m.subset ? ` · SUBSET ${m.subset}` : "";
   $("#drawer-kicker").textContent = entry.has_torrent_blob
@@ -782,22 +940,24 @@ function openAssetDrawer(entry) {
     : `ARK TARGET (${m.repo_type.toUpperCase()}) · TIER ${m.tier} · AWAITING FIRST INDEX`;
   $("#drawer-title").textContent = m.subset ? `${m.repo_id} [${m.subset}]` : m.repo_id;
 
-  const subsetFlag = m.subset ? ` --subset ${m.subset}` : "";
-  const pullCmd = `openface pull --type ${m.repo_type} --repo ${m.repo_id}${subsetFlag} --catalog ${origin}`;
+  const pullCmd = buildPullCommand(m, origin, state.drawerPullSeed);
   const hfCmd = `# 1. Start local P2P + WebSeed proxy on your machine\nopenface serve --addr localhost:8081 --catalog ${origin}\n# 2. Point transformers / vllm / diffusers at your local proxy\nexport HF_ENDPOINT=http://localhost:8081`;
   const isMultiTB = isOversizedForPublicWorker(m);
   const gated = isHFGated(m);
   const indexCmd = buildCLIIndexCommand(m, origin);
+  const files = Array.isArray(m.files) ? m.files : [];
 
   let mainPanel = "";
   if (entry.has_torrent_blob) {
     const subsetRow = m.subset
       ? `<tr><td>Archive Subset</td><td class="mono right">${escapeHTML(m.subset)}${m.part_total > 1 ? ` (part ${m.part_index}/${m.part_total})` : ""}</td></tr>`
       : "";
+    const initFiles = renderFileBrowserRows(m, files, "", false);
     mainPanel = `
       <div>
         <div class="drawer-tabs" id="drawer-cmd-tabs">
           <button class="dtab active" data-dtab="pull">CLI Pull</button>
+          <button class="dtab" data-dtab="files">Files (${files.length})</button>
           <button class="dtab" data-dtab="hf">HF_ENDPOINT</button>
           <button class="dtab" data-dtab="bt">BitTorrent / .torrent</button>
         </div>
@@ -805,9 +965,24 @@ function openAssetDrawer(entry) {
         <div id="dpanel-pull" class="code-surface">
           <div class="code-surface-head">
             <span>Verified Multi-Source Download</span>
-            <button class="copy-chip" data-copy="${escapeHTML(pullCmd)}">Copy</button>
+            <div class="code-head-actions">
+              <label class="pull-seed-toggle" title="Register pulled weights for zero-copy background seeding">
+                <input type="checkbox" id="drawer-pull-seed-toggle" ${state.drawerPullSeed ? "checked" : ""} />
+                <span>Auto-seed (<code>--seed</code>)</span>
+              </label>
+              <button class="copy-chip" id="drawer-pull-copy" data-copy="${escapeHTML(pullCmd)}">Copy</button>
+            </div>
           </div>
-          <pre>${escapeHTML(pullCmd)}</pre>
+          <pre id="drawer-pull-pre">${escapeHTML(pullCmd)}</pre>
+        </div>
+
+        <div id="dpanel-files" class="file-browser-wrap hidden">
+          <div class="file-browser-head">
+            <input type="search" id="drawer-file-search" class="file-search-input" placeholder="Filter files (.safetensors, Q4_K_M, .parquet)..." autocomplete="off" />
+            <span class="file-browser-count" id="drawer-file-count">${escapeHTML(initFiles.countText)}</span>
+          </div>
+          <div class="file-list" id="drawer-file-list">${initFiles.html}</div>
+          <button type="button" class="file-show-more${initFiles.hasMore ? "" : " hidden"}" id="drawer-file-more">Show all ${files.length} files (${initFiles.remaining} more)</button>
         </div>
 
         <div id="dpanel-hf" class="code-surface hidden">
@@ -841,7 +1016,7 @@ function openAssetDrawer(entry) {
             <tr><td>Pinned Commit</td><td class="mono right">${escapeHTML(m.revision.slice(0, 16))}…</td></tr>
             <tr><td>BEP-52 InfoHash v2</td><td class="mono right" title="${escapeHTML(m.infohash_v2)}">${escapeHTML(m.infohash_v2.slice(0, 22))}…</td></tr>
             <tr><td>Hybrid InfoHash v1</td><td class="mono right">${escapeHTML(m.infohash_v1.slice(0, 22))}…</td></tr>
-            <tr><td>Indexed Files</td><td class="mono right">${m.files?.length || 0} files (${formatBytes(m.piece_length)} pieces)</td></tr>
+            <tr><td>Indexed Files</td><td class="mono right">${files.length} files (${formatBytes(m.piece_length)} pieces)</td></tr>
             <tr><td>Ed25519 Witnesses</td><td class="mono right">${entry.verified_witnesses} verified</td></tr>
           </tbody>
         </table>
@@ -914,11 +1089,52 @@ function openAssetDrawer(entry) {
       if (!btn) return;
       $$("#drawer-cmd-tabs .dtab").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
-      ["pull", "hf", "bt"].forEach((k) => {
-        $(`#dpanel-${k}`).classList.toggle("hidden", k !== btn.dataset.dtab);
+      ["pull", "files", "hf", "bt"].forEach((k) => {
+        $(`#dpanel-${k}`)?.classList.toggle("hidden", k !== btn.dataset.dtab);
       });
     });
   }
+
+  const seedToggle = $("#drawer-pull-seed-toggle");
+  if (seedToggle) {
+    seedToggle.addEventListener("change", () => {
+      state.drawerPullSeed = seedToggle.checked;
+      const nextCmd = buildPullCommand(m, origin, state.drawerPullSeed);
+      const pre = $("#drawer-pull-pre");
+      const copyBtn = $("#drawer-pull-copy");
+      if (pre) pre.textContent = nextCmd;
+      if (copyBtn) copyBtn.dataset.copy = nextCmd;
+    });
+  }
+
+  let fileShowAll = false;
+  const rerenderFiles = () => {
+    const q = $("#drawer-file-search")?.value || "";
+    const out = renderFileBrowserRows(m, files, q, fileShowAll);
+    const listEl = $("#drawer-file-list");
+    const cntEl = $("#drawer-file-count");
+    const moreBtn = $("#drawer-file-more");
+    if (listEl) listEl.innerHTML = out.html;
+    if (cntEl) cntEl.textContent = out.countText;
+    if (moreBtn) {
+      moreBtn.classList.toggle("hidden", !out.hasMore);
+      if (out.hasMore) moreBtn.textContent = `Show all matching files (${out.remaining} more)`;
+    }
+  };
+
+  $("#drawer-file-search")?.addEventListener("input", () => {
+    fileShowAll = false;
+    rerenderFiles();
+  });
+  $("#drawer-file-more")?.addEventListener("click", () => {
+    fileShowAll = true;
+    rerenderFiles();
+  });
+  $("#drawer-file-list")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-copy-sha]");
+    if (!btn) return;
+    copyText(btn.dataset.copySha, "SHA-256 digest copied");
+  });
 
   const qBtn = $("#drawer-queue-btn");
   if (qBtn) {
@@ -933,8 +1149,28 @@ function openAssetDrawer(entry) {
   $("#asset-drawer").classList.remove("hidden");
 }
 
+async function openRepoFromURL() {
+  if (!state.openRepo) return;
+  const parts = state.openRepo.split("/");
+  if (parts.length < 3) return;
+  const repoType = parts[0] === "dataset" ? "dataset" : "model";
+  const repoID = parts.slice(1).join("/");
+  const subQS = state.openSubset ? `?subset=${encodeURIComponent(state.openSubset)}` : "";
+  try {
+    const res = await fetch(`/api/v1/repos/${repoType}/${repoID}${subQS}`);
+    if (!res.ok) return;
+    const entry = await res.json();
+    if (entry && entry.manifest && entry.manifest.repo_id) {
+      openAssetDrawer(entry, false);
+    }
+  } catch (err) {
+    console.error("deep-link repo fetch error", err);
+  }
+}
+
 function openCryptoDrawer() {
   const c = state.siteConfig.crypto || {};
+  $("#drawer-share-btn")?.classList.add("hidden");
   $("#drawer-kicker").textContent = "DIRECT ARCHIVAL FUNDING";
   $("#drawer-title").textContent = "Crypto Donation Addresses";
   const blocks = [];
@@ -957,6 +1193,11 @@ function openCryptoDrawer() {
 function closeDrawer() {
   $("#drawer-backdrop").classList.add("hidden");
   $("#asset-drawer").classList.add("hidden");
+  if (state.openRepo) {
+    state.openRepo = "";
+    state.openSubset = "";
+    writeExploreStateToURL();
+  }
 }
 
 /* ================= LIVE STORAGE PLEDGE PLANNER ================= */
@@ -1271,6 +1512,21 @@ function wireEvents() {
 
   $("#reset-filters-btn")?.addEventListener("click", resetExploreFilters);
 
+  $("#active-filter-pills")?.addEventListener("click", (e) => {
+    const pill = e.target.closest("button[data-clear-filter]");
+    if (!pill) return;
+    const k = pill.dataset.clearFilter;
+    if (k === "org") state.org = "";
+    else if (k === "size") state.size = "";
+    else if (k === "format") state.format = "";
+    else if (k === "tag") state.tag = "";
+    else if (k === "license") state.license = "";
+    else if (k === "health") state.health = "";
+    state.page = 1;
+    syncExploreControlsUI();
+    fetchRepos();
+  });
+
   $("#tag-filter-bar")?.addEventListener("click", (e) => {
     const chip = e.target.closest(".topic-chip");
     if (!chip) return;
@@ -1296,6 +1552,18 @@ function wireEvents() {
     $$("#type-filters .seg-btn").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     state.type = btn.dataset.type;
+    state.page = 1;
+    fetchRepos();
+  });
+
+  $("#size-select")?.addEventListener("change", (e) => {
+    state.size = e.target.value;
+    state.page = 1;
+    fetchRepos();
+  });
+
+  $("#format-select")?.addEventListener("change", (e) => {
+    state.format = e.target.value;
     state.page = 1;
     fetchRepos();
   });
@@ -1352,6 +1620,20 @@ function wireEvents() {
   });
 
   $("#catalog-container").addEventListener("click", (e) => {
+    const orgBtn = e.target.closest("button[data-org]");
+    if (orgBtn) {
+      e.stopPropagation();
+      const org = orgBtn.dataset.org || "";
+      state.org = state.org.toLowerCase() === org.toLowerCase() ? "" : org;
+      state.page = 1;
+      syncExploreControlsUI();
+      fetchRepos();
+      return;
+    }
+    if (e.target.closest("[data-stop-open]")) {
+      e.stopPropagation();
+      return;
+    }
     const actBtn = e.target.closest("button[data-action]");
     if (actBtn) {
       e.stopPropagation();
@@ -1361,9 +1643,8 @@ function wireEvents() {
       if (action === "magnet") {
         copyText(entry.manifest.magnet_uri, `Copied Magnet URI for ${entry.manifest.repo_id}`);
       } else if (action === "pull") {
-        const subFlag = entry.manifest.subset ? ` --subset ${entry.manifest.subset}` : "";
-        const cmd = `openface pull --type ${entry.manifest.repo_type} --repo ${entry.manifest.repo_id}${subFlag} --catalog ${window.location.origin}`;
-        copyText(cmd, `Copied pull command for ${entry.manifest.repo_id}`);
+        const cmd = buildPullCommand(entry.manifest, window.location.origin, true);
+        copyText(cmd, `Copied pull & seed command for ${entry.manifest.repo_id}`);
       } else if (action === "queue") {
         queueRepoForIndexing(entry);
       } else if (action === "cli-index") {
@@ -1501,11 +1782,18 @@ document.addEventListener("DOMContentLoaded", () => {
     syncExploreControlsUI();
     syncViewFromHash();
     fetchRepos();
+    if (state.openRepo) {
+      openRepoFromURL();
+    } else {
+      $("#drawer-backdrop")?.classList.add("hidden");
+      $("#asset-drawer")?.classList.add("hidden");
+    }
   });
   syncViewFromHash();
   loadSiteConfig();
   fetchStats();
   fetchRepos();
+  openRepoFromURL();
   fetchAllEntriesForPlanner();
   fetchArchiveJobs();
 });

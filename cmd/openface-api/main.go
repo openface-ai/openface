@@ -222,6 +222,25 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			if status == "" && (q.Get("verified") == "true" || q.Get("verified") == "1") {
 				status = "verified"
 			}
+			var minBytes, maxBytes int64
+			switch strings.ToLower(strings.TrimSpace(q.Get("size"))) {
+			case "lt10g":
+				maxBytes = 10_000_000_000
+			case "10g-50g":
+				minBytes = 10_000_000_000
+				maxBytes = 50_000_000_000
+			case "50g-250g":
+				minBytes = 50_000_000_000
+				maxBytes = 250_000_000_000
+			case "gt250g":
+				minBytes = 250_000_000_000
+			}
+			if v, err := strconv.ParseInt(q.Get("min_bytes"), 10, 64); err == nil && v > 0 {
+				minBytes = v
+			}
+			if v, err := strconv.ParseInt(q.Get("max_bytes"), 10, 64); err == nil && v > 0 {
+				maxBytes = v
+			}
 			pageRes := store.SearchPaginated(catalog.QueryFilters{
 				Query:    q.Get("q"),
 				RepoType: q.Get("type"),
@@ -230,6 +249,10 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				Tier:     tier,
 				License:  q.Get("license"),
 				Tag:      q.Get("tag"),
+				Org:      q.Get("org"),
+				Format:   q.Get("format"),
+				MinBytes: minBytes,
+				MaxBytes: maxBytes,
 				SortBy:   q.Get("sort"),
 				Limit:    limit,
 				Offset:   offset,
