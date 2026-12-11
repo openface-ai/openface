@@ -89,13 +89,14 @@
           <div class="hero-quick-col">
             <div class="quick-cmd-bar">
               <div class="quick-cmd-tabs">
-                <button class="qtab active" data-qcmd="curl -fsSL https://openface.co/install.sh | sh">Install CLI</button>
+                <button class="qtab active" data-qcmd="docker run -d --name openface-seeder --restart unless-stopped -v openface-data:/data -p 6881:6881/tcp -p 6881:6881/udp -e STORAGE_BUDGET=250GB ghcr.io/openface-ai/openface-seeder:latest">Seed Storage</button>
+                <button class="qtab" data-qcmd="curl -fsSL https://openface.co/install.sh | sh && openface seed-hf-cache --seed">Seed HF Cache</button>
+                <button class="qtab" data-qcmd="curl -fsSL https://openface.co/install.sh | sh">Install CLI</button>
                 <button class="qtab" data-qcmd="openface pull Qwen/Qwen3-0.6B-FP8 --seed">Pull &amp; Seed</button>
                 <button class="qtab" data-qcmd="openface serve --addr localhost:8081  # then: export HF_ENDPOINT=http://localhost:8081">HF Proxy</button>
-                <button class="qtab" data-qcmd="openface seed-hf-cache --seed">Seed HF Cache</button>
               </div>
               <div class="quick-cmd-line">
-                <code id="quick-cmd-text">curl -fsSL https://openface.co/install.sh | sh</code>
+                <code id="quick-cmd-text">docker run -d --name openface-seeder --restart unless-stopped -v openface-data:/data -p 6881:6881/tcp -p 6881:6881/udp -e STORAGE_BUDGET=250GB ghcr.io/openface-ai/openface-seeder:latest</code>
                 <button class="copy-chip" id="copy-quick-cmd" aria-label="Copy command">Copy</button>
               </div>
             </div>
@@ -122,10 +123,10 @@
             </div>
             <div class="tele-divider"></div>
             <div class="tele-item">
-              <span class="tele-label">Live Seed Nodes</span>
+              <span class="tele-label">Live Swarm Seeders</span>
               <div class="tele-row">
-                <strong id="stat-nodes">—</strong>
-                <span class="tele-sub" id="stat-queue-sub">0 queued jobs</span>
+                <strong class="text-safe" id="stat-nodes">—</strong>
+                <span class="tele-sub" id="stat-queue-sub">Loading swarm...</span>
               </div>
             </div>
             <div class="tele-divider"></div>
@@ -416,6 +417,42 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
             <span class="kicker">COMMUNITY INFRASTRUCTURE</span>
             <h2>Keep Open-Source AI Alive Forever</h2>
             <p class="subcopy">OpenFace hosts zero model binaries centrally so anyone can run a mirror, donate spare disk space, or share models they already have cached locally.</p>
+          </div>
+        </div>
+
+        <!-- Primary 1-Command Auto-Healing Seeder Quickstart -->
+        <div class="surface-card" style="margin-bottom: 20px; border-color: var(--border-strong);">
+          <div class="card-top-bar" style="margin-bottom: 10px;">
+            <div>
+              <span class="kicker" style="margin-bottom: 4px; color: var(--safe);">RECOMMENDED · 1-COMMAND AUTO-SEEDER</span>
+              <h3>Contribute Spare Disk Space in 10 Seconds</h3>
+              <p class="subcopy">Automatically adopts the most endangered Tier-0 models and datasets up to your strict <code>STORAGE_BUDGET</code> cap, seeds via built-in BitTorrent v2 + DHT + WebSeeds, and self-heals as the catalog grows.</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0;">
+              <button class="btn-outline-sm" data-view-link="swarm">Preview Models for Budget →</button>
+            </div>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:12px 0 10px;">
+            <div class="pledge-pills" id="contrib-budget-buttons" style="margin:0;">
+              <button class="pledge-btn" data-cbudget="100GB">100 GB</button>
+              <button class="pledge-btn active" data-cbudget="250GB">250 GB</button>
+              <button class="pledge-btn" data-cbudget="500GB">500 GB</button>
+              <button class="pledge-btn" data-cbudget="2TB">2 TB</button>
+            </div>
+            <div class="drawer-tabs" id="contrib-runtime-tabs" style="margin:0;">
+              <button class="dtab active" data-cruntime="docker">Docker (1 Command)</button>
+              <button class="dtab" data-cruntime="native">Native Binary (No Docker)</button>
+              <button class="dtab" data-cruntime="watchdir">Existing Torrent Client</button>
+            </div>
+          </div>
+
+          <div class="code-surface" style="margin-top: 0;">
+            <div class="code-surface-head">
+              <span id="contrib-seeder-label">Auto-Healing Docker Seeder (Multi-Arch amd64/arm64)</span>
+              <button class="copy-chip" id="copy-contrib-seeder-cmd">Copy</button>
+            </div>
+            <pre id="contrib-seeder-cmd"></pre>
           </div>
         </div>
 

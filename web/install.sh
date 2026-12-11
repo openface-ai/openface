@@ -151,4 +151,7 @@ case ":${PATH}:" in
     ;;
 esac
 
-echo "[openface] installed (${BINS})! Run 'openface version' or 'openface pull Qwen/Qwen3-0.6B-FP8' to begin."
+echo "[openface] installed (${BINS})!"
+echo "  Seed existing HF cache (0 extra disk) : openface seed-hf-cache --seed"
+echo "  Pull & auto-seed a model              : openface pull Qwen/Qwen3-0.6B-FP8 --seed"
+echo "  Install full suite (+ openface-seeder): curl -fsSL https://openface.co/install.sh | OPENFACE_INSTALL_ALL=1 sh"

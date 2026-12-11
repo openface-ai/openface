@@ -1,9 +1,14 @@
 package catalog
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
 func TestStoreSeedSearchHealthAndSnapshot(t *testing.T) {
@@ -145,5 +150,94 @@ func TestSearchPaginatedMultiTokenFacetsAndStatus(t *testing.T) {
 	emptyPage := store.SearchPaginated(QueryFilters{Tier: -1, Limit: 25, Offset: 9999})
 	if emptyPage.Count != 0 || emptyPage.Items == nil {
 		t.Fatalf("expected empty non-nil slice past end of catalog, got count=%d items=%v", emptyPage.Count, emptyPage.Items)
+	}
+}
+
+func TestTrackerScrapePreservedAcrossHeartbeatsAndDecays(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a real verified torrent entry so UpsertManifest & RecordHeartbeatFromSource accept it.
+	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "weights.safetensors"), []byte("openface-test-weights"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	packRes, err := torrentpack.PackDirectory(srcDir, torrentpack.PackOptions{
+		Name: "org--demo@rev1",
+	})
+	if err != nil {
+		t.Fatalf("PackDirectory failed: %v", err)
+	}
+	m := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "org/demo",
+		RepoType:       "model",
+		Revision:       "rev1",
+		License:        "MIT",
+		Tier:           0,
+		TotalSizeBytes: packRes.TotalBytes,
+		PieceLength:    packRes.PieceLength,
+		InfoHashV1:     packRes.InfoHashV1,
+		InfoHashV2:     packRes.InfoHashV2,
+		MagnetURI:      packRes.MagnetURI,
+		Files: []manifest.FileEntry{{
+			Path:      "weights.safetensors",
+			SizeBytes: packRes.TotalBytes,
+		}},
+	}
+	if _, err := store.UpsertManifest(m, packRes.TorrentBytes); err != nil {
+		t.Fatalf("UpsertManifest failed: %v", err)
+	}
+
+	// 1. Live multi-tracker scrape sees 7 BitTorrent seeders & 11 active leechers.
+	changed := store.UpdateTrackerScrapeBatch(map[string]TrackerCounts{
+		packRes.InfoHashV1: {Seeders: 7, Leechers: 11},
+	})
+	if changed != 1 {
+		t.Fatalf("expected 1 changed entry from tracker batch, got %d", changed)
+	}
+
+	// 2. Subsequent HTTP heartbeats from 2 OpenFace nodes MUST NOT wipe out the 7 tracker seeders!
+	store.RecordHeartbeatFromSource("node-a", "eu-north", "198.51.100.10", []string{packRes.InfoHashV2}, nil)
+	store.RecordHeartbeatFromSource("node-b", "us-east", "203.0.113.20", []string{packRes.InfoHashV2}, nil)
+
+	entry, ok := store.Get("model", "org/demo")
+	if !ok {
+		t.Fatal("expected entry org/demo")
+	}
+	if entry.SeederCount != 7 || entry.TrackerSeeders != 7 || entry.TrackerLeechers != 11 || entry.Health != HealthVulnerable {
+		t.Fatalf("heartbeat wiped or miscomputed tracker counts: seeder=%d ts=%d tl=%d health=%s",
+			entry.SeederCount, entry.TrackerSeeders, entry.TrackerLeechers, entry.Health)
+	}
+	st := store.Stats()
+	if st.ActiveSeedNodes != 2 || st.MaxSwarmSeeders != 7 || st.ActiveSwarmSeeders != 7 || st.ActiveSwarmLeechers != 11 {
+		t.Fatalf("unexpected stats after tracker+heartbeat: %+v", st)
+	}
+
+	// 3. When tracker seeders drop below heartbeat nodes (e.g. down to 1), SeederCount stays at heartbeat floor (2).
+	store.UpdateTrackerScrapeBatch(map[string]TrackerCounts{
+		packRes.InfoHashV1: {Seeders: 1, Leechers: 3},
+	})
+	entry, _ = store.Get("model", "org/demo")
+	if entry.SeederCount != 2 || entry.TrackerSeeders != 1 || entry.TrackerLeechers != 3 {
+		t.Fatalf("expected heartbeat floor 2 with tracker 1/3, got seeder=%d ts=%d tl=%d",
+			entry.SeederCount, entry.TrackerSeeders, entry.TrackerLeechers)
+	}
+
+	// 4. Stale tracker scrapes (>45m old) decay cleanly to 0 on recompute.
+	store.mu.Lock()
+	rawEntry := store.entries[entryKey("model", "org/demo")]
+	rawEntry.TrackerSeeders = 9
+	rawEntry.TrackerLeechers = 4
+	rawEntry.TrackerScrapedAt = time.Now().UTC().Add(-60 * time.Minute)
+	store.recomputeEntryHealthLocked(rawEntry, time.Now().UTC())
+	store.mu.Unlock()
+
+	entry, _ = store.Get("model", "org/demo")
+	if entry.SeederCount != 2 || entry.TrackerSeeders != 0 || entry.TrackerLeechers != 0 {
+		t.Fatalf("expected stale tracker counts to decay to 0 (keeping heartbeat floor 2), got seeder=%d ts=%d tl=%d",
+			entry.SeederCount, entry.TrackerSeeders, entry.TrackerLeechers)
 	}
 }

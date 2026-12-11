@@ -950,34 +950,98 @@ func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, upstream strin
 }
 
 func runTrackerScrapeLoop(ctx context.Context, store *catalog.Store) {
+	var udpTrackers []string
+	for _, tr := range torrentpack.DefaultTrackers {
+		if strings.HasPrefix(tr, "udp://") {
+			udpTrackers = append(udpTrackers, tr)
+		}
+	}
+	if len(udpTrackers) == 0 {
+		return
+	}
+
 	scrape := func() {
 		hashes := store.ListInfoHashesV1()
 		if len(hashes) == 0 {
 			return
 		}
+		merged := make(map[string]catalog.TrackerCounts, len(hashes))
+		respondedTrackers := make(map[string]bool, len(udpTrackers))
+
 		for i := 0; i < len(hashes); i += 50 {
 			end := i + 50
 			if end > len(hashes) {
 				end = len(hashes)
 			}
 			batch := hashes[i:end]
-			for _, tr := range torrentpack.DefaultTrackers {
-				if !strings.HasPrefix(tr, "udp://") {
-					continue
-				}
-				results, err := tracker.ScrapeUDP(ctx, tr, batch)
-				if err != nil {
-					continue
-				}
-				for _, res := range results {
-					store.UpdateTrackerScrape(res.InfoHashV1, res.Seeders)
-				}
-				break
+
+			// Query ALL configured UDP trackers in parallel and take max(seeders) / max(leechers)
+			// per infohash so peers announcing to any public tracker are never missed.
+			var wg sync.WaitGroup
+			var mu sync.Mutex
+			batchSuccess := false
+			for _, tr := range udpTrackers {
+				wg.Add(1)
+				go func(trackerURL string) {
+					defer wg.Done()
+					sctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+					defer cancel()
+					results, err := tracker.ScrapeUDP(sctx, trackerURL, batch)
+					if err != nil {
+						return
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					batchSuccess = true
+					respondedTrackers[trackerURL] = true
+					for _, res := range results {
+						h := strings.ToLower(strings.TrimSpace(res.InfoHashV1))
+						cur := merged[h]
+						if res.Seeders > cur.Seeders {
+							cur.Seeders = res.Seeders
+						}
+						if res.Leechers > cur.Leechers {
+							cur.Leechers = res.Leechers
+						}
+						merged[h] = cur
+					}
+				}(tr)
+			}
+			wg.Wait()
+			if !batchSuccess {
+				continue
 			}
 		}
+
+		if len(merged) == 0 {
+			log.Printf("[tracker-scrape] warning: 0/%d UDP trackers responded for %d verified swarms", len(udpTrackers), len(hashes))
+			return
+		}
+		store.UpdateTrackerScrapeBatch(merged)
+
+		maxSeeders := 0
+		totSeeders := 0
+		totLeechers := 0
+		for _, tc := range merged {
+			if tc.Seeders > maxSeeders {
+				maxSeeders = tc.Seeders
+			}
+			totSeeders += tc.Seeders
+			totLeechers += tc.Leechers
+		}
+		log.Printf("[tracker-scrape] scraped %d verified swarms across %d/%d UDP trackers (max_seeders=%d, total_seeders=%d, active_downloads=%d)",
+			len(merged), len(respondedTrackers), len(udpTrackers), maxSeeders, totSeeders, totLeechers)
 	}
 
-	ticker := time.NewTicker(15 * time.Minute)
+	// Scrape immediately shortly after startup so live BitTorrent swarm counts appear within seconds.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(3 * time.Second):
+		scrape()
+	}
+
+	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
 	for {
 		select {

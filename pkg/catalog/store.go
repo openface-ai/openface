@@ -48,13 +48,22 @@ func ClassifyHealth(seeders int) HealthStatus {
 
 // Entry combines an immutable OpenFace Manifest with live swarm health telemetry.
 type Entry struct {
-	Manifest        manifest.Manifest `json:"manifest"`
-	SeederCount     int               `json:"seeder_count"`
-	Health          HealthStatus      `json:"health"`
-	VerifiedWitness int               `json:"verified_witnesses"`
-	HasTorrentBlob  bool              `json:"has_torrent_blob"`
-	SliceHealth     *SliceHealth      `json:"slice_health,omitempty"`
-	UpdatedAt       time.Time         `json:"updated_at"`
+	Manifest         manifest.Manifest `json:"manifest"`
+	SeederCount      int               `json:"seeder_count"`
+	TrackerSeeders   int               `json:"tracker_seeders,omitempty"`
+	TrackerLeechers  int               `json:"tracker_leechers,omitempty"`
+	TrackerScrapedAt time.Time         `json:"tracker_scraped_at,omitempty"`
+	Health           HealthStatus      `json:"health"`
+	VerifiedWitness  int               `json:"verified_witnesses"`
+	HasTorrentBlob   bool              `json:"has_torrent_blob"`
+	SliceHealth      *SliceHealth      `json:"slice_health,omitempty"`
+	UpdatedAt        time.Time         `json:"updated_at"`
+}
+
+// TrackerCounts holds aggregated live BitTorrent tracker counts for one infohash_v1.
+type TrackerCounts struct {
+	Seeders  int
+	Leechers int
 }
 
 // ArchiveJob tracks community submissions to archive any Hugging Face repo ("Wayback Machine for AI").
@@ -73,19 +82,22 @@ type ArchiveJob struct {
 
 // Stats summarizes global OpenFace archival health for the public dashboard.
 type Stats struct {
-	TotalRepos       int   `json:"total_repos"`
-	VerifiedRepos    int   `json:"verified_repos"`
-	PendingTargets   int   `json:"pending_targets"`
-	TotalModels      int   `json:"total_models"`
-	TotalDatasets    int   `json:"total_datasets"`
-	TotalBytes       int64 `json:"total_bytes"`
-	VerifiedBytes    int64 `json:"verified_bytes"`
-	EndangeredCount  int   `json:"endangered_count"`
-	VulnerableCount  int   `json:"vulnerable_count"`
-	ImmortalCount    int   `json:"immortal_count"`
-	ActiveSeedNodes  int   `json:"active_seed_nodes"`
-	QueuedJobs       int   `json:"queued_jobs"`
-	Tier0CoveragePct int   `json:"tier0_coverage_pct"`
+	TotalRepos          int   `json:"total_repos"`
+	VerifiedRepos       int   `json:"verified_repos"`
+	PendingTargets      int   `json:"pending_targets"`
+	TotalModels         int   `json:"total_models"`
+	TotalDatasets       int   `json:"total_datasets"`
+	TotalBytes          int64 `json:"total_bytes"`
+	VerifiedBytes       int64 `json:"verified_bytes"`
+	EndangeredCount     int   `json:"endangered_count"`
+	VulnerableCount     int   `json:"vulnerable_count"`
+	ImmortalCount       int   `json:"immortal_count"`
+	ActiveSeedNodes     int   `json:"active_seed_nodes"`
+	MaxSwarmSeeders     int   `json:"max_swarm_seeders"`
+	ActiveSwarmSeeders  int   `json:"active_swarm_seeders"`
+	ActiveSwarmLeechers int   `json:"active_swarm_leechers"`
+	QueuedJobs          int   `json:"queued_jobs"`
+	Tier0CoveragePct    int   `json:"tier0_coverage_pct"`
 }
 
 // QueryFilters controls catalog search, filtering, sorting, and server-side pagination.
@@ -432,6 +444,12 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 		VerifiedWitness: m.VerifiedWitnessCount(),
 		HasTorrentBlob:  hasTorrent,
 		UpdatedAt:       now.Truncate(time.Second),
+	}
+	if exists && existing.HasTorrentBlob && hasTorrent &&
+		existing.Manifest.InfoHashV1 != "" && strings.EqualFold(existing.Manifest.InfoHashV1, m.InfoHashV1) {
+		entry.TrackerSeeders = existing.TrackerSeeders
+		entry.TrackerLeechers = existing.TrackerLeechers
+		entry.TrackerScrapedAt = existing.TrackerScrapedAt
 	}
 	s.recomputeEntryHealthLocked(entry, now)
 	s.entries[k] = entry
@@ -1196,14 +1214,23 @@ func (s *Store) recomputeEntryHealthLocked(e *Entry, now time.Time) {
 	}
 
 	if len(slices) == 0 {
-		e.SeederCount = len(fullPeers)
+		ts, tl := s.freshTrackerCountsLocked(e, now)
+		if ts == 0 && tl == 0 && !e.TrackerScrapedAt.IsZero() && now.Sub(e.TrackerScrapedAt) > trackerScrapeTTL {
+			e.TrackerSeeders = 0
+			e.TrackerLeechers = 0
+		}
+		effSeeders := len(fullPeers)
+		if ts > effSeeders {
+			effSeeders = ts
+		}
+		e.SeederCount = effSeeders
 		e.Health = ClassifyHealth(e.SeederCount)
 		e.SliceHealth = &SliceHealth{
 			SliceSizeBytes:  e.Manifest.TotalSizeBytes,
 			TotalSlices:     1,
-			CoveredSlices:   boolToInt(len(fullPeers) > 0),
-			CoveragePct:     boolToInt(len(fullPeers) > 0) * 100,
-			CoveredBytes:    int64(boolToInt(len(fullPeers) > 0)) * e.Manifest.TotalSizeBytes,
+			CoveredSlices:   boolToInt(effSeeders > 0),
+			CoveragePct:     boolToInt(effSeeders > 0) * 100,
+			CoveredBytes:    int64(boolToInt(effSeeders > 0)) * e.Manifest.TotalSizeBytes,
 			FullSeeders:     len(fullPeers),
 			MinSliceSeeders: len(fullPeers),
 			MaxSliceSeeders: len(fullPeers),
@@ -1268,10 +1295,40 @@ func (s *Store) recomputeEntryHealthLocked(e *Entry, now time.Time) {
 	}
 
 	e.SliceHealth = sh
-	// Effective archive replication equals the bottleneck (minimum slice replication):
-	// an archive is only fully surviving at N× when EVERY slice has >= N active replicas!
-	e.SeederCount = sh.MinSliceSeeders
+	// Effective archive replication equals max(heartbeat bottleneck replication, live BitTorrent tracker
+	// full-seeder count). A BitTorrent tracker "seeder" holds 100% of pieces, so 2-minute heartbeats
+	// from openface-seeder nodes never wipe out qBittorrent/Transmission/aria2c/CLI P2P seeders.
+	ts, tl := s.freshTrackerCountsLocked(e, now)
+	if ts == 0 && tl == 0 && !e.TrackerScrapedAt.IsZero() && now.Sub(e.TrackerScrapedAt) > trackerScrapeTTL {
+		e.TrackerSeeders = 0
+		e.TrackerLeechers = 0
+	}
+	effSeeders := sh.MinSliceSeeders
+	if ts > effSeeders {
+		effSeeders = ts
+	}
+	e.SeederCount = effSeeders
 	e.Health = ClassifyHealth(e.SeederCount)
+}
+
+const trackerScrapeTTL = 45 * time.Minute
+
+func (s *Store) freshTrackerCountsLocked(e *Entry, now time.Time) (int, int) {
+	if !e.HasTorrentBlob {
+		return 0, 0
+	}
+	if !e.TrackerScrapedAt.IsZero() && now.Sub(e.TrackerScrapedAt) > trackerScrapeTTL {
+		return 0, 0
+	}
+	ts := e.TrackerSeeders
+	if ts < 0 {
+		ts = 0
+	}
+	tl := e.TrackerLeechers
+	if tl < 0 {
+		tl = 0
+	}
+	return ts, tl
 }
 
 func boolToInt(b bool) int {
@@ -1421,13 +1478,20 @@ func (s *Store) Stats() Stats {
 	tier0Total := 0
 	tier0Safe := 0
 	uniquePeers := make(map[string]bool)
-	cutoff := time.Now().UTC().Add(-s.peerTTL)
+	now := time.Now().UTC()
+	cutoff := now.Add(-s.peerTTL)
 
 	for _, e := range s.entries {
 		st.TotalRepos++
 		if e.HasTorrentBlob {
 			st.VerifiedRepos++
 			st.VerifiedBytes += e.Manifest.TotalSizeBytes
+			ts, tl := s.freshTrackerCountsLocked(e, now)
+			if ts > st.MaxSwarmSeeders {
+				st.MaxSwarmSeeders = ts
+			}
+			st.ActiveSwarmSeeders += ts
+			st.ActiveSwarmLeechers += tl
 		} else {
 			st.PendingTargets++
 		}
@@ -1602,28 +1666,74 @@ func (s *Store) CompleteArchiveJob(jobID, status, errMsg string) (*ArchiveJob, e
 	return &cp, nil
 }
 
-// UpdateTrackerScrape incorporates live BEP-15 UDP tracker seeder counts into verified catalog entries only.
+// UpdateTrackerScrape incorporates a live BEP-15 UDP tracker seeder count into verified catalog entries only.
 func (s *Store) UpdateTrackerScrape(infoHashV1 string, seeders int) bool {
+	h := strings.ToLower(strings.TrimSpace(infoHashV1))
+	if h == "" {
+		return false
+	}
+	return s.UpdateTrackerScrapeBatch(map[string]TrackerCounts{
+		h: {Seeders: seeders},
+	}) > 0
+}
+
+// UpdateTrackerScrapeBatch atomically applies aggregated multi-tracker BEP-15 UDP scrape counts
+// across verified catalog entries, preserving them across subsequent HTTP heartbeats.
+func (s *Store) UpdateTrackerScrapeBatch(counts map[string]TrackerCounts) int {
+	if len(counts) == 0 {
+		return 0
+	}
+	norm := make(map[string]TrackerCounts, len(counts))
+	for ih, tc := range counts {
+		h := strings.ToLower(strings.TrimSpace(ih))
+		if len(h) != 40 {
+			continue
+		}
+		if tc.Seeders < 0 {
+			tc.Seeders = 0
+		}
+		if tc.Leechers < 0 {
+			tc.Leechers = 0
+		}
+		norm[h] = tc
+	}
+	if len(norm) == 0 {
+		return 0
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	h := strings.ToLower(strings.TrimSpace(infoHashV1))
+	now := time.Now().UTC()
+	changed := 0
+	matched := 0
 	for _, e := range s.entries {
 		if !e.HasTorrentBlob {
 			continue
 		}
-		if strings.ToLower(e.Manifest.InfoHashV1) == h {
-			if seeders > e.SeederCount {
-				e.SeederCount = seeders
-				e.Health = ClassifyHealth(e.SeederCount)
-				e.UpdatedAt = time.Now().UTC().Truncate(time.Second)
-				_ = s.saveLocked()
-				return true
-			}
-			return false
+		h := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV1))
+		tc, ok := norm[h]
+		if !ok {
+			continue
+		}
+		matched++
+		prevSeeders := e.SeederCount
+		prevTS := e.TrackerSeeders
+		prevTL := e.TrackerLeechers
+
+		e.TrackerSeeders = tc.Seeders
+		e.TrackerLeechers = tc.Leechers
+		e.TrackerScrapedAt = now.Truncate(time.Second)
+		s.recomputeEntryHealthLocked(e, now)
+		if e.SeederCount != prevSeeders || e.TrackerSeeders != prevTS || e.TrackerLeechers != prevTL {
+			e.UpdatedAt = now.Truncate(time.Second)
+			changed++
 		}
 	}
-	return false
+	if matched > 0 {
+		_ = s.saveLocked()
+	}
+	return changed
 }
 
 // ListInfoHashesV1 returns v1 infohashes for verified catalog entries only (never unindexed placeholders).

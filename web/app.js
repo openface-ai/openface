@@ -19,6 +19,8 @@ const state = {
   budget: "500GB",
   region: "global",
   plannerRuntime: "docker", // "docker", "native", "watchdir"
+  contribBudget: "250GB",
+  contribRuntime: "docker", // "docker", "native", "watchdir"
   cacheMode: "seed",        // "seed", "multi", "dryrun"
   mirrorMode: "docker",     // "docker", "native"
   installMode: "cli",       // "cli", "all"
@@ -348,9 +350,26 @@ async function fetchStats() {
     $("#stat-repos").textContent = total;
     $("#stat-breakdown").textContent = `${st.total_models ?? 0} models · ${st.total_datasets ?? 0} datasets`;
 
-    $("#stat-nodes").textContent = st.active_seed_nodes ?? 0;
+    const autoNodes = st.active_seed_nodes ?? 0;
+    const maxSwarmSeeders = st.max_swarm_seeders ?? 0;
+    const activeDownloads = st.active_swarm_leechers ?? 0;
+    const liveSeeders = Math.max(autoNodes, maxSwarmSeeders);
+    const nodesEl = $("#stat-nodes");
+    nodesEl.textContent = maxSwarmSeeders > autoNodes ? `${liveSeeders}+` : String(liveSeeders);
+    nodesEl.title = `${autoNodes} heartbeat auto-nodes · ≥${maxSwarmSeeders} live BitTorrent tracker seeders on top swarm · ${activeDownloads} active P2P downloads across catalog`;
+
     const qJobs = st.queued_jobs ?? 0;
-    $("#stat-queue-sub").textContent = `${qJobs} ${qJobs === 1 ? "job" : "jobs"} queued`;
+    const subParts = [];
+    if (activeDownloads > 0 || maxSwarmSeeders > autoNodes) {
+      subParts.push(`${autoNodes} auto-${autoNodes === 1 ? "node" : "nodes"}`);
+    }
+    if (activeDownloads > 0) {
+      subParts.push(`${activeDownloads} downloading`);
+    }
+    if (qJobs > 0 || subParts.length === 0) {
+      subParts.push(`${qJobs} ${qJobs === 1 ? "job" : "jobs"} queued`);
+    }
+    $("#stat-queue-sub").textContent = subParts.join(" · ");
 
     $("#nav-endangered-count").textContent = pending;
 
@@ -543,26 +562,31 @@ function renderStatusBadge(entry) {
     return `<span class="health-badge hb-vulnerable"><span class="dot dot-warn"></span>Needs Index</span>`;
   }
   const sh = entry.slice_health;
-  // v0.2 truthful partial vs. full archive coverage readout
-  if (sh && sh.total_slices > 1) {
-    if (sh.full_seeders === 0 && sh.covered_slices > 0) {
-      const fullCoverage = sh.covered_slices >= sh.total_slices;
-      const hb = fullCoverage && sh.min_slice_seeders >= 3 ? "hb-vulnerable" : fullCoverage ? "hb-vulnerable" : "hb-endangered";
-      const dot = fullCoverage ? "dot-warn" : "dot-danger";
-      const txt = fullCoverage
-        ? `${sh.covered_slices}/${sh.total_slices} slices · 100% (${sh.min_slice_seeders}x min)`
-        : `${sh.covered_slices}/${sh.total_slices} slices (${sh.coverage_pct}%)`;
-      return `<span class="health-badge ${hb}" title="Partial slice coverage: ${sh.partial_seeders} slice nodes, 0 full nodes"><span class="dot ${dot}"></span>${escapeHTML(txt)}</span>`;
-    }
-    if (sh.full_seeders > 0 && sh.partial_seeders > 0) {
-      const hb = entry.health === "immortal" ? "hb-immortal" : entry.health === "vulnerable" ? "hb-vulnerable" : "hb-endangered";
-      const dot = entry.health === "immortal" ? "dot-safe" : entry.health === "vulnerable" ? "dot-warn" : "dot-danger";
-      return `<span class="health-badge ${hb}" title="${sh.full_seeders} full nodes + ${sh.partial_seeders} partial slice nodes"><span class="dot ${dot}"></span>${sh.full_seeders} full · +${sh.partial_seeders} slice</span>`;
-    }
-  }
+  const dl = entry.tracker_leechers || 0;
+  const dlSuffix = dl > 0 ? ` · ${dl} dl` : "";
   const hb = entry.health === "immortal" ? "hb-immortal" : entry.health === "vulnerable" ? "hb-vulnerable" : "hb-endangered";
   const dot = entry.health === "immortal" ? "dot-safe" : entry.health === "vulnerable" ? "dot-warn" : "dot-danger";
-  return `<span class="health-badge ${hb}"><span class="dot ${dot}"></span>${escapeHTML(seederLabel(entry.seeder_count))}</span>`;
+  const tipParts = [seederLabel(entry.seeder_count)];
+  if (entry.tracker_seeders > 0) tipParts.push(`${entry.tracker_seeders} via BitTorrent trackers`);
+  if (dl > 0) tipParts.push(`${dl} active P2P ${dl === 1 ? "downloader" : "downloaders"}`);
+
+  // v0.2 truthful partial vs. full archive coverage readout (never masking external BitTorrent tracker seeders)
+  if (sh && sh.total_slices > 1) {
+    const effFull = Math.max(sh.full_seeders || 0, entry.seeder_count || 0);
+    if (effFull === 0 && sh.covered_slices > 0) {
+      const fullCoverage = sh.covered_slices >= sh.total_slices;
+      const sliceHB = fullCoverage ? "hb-vulnerable" : "hb-endangered";
+      const sliceDot = fullCoverage ? "dot-warn" : "dot-danger";
+      const txt = fullCoverage
+        ? `${sh.covered_slices}/${sh.total_slices} slices · 100% (${sh.min_slice_seeders}x min)${dlSuffix}`
+        : `${sh.covered_slices}/${sh.total_slices} slices (${sh.coverage_pct}%)${dlSuffix}`;
+      return `<span class="health-badge ${sliceHB}" title="Partial slice coverage: ${sh.partial_seeders} slice nodes, 0 full nodes${dl > 0 ? ` · ${dl} downloading` : ""}"><span class="dot ${sliceDot}"></span>${escapeHTML(txt)}</span>`;
+    }
+    if (effFull > 0 && sh.partial_seeders > 0) {
+      return `<span class="health-badge ${hb}" title="${escapeHTML(tipParts.join(" · "))} · +${sh.partial_seeders} partial slice nodes"><span class="dot ${dot}"></span>${effFull} full · +${sh.partial_seeders} slice${escapeHTML(dlSuffix)}</span>`;
+    }
+  }
+  return `<span class="health-badge ${hb}" title="${escapeHTML(tipParts.join(" · "))}"><span class="dot ${dot}"></span>${escapeHTML(seederLabel(entry.seeder_count) + dlSuffix)}</span>`;
 }
 
 function renderSubsetChip(m) {
@@ -787,6 +811,7 @@ function openAssetDrawer(entry) {
         <table class="ledger-table" style="font-size:0.78rem;">
           <tbody>
             ${subsetRow}
+            ${(entry.tracker_seeders > 0 || entry.tracker_leechers > 0) ? `<tr><td>Live BitTorrent Swarm</td><td class="mono right">${entry.tracker_seeders || 0} seeders · ${entry.tracker_leechers || 0} downloading</td></tr>` : ""}
             <tr><td>Pinned Commit</td><td class="mono right">${escapeHTML(m.revision.slice(0, 16))}…</td></tr>
             <tr><td>BEP-52 InfoHash v2</td><td class="mono right" title="${escapeHTML(m.infohash_v2)}">${escapeHTML(m.infohash_v2.slice(0, 22))}…</td></tr>
             <tr><td>Hybrid InfoHash v1</td><td class="mono right">${escapeHTML(m.infohash_v1.slice(0, 22))}…</td></tr>
@@ -912,6 +937,35 @@ function closeDrawer() {
 function renderContributeCommands() {
   const origin = window.location.origin;
   const apiImage = state.siteConfig.api_docker_image || "ghcr.io/openface-ai/openface-api:latest";
+
+  const contribEl = $("#contrib-seeder-cmd");
+  const contribLbl = $("#contrib-seeder-label");
+  if (contribEl && contribLbl) {
+    const budget = normalizeBudgetLabel(state.contribBudget);
+    const seederImage = state.siteConfig.docker_image || "ghcr.io/openface-ai/openface-seeder:latest";
+    if (state.contribRuntime === "native") {
+      contribLbl.textContent = "Native Static Seeder Binary (No Docker)";
+      contribEl.textContent =
+`curl -fsSL ${origin}/install.sh | OPENFACE_BINS="openface openface-seeder" sh
+openface-seeder --api ${origin} --data-dir ~/.openface-seeder --budget ${budget}`;
+    } else if (state.contribRuntime === "watchdir") {
+      contribLbl.textContent = "Watch-Dir Handoff (qBittorrent / Transmission / aria2c)";
+      contribEl.textContent =
+`docker run -d --name openface-seeder --restart unless-stopped \\
+  --security-opt no-new-privileges:true \\
+  -v openface-data:/data -v /path/to/torrent-watch:/data/watch \\
+  -e OPENFACE_API=${origin} -e STORAGE_BUDGET=${budget} \\
+  -e ENABLE_P2P=false ${seederImage}`;
+    } else {
+      contribLbl.textContent = "Auto-Healing Docker Seeder (Multi-Arch amd64/arm64)";
+      const apiFlag = origin && origin !== "https://openface.co" ? `-e OPENFACE_API=${origin} ` : "";
+      contribEl.textContent =
+`docker run -d --name openface-seeder --restart unless-stopped \\
+  --security-opt no-new-privileges:true \\
+  -v openface-data:/data -p 6881:6881/tcp -p 6881:6881/udp \\
+  ${apiFlag}-e STORAGE_BUDGET=${budget} ${seederImage}`;
+    }
+  }
 
   const cacheEl = $("#cache-cmd");
   const cacheLbl = $("#cache-cmd-label");
@@ -1139,6 +1193,7 @@ function wireEvents() {
     });
   });
   $("#copy-quick-cmd").addEventListener("click", () => copyText($("#quick-cmd-text").textContent, "Command copied"));
+  $("#copy-contrib-seeder-cmd")?.addEventListener("click", () => copyText($("#contrib-seeder-cmd").textContent, "Seeder command copied"));
   $("#copy-docker-cmd").addEventListener("click", () => copyText($("#seeder-docker-cmd").textContent, "Docker seeder command copied"));
   $("#copy-cache-cmd").addEventListener("click", () => copyText($("#cache-cmd").textContent, "Cache seeder command copied"));
   $("#copy-worker-cmd").addEventListener("click", () => copyText($("#worker-cmd").textContent, "Worker command copied"));
@@ -1325,6 +1380,24 @@ function wireEvents() {
     btn.classList.add("active");
     state.plannerRuntime = btn.dataset.runtime;
     renderRescuePlanner();
+  });
+
+  $("#contrib-budget-buttons")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".pledge-btn");
+    if (!btn) return;
+    $$("#contrib-budget-buttons .pledge-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.contribBudget = btn.dataset.cbudget;
+    renderContributeCommands();
+  });
+
+  $("#contrib-runtime-tabs")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".dtab");
+    if (!btn) return;
+    $$("#contrib-runtime-tabs .dtab").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.contribRuntime = btn.dataset.cruntime;
+    renderContributeCommands();
   });
 
   $("#cache-mode-tabs")?.addEventListener("click", (e) => {
