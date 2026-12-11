@@ -712,7 +712,32 @@ html[data-theme="light"] .theme-toggle-btn .icon-moon { display: block; }
 .tag-ark { color: var(--warn-text); border-color: var(--warn-border); background: var(--warn-bg); }
 .tag-safe { color: var(--safe-text); border-color: var(--safe-border); background: var(--safe-bg); }
 .tag-subset { color: var(--subset-text); border-color: var(--subset-border); background: var(--subset-bg); }
-.tag-pickle { color: var(--danger-text); border-color: var(--danger-border); background: var(--danger-bg); }
+.tag-official { color: var(--subset-text); border-color: var(--subset-border); background: var(--subset-bg); font-weight: 600; }
+.tag-community { color: var(--warn-text); border-color: var(--warn-border); background: var(--warn-bg); }
+.tag-pickle { color: var(--danger-text); border-color: var(--danger-border); background: var(--danger-bg); font-weight: 600; }
+.tag-pycode { color: var(--warn-text); border-color: var(--warn-border); background: var(--warn-bg); font-weight: 600; }
+
+.security-banner {
+  border-radius: 9px;
+  padding: 11px 13px;
+  font-size: 0.79rem;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.security-banner.sb-danger {
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  color: var(--danger-text);
+}
+.security-banner.sb-warn {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+}
+.security-banner strong { font-weight: 600; }
+.security-banner code { font-size: 0.75rem; opacity: 0.92; }
 
 /* v0.2 Slice Coverage Strip */
 .slice-strip {

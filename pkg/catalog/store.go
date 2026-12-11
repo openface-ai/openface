@@ -55,6 +55,10 @@ type Entry struct {
 	TrackerScrapedAt time.Time         `json:"tracker_scraped_at,omitempty"`
 	Health           HealthStatus      `json:"health"`
 	VerifiedWitness  int               `json:"verified_witnesses"`
+	VerifiedOrg      bool              `json:"verified_org"`
+	HasPickleFiles   bool              `json:"has_pickle_files,omitempty"`
+	HasPythonCode    bool              `json:"has_python_code,omitempty"`
+	PythonFiles      []string          `json:"python_files,omitempty"`
 	HasTorrentBlob   bool              `json:"has_torrent_blob"`
 	SliceHealth      *SliceHealth      `json:"slice_health,omitempty"`
 	UpdatedAt        time.Time         `json:"updated_at"`
@@ -1431,6 +1435,9 @@ func (s *Store) SubmitArchiveJobFromSource(repoType, repoID, revision, submitted
 	if len(parts) != 2 || !isSafeRepoPart(parts[0]) || !isSafeRepoPart(parts[1]) {
 		return nil, errors.New("catalog: repo_id must be a valid org/name identifier")
 	}
+	if err := TyposquatError(repoID); err != nil {
+		return nil, err
+	}
 	if repoType != "dataset" {
 		repoType = "model"
 	}
@@ -1641,7 +1648,7 @@ func (s *Store) ExportSnapshotJSONL() ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	for _, k := range keys {
-		if err := enc.Encode(s.entries[k]); err != nil {
+		if err := enc.Encode(cloneEntry(s.entries[k])); err != nil {
 			return nil, err
 		}
 	}
@@ -1985,6 +1992,15 @@ func (s *Store) saveLocked() error {
 func cloneEntry(e *Entry) *Entry {
 	cp := *e
 	cp.SliceHealth = cloneSliceHealth(e.SliceHealth)
+	cp.VerifiedOrg = IsOfficialOrg(e.Manifest.RepoID)
+	eff := manifest.EffectiveSecurity(e.Manifest)
+	cp.HasPickleFiles = eff.HasPickleFiles
+	cp.HasPythonCode = eff.HasPythonCode
+	if len(eff.PythonFiles) > 0 {
+		cp.PythonFiles = append([]string(nil), eff.PythonFiles...)
+	} else {
+		cp.PythonFiles = nil
+	}
 	return &cp
 }
 

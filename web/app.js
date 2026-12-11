@@ -736,6 +736,48 @@ function renderRowActions(entry, idx) {
   `;
 }
 
+function entryHasPickle(entry) {
+  const m = entry?.manifest || {};
+  return Boolean(entry?.has_pickle_files || m.security?.has_pickle_files);
+}
+
+function entryHasPythonCode(entry) {
+  const m = entry?.manifest || {};
+  if (entry?.has_python_code || m.security?.has_python_code) return true;
+  return (m.files || []).some((f) => /\.(py|pyc|pyo)$/i.test(String(f.path || "")));
+}
+
+function entryPythonFiles(entry) {
+  const m = entry?.manifest || {};
+  if (Array.isArray(entry?.python_files) && entry.python_files.length) return entry.python_files;
+  if (Array.isArray(m.security?.python_files) && m.security.python_files.length) return m.security.python_files;
+  return (m.files || []).map((f) => f.path).filter((p) => /\.(py|pyc|pyo)$/i.test(String(p || "")));
+}
+
+function renderOrgBadge(entry, verbose = false) {
+  if (entry.verified_org) {
+    return `<span class="tag-chip tag-official" title="Organization is on OpenFace's curated Official Org allowlist">✓ Official Org</span>`;
+  }
+  const tier = entry?.manifest?.tier;
+  if (verbose || tier === 2) {
+    const lbl = verbose ? "Community / Unverified Org" : "Community Org";
+    return `<span class="tag-chip tag-community" title="Not on the Official Org allowlist — verify publisher identity and files before loading weights">⚠ ${lbl}</span>`;
+  }
+  return "";
+}
+
+function renderSecurityChips(entry) {
+  const out = [];
+  if (entryHasPickle(entry)) {
+    out.push(`<span class="tag-chip tag-pickle" title="Contains legacy PyTorch/pickle weight files (.bin/.pt/.pkl) which can execute arbitrary code when loaded">⚠ Pickle</span>`);
+  }
+  if (entryHasPythonCode(entry)) {
+    const pyFiles = entryPythonFiles(entry);
+    out.push(`<span class="tag-chip tag-pycode" title="Contains custom Python code (${pyFiles.length} .py file${pyFiles.length === 1 ? "" : "s"}) executed by trust_remote_code=True">⚠ Custom .py</span>`);
+  }
+  return out.join("");
+}
+
 function renderCatalog() {
   const box = $("#catalog-container");
   box.className = state.layout === "grid" ? "catalog-grid" : "catalog-list";
@@ -750,7 +792,7 @@ function renderCatalog() {
       const m = entry.manifest;
       const tierChip = m.tier === 0 ? `<span class="tag-chip tag-ark">Tier 0 Ark</span>` : `<span class="tag-chip">Tier ${m.tier}</span>`;
       const stateChip = entry.has_torrent_blob
-        ? `<span class="tag-chip tag-safe">Verified .torrent</span>`
+        ? `<span class="tag-chip tag-safe" title="Cryptographically matched to upstream commit SHA-256 + Ed25519 witness attestation">Hash-Verified</span>`
         : `<span class="tag-chip">Ark Target</span>`;
 
       return `
@@ -763,9 +805,11 @@ function renderCatalog() {
           <div class="repo-card-meta">
             <span class="tag-chip">${escapeHTML(m.repo_type.toUpperCase())}</span>
             ${tierChip}
+            ${renderOrgBadge(entry, false)}
             <span class="tag-chip">${escapeHTML(m.license || "unknown")}</span>
             <span class="tag-chip">${formatBytes(m.total_size_bytes)}</span>
             ${stateChip}
+            ${renderSecurityChips(entry)}
           </div>
           <div class="repo-card-foot">
             ${renderStatusBadge(entry)}
@@ -781,7 +825,7 @@ function renderCatalog() {
     const m = entry.manifest;
     const tierChip = m.tier === 0 ? `<span class="tag-chip tag-ark">Tier 0</span>` : `<span class="tag-chip">T${m.tier}</span>`;
     const verifiedChip = entry.has_torrent_blob
-      ? `<span class="tag-chip tag-safe">Verified</span>`
+      ? `<span class="tag-chip tag-safe" title="Cryptographically matched to upstream commit SHA-256 + Ed25519 witness attestation">Hash-Verified</span>`
       : `<span class="tag-chip">Target</span>`;
 
     return `
@@ -792,7 +836,9 @@ function renderCatalog() {
             ${renderSubsetChip(m)}
             <span class="tag-chip">${escapeHTML(m.repo_type)}</span>
             ${tierChip}
+            ${renderOrgBadge(entry, false)}
             ${verifiedChip}
+            ${renderSecurityChips(entry)}
           </div>
           <div class="repo-desc">${escapeHTML(m.summary || "Open-source AI repository tracked in OpenFace.")}</div>
         </div>
@@ -1061,8 +1107,52 @@ function openAssetDrawer(entry, syncURL = true) {
     `;
   }
 
+  const hasPickle = entryHasPickle(entry);
+  const hasPy = entryHasPythonCode(entry);
+  const pyFiles = entryPythonFiles(entry);
+  const securityBanners = [];
+  if (!entry.verified_org) {
+    securityBanners.push(`
+      <div class="security-banner sb-warn">
+        <strong>⚠ Community / Unverified Organization</strong>
+        <span>Hash-Verified confirms files match the upstream Git commit, not publisher identity. Verify this author before loading weights.</span>
+      </div>
+    `);
+  }
+  if (hasPickle) {
+    const pkList = (m.security?.pickle_files || []).slice(0, 4).map((p) => `<code>${escapeHTML(p)}</code>`).join(", ");
+    securityBanners.push(`
+      <div class="security-banner sb-danger">
+        <strong>⚠ Legacy Pickle Weights Detected</strong>
+        <span>Contains executable pickle serialization files (${pkList || ".bin/.pt/.pkl"}). Prefer <code>.safetensors</code> or <code>.gguf</code> when available.</span>
+      </div>
+    `);
+  }
+  if (hasPy) {
+    const pyList = pyFiles.slice(0, 5).map((p) => `<code>${escapeHTML(p)}</code>`).join(", ");
+    const pyMore = pyFiles.length > 5 ? ` (+${pyFiles.length - 5} more)` : "";
+    securityBanners.push(`
+      <div class="security-banner sb-warn">
+        <strong>⚠ Custom Python Code Detected (<code>trust_remote_code</code>)</strong>
+        <span>Includes ${pyFiles.length} Python file${pyFiles.length === 1 ? "" : "s"}: ${pyList}${pyMore}. Inspect code in the Files tab before running with <code>trust_remote_code=True</code>.</span>
+      </div>
+    `);
+  }
+
+  const safetyLabels = [];
+  if (hasPickle) safetyLabels.push("Pickle");
+  if (hasPy) safetyLabels.push("Custom .py");
+  const safetySummary = safetyLabels.length ? safetyLabels.join(" + ") : "Safe";
+
   $("#drawer-body").innerHTML = `
+    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+      ${renderOrgBadge(entry, true)}
+      ${entry.has_torrent_blob ? `<span class="tag-chip tag-safe">Hash-Verified</span>` : ""}
+      ${renderSecurityChips(entry)}
+    </div>
     <p class="subcopy">${escapeHTML(m.summary || "Tracked under OpenFace Canonical Packing Spec v1.")}</p>
+
+    ${securityBanners.join("")}
 
     <div class="drawer-stats">
       <div class="dstat">
@@ -1075,7 +1165,7 @@ function openAssetDrawer(entry, syncURL = true) {
       </div>
       <div class="dstat">
         <span>License &amp; Safety</span>
-        <strong>${escapeHTML(m.license || "unknown")} · ${m.security?.has_pickle_files ? "Pickle" : "Safe"}</strong>
+        <strong>${escapeHTML(m.license || "unknown")} · ${escapeHTML(safetySummary)}</strong>
       </div>
     </div>
 

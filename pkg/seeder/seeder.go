@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/torrentpack"
@@ -54,7 +55,9 @@ type Config struct {
 	DisableRebalance        bool          // Set true to disable automatic over-replicated -> endangered Tier-0 swaps
 	OverReplicatedThreshold int           // Eviction eligibility threshold (default 25 active seeders)
 	EndangeredThreshold     int           // Rescue trigger threshold for Tier-0 repos (default 3 active seeders)
-	MinHoldDuration         time.Duration // Minimum hold time before an adopted repo can be swapped (0 = 30m default; <0 = no hold)
+	MinHoldDuration         time.Duration   // Minimum hold time before an adopted repo can be swapped (0 = 30m default; <0 = no hold)
+	TrustedWitnesses        map[string]bool // Optional explicit Ed25519 witness public key set (hex); defaults to OpenFace pins when CatalogAPI is openface.co
+	AllowUnverified         bool            // Set true to allow adopting manifests without trusted Ed25519 witness attestation
 	DryRun                  bool
 }
 
@@ -63,6 +66,8 @@ type Daemon struct {
 	cfg              Config
 	httpClient       *http.Client
 	p2pEngine        *p2p.Engine
+	trustedWitnesses map[string]bool
+	enforceWitness   bool
 	adopted          map[string]adoptedRepo // infohash_v2 -> adopted repo (full or sliced)
 	usedBytes        int64
 	progress         map[string]*transferTracker // key (torrent name or infohash) -> progress state
@@ -157,11 +162,27 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 		}
 	}
 
+	var trusted map[string]bool
+	var enforce bool
+	if len(cfg.TrustedWitnesses) > 0 {
+		trusted = make(map[string]bool, len(cfg.TrustedWitnesses))
+		for k, v := range cfg.TrustedWitnesses {
+			if v {
+				trusted[strings.ToLower(strings.TrimSpace(k))] = true
+			}
+		}
+		enforce = true
+	} else {
+		trusted, enforce = manifest.ResolveTrustedWitnessKeys(cfg.CatalogAPI, "")
+	}
+
 	d := &Daemon{
-		cfg:        cfg,
-		httpClient: &http.Client{Timeout: 30 * time.Second},
-		adopted:    make(map[string]adoptedRepo),
-		progress:   make(map[string]*transferTracker),
+		cfg:              cfg,
+		httpClient:       &http.Client{Timeout: 30 * time.Second},
+		trustedWitnesses: trusted,
+		enforceWitness:   enforce,
+		adopted:          make(map[string]adoptedRepo),
+		progress:         make(map[string]*transferTracker),
 	}
 	if cfg.EnableEmbeddedP2P && !cfg.DryRun {
 		eng, err := p2p.NewEngine(p2p.Config{
@@ -769,6 +790,16 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 	ih := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
 	if !isHex64(ih) {
 		return fmt.Errorf("invalid infohash_v2 %q", entry.Manifest.InfoHashV2)
+	}
+	if !d.cfg.AllowUnverified {
+		if entry.Manifest.HasInvalidAttestation() {
+			return fmt.Errorf("SECURITY: rejected tampered manifest for %s (invalid Ed25519 signature)", entryLabel(entry))
+		}
+		if d.enforceWitness {
+			if _, ok := entry.Manifest.VerifyTrustedWitness(d.trustedWitnesses); !ok {
+				return fmt.Errorf("SECURITY: rejected unverified manifest for %s (no valid signature from a trusted witness)", entryLabel(entry))
+			}
+		}
 	}
 	safeName := safeArtifactName(entry.Manifest.RepoID, entry.Manifest.Subset)
 	manifestDir := filepath.Join(d.cfg.DataDir, "manifests")

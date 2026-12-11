@@ -36,7 +36,7 @@ import (
 	"github.com/openface-ai/openface/pkg/worker"
 )
 
-const version = "0.2.9"
+const version = "0.3.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -132,8 +132,11 @@ func cmdPull(args []string) error {
 	latencyPad := fs.String("latency-pad", os.Getenv("LATENCY_PAD_MS"), "Optional P2P/DHT outbound RTT padding to resist timing geolocation (e.g. 50ms-200ms)")
 	forceSeed := fs.Bool("seed", false, "Enable and register this pulled repo for zero-copy background seeding")
 	noSeed := fs.Bool("no-seed", false, "Skip background seeding and opt-in prompt after pull")
+	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex) overriding built-in OpenFace witness pins")
+	allowUnverified := fs.Bool("allow-unverified", false, "Allow pulling a catalog manifest without a verified trusted Ed25519 witness signature (unsafe)")
+	verifyHF := fs.Bool("verify-hf", false, "Cross-check manifest revision and LFS SHA-256 checksums directly against huggingface.co before downloading")
 	token := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token for WebSeed fallback")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"p2p": true, "seed": true, "no-seed": true, "h": true, "help": true})); err != nil {
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"p2p": true, "seed": true, "no-seed": true, "allow-unverified": true, "verify-hf": true, "h": true, "help": true})); err != nil {
 		return err
 	}
 	if *repoID == "" && fs.NArg() > 0 {
@@ -175,9 +178,27 @@ func cmdPull(args []string) error {
 		resp.Body.Close()
 	}
 
-	if entry != nil && entry.Manifest.Security.HasPickleFiles {
-		fmt.Fprintf(os.Stderr, "[SECURITY WARNING] %s contains Python pickle weight files (%s). Inspect before loading with PyTorch or prefer safetensors.\n",
-			entry.Manifest.RepoID, entry.Manifest.Security.Status)
+	if !catalog.IsOfficialOrg(*repoID) {
+		fmt.Fprintf(os.Stderr, "[PROVENANCE NOTICE] %s is from a community (non-allowlisted) organization. Verify publisher identity before loading weights.\n", *repoID)
+	}
+
+	if entry != nil && (entry.HasTorrentBlob || len(entry.Manifest.Files) > 0) {
+		if err := verifyEntryWitness(entry, *repoType, *repoID, *subset, *catalogAPI, *trustedWitnesses, *allowUnverified, os.Stderr); err != nil {
+			return err
+		}
+		if *verifyHF {
+			hfVerifier := hfclient.NewClient(*token)
+			fmt.Printf("[openface] cross-checking %s@%s LFS SHA-256 digests directly against huggingface.co...\n",
+				*repoID, entry.Manifest.Revision[:min(12, len(entry.Manifest.Revision))])
+			if err := verifyManifestAgainstHF(ctx, hfVerifier, *repoType, *repoID, entry.Manifest); err != nil {
+				return err
+			}
+			fmt.Printf("[openface] upstream Hugging Face cross-check passed (%d files verified)\n", len(entry.Manifest.Files))
+		}
+	}
+
+	if entry != nil {
+		printSecurityWarnings(entry.Manifest.RepoID, manifest.EffectiveSecurity(entry.Manifest), os.Stderr)
 	}
 
 	// Mode A: Native embedded BitTorrent P2P + WebSeed swarm pull
@@ -187,7 +208,9 @@ func cmdPull(args []string) error {
 		if r, _, err := mirror.GetWithFailover(ctx, metaClient, apiMirrors, fmt.Sprintf("/api/v1/torrents/%s.torrent", entry.Manifest.InfoHashV2)); err == nil {
 			if r.StatusCode == http.StatusOK {
 				raw, _ := io.ReadAll(io.LimitReader(r.Body, 32<<20))
-				if _, gotV2, verr := torrentpack.VerifyTorrentInfoHashes(raw); verr == nil && strings.EqualFold(gotV2, entry.Manifest.InfoHashV2) {
+				if gotV1, gotV2, verr := torrentpack.VerifyTorrentInfoHashes(raw); verr == nil &&
+					strings.EqualFold(gotV2, entry.Manifest.InfoHashV2) &&
+					(entry.Manifest.InfoHashV1 == "" || strings.EqualFold(gotV1, entry.Manifest.InfoHashV1)) {
 					tBytes = raw
 				}
 			}
@@ -293,11 +316,13 @@ func cmdPull(args []string) error {
 		if err != nil {
 			return err
 		}
+		var hfFileEntries []manifest.FileEntry
 		for _, te := range tree {
 			sha := ""
 			if te.LFS != nil {
 				sha = te.LFS.OID
 			}
+			hfFileEntries = append(hfFileEntries, manifest.FileEntry{Path: te.Path, SizeBytes: te.Size, SHA256: sha})
 			files = append(files, pullFile{
 				path:   te.Path,
 				size:   te.Size,
@@ -305,6 +330,7 @@ func cmdPull(args []string) error {
 				urls:   []string{hf.ResolveFileURL(*repoType, *repoID, rev, te.Path)},
 			})
 		}
+		printSecurityWarnings(*repoID, manifest.AuditSecurity(hfFileEntries), os.Stderr)
 	}
 
 	fmt.Printf("[openface] fast-pulling %d files (%dx parallel range streams) -> %s\n", len(files), *concurrency, *outDir)
@@ -1492,6 +1518,8 @@ func cmdServe(args []string) error {
 	concurrency := fs.Int("concurrency", fastfetch.DefaultConcurrency, "Parallel multi-range HTTP connections per file")
 	enableP2P := fs.Bool("p2p", false, "Enable embedded BitTorrent P2P + DHT selective file engine alongside parallel WebSeeds")
 	latencyPad := fs.String("latency-pad", os.Getenv("LATENCY_PAD_MS"), "Optional P2P/DHT outbound RTT padding to resist timing geolocation (e.g. 50ms-200ms)")
+	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex) overriding built-in OpenFace witness pins")
+	allowUnverified := fs.Bool("allow-unverified", false, "Allow serving catalog manifests without a verified trusted Ed25519 witness signature (unsafe)")
 	hfToken := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token (sent strictly to huggingface.co only)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -1503,6 +1531,10 @@ func cmdServe(args []string) error {
 	}
 	srv.Concurrency = *concurrency
 	srv.AuthToken = *hfToken
+	if strings.TrimSpace(*trustedWitnesses) != "" {
+		srv.TrustedWitnesses = manifest.ParseTrustedWitnessKeys(*trustedWitnesses)
+	}
+	srv.AllowUnverified = *allowUnverified
 
 	if *enableP2P {
 		padMin, padMax, padErr := p2p.ParseLatencyPad(*latencyPad)
@@ -1695,6 +1727,111 @@ func reorderFlags(args []string, boolFlags map[string]bool) []string {
 		pos = append(pos, a)
 	}
 	return append(flags, pos...)
+}
+
+func printSecurityWarnings(repoID string, sec manifest.SecurityAudit, out io.Writer) {
+	if out == nil {
+		return
+	}
+	if sec.HasPickleFiles {
+		fmt.Fprintf(out, "[SECURITY WARNING] %s contains Python pickle weight files (%s). Inspect before loading with PyTorch or prefer .safetensors/.gguf.\n",
+			repoID, sec.Status)
+	}
+	if sec.HasPythonCode {
+		preview := sec.PythonFiles
+		extra := ""
+		if len(preview) > 5 {
+			extra = fmt.Sprintf(" (+%d more)", len(preview)-5)
+			preview = preview[:5]
+		}
+		fmt.Fprintf(out, "[SECURITY WARNING] %s contains %d custom Python file(s) (%s%s) used by trust_remote_code=True. Audit all .py files before executing.\n",
+			repoID, len(sec.PythonFiles), strings.Join(preview, ", "), extra)
+	}
+}
+
+func verifyEntryWitness(entry *catalog.Entry, wantType, wantRepoID, wantSubset, catalogAPI, trustedCSV string, allowUnverified bool, warnOut io.Writer) error {
+	if entry == nil {
+		return nil
+	}
+	// Cryptographically bind signed manifest identity to the exact repo requested (defeats mirror repo-swap attacks).
+	gotType := strings.ToLower(strings.TrimSpace(entry.Manifest.RepoType))
+	if gotType == "" {
+		gotType = "model"
+	}
+	expType := strings.ToLower(strings.TrimSpace(wantType))
+	if expType == "" {
+		expType = "model"
+	}
+	if wantRepoID != "" && (!strings.EqualFold(strings.Trim(entry.Manifest.RepoID, "/"), strings.Trim(wantRepoID, "/")) || gotType != expType) {
+		return fmt.Errorf("SECURITY: rejected substituted manifest — requested %s:%s but gateway returned %s:%s",
+			expType, wantRepoID, gotType, entry.Manifest.RepoID)
+	}
+	if strings.TrimSpace(wantSubset) != "" && !strings.EqualFold(strings.TrimSpace(entry.Manifest.Subset), strings.TrimSpace(wantSubset)) {
+		return fmt.Errorf("SECURITY: rejected substituted subset — requested %q but gateway returned %q",
+			wantSubset, entry.Manifest.Subset)
+	}
+
+	trustedKeys, enforce := manifest.ResolveTrustedWitnessKeys(catalogAPI, trustedCSV)
+	if !allowUnverified && entry.Manifest.HasInvalidAttestation() {
+		return fmt.Errorf("SECURITY: rejected manifest for %s — invalid/tampered Ed25519 witness signature detected (pass --allow-unverified to override)", entry.Manifest.RepoID)
+	}
+	if !enforce {
+		return nil
+	}
+	witnessID, ok := entry.Manifest.VerifyTrustedWitness(trustedKeys)
+	if ok {
+		if warnOut != nil {
+			fmt.Fprintf(warnOut, "[openface] Ed25519 witness verified (%s) for %s\n", witnessID, entry.Manifest.RepoID)
+		}
+		return nil
+	}
+	if allowUnverified {
+		if warnOut != nil {
+			fmt.Fprintf(warnOut, "[SECURITY WARNING] proceeding without trusted Ed25519 witness signature for %s (--allow-unverified)\n", entry.Manifest.RepoID)
+		}
+		return nil
+	}
+	return fmt.Errorf("SECURITY: rejected manifest for %s — no valid Ed25519 signature from a trusted witness (override with --trusted-witnesses or --allow-unverified)", entry.Manifest.RepoID)
+}
+
+func verifyManifestAgainstHF(ctx context.Context, hf *hfclient.Client, repoType, repoID string, m manifest.Manifest) error {
+	if strings.TrimSpace(m.Revision) == "" {
+		return fmt.Errorf("SECURITY: cannot cross-check %s against Hugging Face — manifest revision is empty", repoID)
+	}
+	upstream := make(map[string]hfclient.TreeEntry)
+	if len(m.IncludePrefixes) > 0 {
+		for _, pref := range m.IncludePrefixes {
+			partTree, err := hf.FetchRepoTreePrefix(ctx, repoType, repoID, m.Revision, pref)
+			if err != nil {
+				return fmt.Errorf("SECURITY: upstream Hugging Face cross-check failed for %s@%s (%s): %w", repoID, m.Revision, pref, err)
+			}
+			for _, te := range partTree {
+				upstream[strings.TrimPrefix(te.Path, "/")] = te
+			}
+		}
+	} else {
+		tree, err := hf.FetchRepoTree(ctx, repoType, repoID, m.Revision)
+		if err != nil {
+			return fmt.Errorf("SECURITY: upstream Hugging Face cross-check failed for %s@%s: %w", repoID, m.Revision, err)
+		}
+		for _, te := range tree {
+			upstream[strings.TrimPrefix(te.Path, "/")] = te
+		}
+	}
+	for _, f := range m.Files {
+		rel := strings.TrimPrefix(f.Path, "/")
+		te, ok := upstream[rel]
+		if !ok {
+			return fmt.Errorf("SECURITY: upstream Hugging Face cross-check mismatch — file %q not found in %s@%s", rel, repoID, m.Revision)
+		}
+		if te.Size > 0 && f.SizeBytes > 0 && te.Size != f.SizeBytes {
+			return fmt.Errorf("SECURITY: upstream Hugging Face size mismatch for %s (manifest=%d upstream=%d)", rel, f.SizeBytes, te.Size)
+		}
+		if te.LFS != nil && te.LFS.OID != "" && f.SHA256 != "" && !strings.EqualFold(te.LFS.OID, f.SHA256) {
+			return fmt.Errorf("SECURITY: upstream Hugging Face LFS SHA-256 mismatch for %s (manifest=%s upstream=%s)", rel, f.SHA256, te.LFS.OID)
+		}
+	}
+	return nil
 }
 
 func maxFloat(a, b float64) float64 {

@@ -54,11 +54,15 @@ type FileEntry struct {
 	Format     string `json:"format,omitempty"`
 }
 
-// SecurityAudit flags potentially dangerous executable weight formats (e.g. Python pickle).
+// SecurityAudit flags potentially dangerous executable weight formats (e.g. Python pickle)
+// and custom Python code files (.py) executed via trust_remote_code=True.
+// New v0.3 fields use omitempty so existing v0.2 Ed25519 manifest digests remain 100% valid.
 type SecurityAudit struct {
-	Status         string   `json:"status"` // "safe", "caution_pickle", "unknown"
+	Status         string   `json:"status"` // "safe", "caution_pickle", "caution_python_code", "caution_pickle_and_code", "unknown"
 	HasPickleFiles bool     `json:"has_pickle_files"`
 	PickleFiles    []string `json:"pickle_files,omitempty"`
+	HasPythonCode  bool     `json:"has_python_code,omitempty"`
+	PythonFiles    []string `json:"python_files,omitempty"`
 	Notes          string   `json:"notes,omitempty"`
 }
 
@@ -80,29 +84,95 @@ var pickleExtensions = map[string]bool{
 	".joblib": true,
 }
 
-// AuditSecurity inspects all file entries for pickle-based executable serialization formats.
+var pythonCodeExtensions = map[string]bool{
+	".py":  true,
+	".pyc": true,
+	".pyo": true,
+}
+
+// AuditSecurity inspects all file entries for pickle-based executable serialization formats
+// and custom Python code files (.py) invoked when trust_remote_code=True.
 func AuditSecurity(files []FileEntry) SecurityAudit {
-	var risky []string
+	var riskyPickle []string
+	var riskyPython []string
 	for _, f := range files {
 		ext := strings.ToLower(filepath.Ext(f.Path))
 		if pickleExtensions[ext] {
-			risky = append(risky, f.Path)
+			riskyPickle = append(riskyPickle, f.Path)
+		}
+		if pythonCodeExtensions[ext] {
+			riskyPython = append(riskyPython, f.Path)
 		}
 	}
-	if len(risky) > 0 {
-		sort.Strings(risky)
+	sort.Strings(riskyPickle)
+	sort.Strings(riskyPython)
+
+	hasPickle := len(riskyPickle) > 0
+	hasPython := len(riskyPython) > 0
+	switch {
+	case hasPickle && hasPython:
+		return SecurityAudit{
+			Status:         "caution_pickle_and_code",
+			HasPickleFiles: true,
+			PickleFiles:    riskyPickle,
+			HasPythonCode:  true,
+			PythonFiles:    riskyPython,
+			Notes:          "Contains both legacy pickle weights (.bin/.pt/.pkl) and custom Python code (.py / trust_remote_code). Inspect all code and prefer .safetensors or .gguf.",
+		}
+	case hasPickle:
 		return SecurityAudit{
 			Status:         "caution_pickle",
 			HasPickleFiles: true,
-			PickleFiles:    risky,
+			PickleFiles:    riskyPickle,
 			Notes:          "Contains legacy PyTorch/pickle files (.bin/.pt/.pkl) which can execute arbitrary code when loaded. Prefer .safetensors or .gguf.",
 		}
+	case hasPython:
+		return SecurityAudit{
+			Status:        "caution_python_code",
+			HasPythonCode: true,
+			PythonFiles:   riskyPython,
+			Notes:         "Contains custom Python files (.py) executed when trust_remote_code=True. Audit every .py file before running.",
+		}
+	default:
+		return SecurityAudit{
+			Status:         "safe",
+			HasPickleFiles: false,
+			Notes:          "No pickle-based executable weights or custom Python code detected.",
+		}
 	}
-	return SecurityAudit{
-		Status:         "safe",
-		HasPickleFiles: false,
-		Notes:          "No pickle-based executable weight files detected.",
+}
+
+// EffectiveSecurity merges a manifest's stored SecurityAudit with a fresh scan of m.Files
+// without mutating m (preserving Ed25519 signatures on older v0.2 manifests that lacked has_python_code).
+func EffectiveSecurity(m Manifest) SecurityAudit {
+	sec := m.Security
+	if len(m.Files) == 0 {
+		return sec
 	}
+	scanned := AuditSecurity(m.Files)
+	if scanned.HasPickleFiles && !sec.HasPickleFiles {
+		sec.HasPickleFiles = true
+		sec.PickleFiles = scanned.PickleFiles
+	} else if len(sec.PickleFiles) == 0 && len(scanned.PickleFiles) > 0 {
+		sec.PickleFiles = scanned.PickleFiles
+	}
+	if scanned.HasPythonCode && !sec.HasPythonCode {
+		sec.HasPythonCode = true
+		sec.PythonFiles = scanned.PythonFiles
+	} else if len(sec.PythonFiles) == 0 && len(scanned.PythonFiles) > 0 {
+		sec.PythonFiles = scanned.PythonFiles
+	}
+	switch {
+	case sec.HasPickleFiles && sec.HasPythonCode:
+		sec.Status = "caution_pickle_and_code"
+	case sec.HasPickleFiles:
+		sec.Status = "caution_pickle"
+	case sec.HasPythonCode:
+		sec.Status = "caution_python_code"
+	case sec.Status == "":
+		sec.Status = "safe"
+	}
+	return sec
 }
 
 // DetectFormat normalizes a file's extension into a human-friendly ML format tag.

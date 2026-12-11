@@ -137,7 +137,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":               "ok",
 			"service":              "openface-api",
-			"version":              "0.2.9",
+			"version":              "0.3.0",
 			"publish_auth_enabled": len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "",
 			"time":                 time.Now().UTC(),
 		})

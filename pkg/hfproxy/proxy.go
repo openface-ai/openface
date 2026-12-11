@@ -38,14 +38,16 @@ type P2PTorrentFetcher interface {
 // Server serves Hugging Face Hub compatible endpoints backed by local verified cache,
 // native BitTorrent P2P swarm, and parallel multi-range WebSeed acceleration.
 type Server struct {
-	CatalogAPI  string // e.g. "http://127.0.0.1:8080" or "https://openface.co"
-	CacheDir    string
-	UpstreamHF  string
-	AuthToken   string // Optional HF_TOKEN (sent strictly to huggingface.co only)
-	Concurrency int
-	HTTPClient  *http.Client
-	LocalStore  *catalog.Store
-	P2P         P2PFileFetcher // Optional embedded BitTorrent P2P engine
+	CatalogAPI       string // e.g. "http://127.0.0.1:8080" or "https://openface.co"
+	CacheDir         string
+	UpstreamHF       string
+	AuthToken        string // Optional HF_TOKEN (sent strictly to huggingface.co only)
+	Concurrency      int
+	HTTPClient       *http.Client
+	LocalStore       *catalog.Store
+	P2P              P2PFileFetcher  // Optional embedded BitTorrent P2P engine
+	TrustedWitnesses map[string]bool // Optional explicit Ed25519 witness key set (hex)
+	AllowUnverified  bool            // Set true to bypass Ed25519 witness verification on remote catalogs
 }
 
 // NewServer constructs a high-speed drop-in HF_ENDPOINT compatibility proxy.
@@ -372,6 +374,35 @@ func (s *Server) lookupEntry(ctx context.Context, repoType, repoID string) (*cat
 	var e catalog.Entry
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 25<<20)).Decode(&e); err != nil {
 		return nil, false
+	}
+	// Cryptographically bind returned manifest identity to the exact requested repo (defeats mirror substitution attacks).
+	gotType := strings.ToLower(strings.TrimSpace(e.Manifest.RepoType))
+	if gotType == "" {
+		gotType = "model"
+	}
+	if !strings.EqualFold(strings.Trim(e.Manifest.RepoID, "/"), strings.Trim(repoID, "/")) || gotType != strings.ToLower(repoType) {
+		log.Printf("[hfproxy] SECURITY: rejected substituted manifest for %s:%s (gateway returned %s:%s)", repoType, repoID, gotType, e.Manifest.RepoID)
+		return nil, false
+	}
+	if !s.AllowUnverified {
+		if e.Manifest.HasInvalidAttestation() {
+			log.Printf("[hfproxy] SECURITY: rejected tampered manifest signature for %s", repoID)
+			return nil, false
+		}
+		var trusted map[string]bool
+		var enforce bool
+		if len(s.TrustedWitnesses) > 0 {
+			trusted = s.TrustedWitnesses
+			enforce = true
+		} else {
+			trusted, enforce = manifest.ResolveTrustedWitnessKeys(s.CatalogAPI, "")
+		}
+		if enforce && (e.HasTorrentBlob || len(e.Manifest.Files) > 0) {
+			if _, ok := e.Manifest.VerifyTrustedWitness(trusted); !ok {
+				log.Printf("[hfproxy] SECURITY: rejected unverified manifest for %s from %s (no trusted Ed25519 witness signature)", repoID, s.CatalogAPI)
+				return nil, false
+			}
+		}
 	}
 	return &e, true
 }

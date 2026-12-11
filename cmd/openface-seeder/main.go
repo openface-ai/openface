@@ -15,16 +15,19 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/openface-ai/openface/pkg/manifest"
 	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/seeder"
 	"github.com/openface-ai/openface/pkg/updater"
 )
 
-const version = "0.2.9"
+const version = "0.3.0"
 
 func main() {
 	api := flag.String("api", envOr("OPENFACE_API", "https://openface.co"), "OpenFace catalog API URL")
 	mirrorsStr := flag.String("mirrors", envOr("OPENFACE_MIRRORS", ""), "Optional comma-separated failover mirror URLs (default: automatic global HTTPS mirrors when using openface.co)")
+	trustedWitnessesCSV := flag.String("trusted-witnesses", envOr("OPENFACE_TRUSTED_WITNESSES", ""), "Optional comma-separated Ed25519 witness public keys (hex) overriding OpenFace's pinned witnesses")
+	allowUnverified := flag.Bool("allow-unverified", envOr("OPENFACE_ALLOW_UNVERIFIED", "false") == "true", "Allow adopting manifests without a trusted Ed25519 witness signature (unsafe)")
 	peerID := flag.String("peer-id", envOr("OPENFACE_PEER_ID", ""), "Unique seeder node identifier")
 	region := flag.String("region", envOr("OPENFACE_REGION", "global"), "Geographic region label (e.g. eu-central, us-east)")
 	dataDir := flag.String("data-dir", envOr("OPENFACE_DATA_DIR", "/data"), "Local storage directory")
@@ -81,11 +84,21 @@ func main() {
 		extraMirrors = strings.Split(*mirrorsStr, ",")
 	}
 
+	var trustedSet map[string]bool
+	if strings.TrimSpace(*trustedWitnessesCSV) != "" {
+		trustedSet = manifest.ParseTrustedWitnessKeys(*trustedWitnessesCSV)
+		if len(trustedSet) == 0 {
+			log.Fatalf("invalid --trusted-witnesses: no valid 64-char hex Ed25519 public keys provided")
+		}
+	}
+
 	d, err := seeder.NewDaemon(seeder.Config{
 		PeerID:                  *peerID,
 		Region:                  *region,
 		CatalogAPI:              *api,
 		Mirrors:                 extraMirrors,
+		TrustedWitnesses:        trustedSet,
+		AllowUnverified:         *allowUnverified,
 		DataDir:                 *dataDir,
 		WatchDir:                resolvedWatchDir,
 		StorageBudget:           budgetBytes,
