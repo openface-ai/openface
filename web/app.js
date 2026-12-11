@@ -99,6 +99,32 @@ async function copyText(text, label = "Copied to clipboard") {
   }
 }
 
+/* ================= THEME TOGGLE (LIGHT / DARK) ================= */
+function getCurrentTheme() {
+  return document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+}
+
+function applyTheme(theme, persist = true) {
+  const next = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", next === "light" ? "#f6f7f9" : "#09090b");
+  const btn = $("#theme-toggle");
+  if (btn) {
+    const label = next === "light" ? "Switch to dark theme" : "Switch to light theme";
+    btn.setAttribute("aria-label", label);
+    btn.setAttribute("title", label);
+    btn.setAttribute("aria-pressed", String(next === "light"));
+  }
+  if (persist) {
+    try {
+      localStorage.setItem("openface-theme", next);
+    } catch {
+      // Ignore storage quota / private mode restrictions
+    }
+  }
+}
+
 /* ================= VIEW SWITCHING ================= */
 const VALID_VIEWS = new Set(["explore", "swarm", "archive", "contribute"]);
 
@@ -1177,6 +1203,11 @@ async function fetchArchiveJobs() {
 
 /* ================= WIRE EVENTS ================= */
 function wireEvents() {
+  $("#theme-toggle")?.addEventListener("click", () => {
+    const next = getCurrentTheme() === "light" ? "dark" : "light";
+    applyTheme(next, true);
+  });
+
   $$(".nav-tab").forEach((btn) => btn.addEventListener("click", () => switchView(btn.dataset.view)));
   $$("[data-view-link]").forEach((el) => {
     el.addEventListener("click", (e) => {
@@ -1459,6 +1490,8 @@ function wireEvents() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  applyTheme(getCurrentTheme(), false);
+  requestAnimationFrame(() => document.documentElement.classList.add("theme-ready"));
   readExploreStateFromURL();
   wireEvents();
   syncExploreControlsUI();
