@@ -24,6 +24,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
 // Config configures the embedded OpenFace BitTorrent P2P swarm client.
@@ -197,18 +198,43 @@ func TorrentName(raw []byte) (string, error) {
 	return name, nil
 }
 
-// AddTorrentBytes loads a canonical .torrent blob immediately (zero magnet metadata delay).
+// defaultTrackerTiers returns each DefaultTracker in its own BEP-12 tier so
+// anacrolix/torrent announces to udp://tracker.openface.co:6969/announce and all
+// backup public UDP trackers in parallel without mutating the torrent infohash.
+func defaultTrackerTiers() [][]string {
+	tiers := make([][]string, 0, len(torrentpack.DefaultTrackers))
+	for _, tr := range torrentpack.DefaultTrackers {
+		if strings.TrimSpace(tr) != "" {
+			tiers = append(tiers, []string{tr})
+		}
+	}
+	return tiers
+}
+
+// AddTorrentBytes loads a canonical .torrent blob immediately (zero magnet metadata delay)
+// and injects OpenFace's default tracker roster at runtime (preserving infohash identity).
 func (e *Engine) AddTorrentBytes(raw []byte) (*torrent.Torrent, error) {
 	mi, err := metainfo.Load(bytes.NewReader(raw))
 	if err != nil {
 		return nil, fmt.Errorf("p2p: load metainfo: %w", err)
 	}
-	return e.client.AddTorrent(mi)
+	t, err := e.client.AddTorrent(mi)
+	if err != nil {
+		return nil, err
+	}
+	t.AddTrackers(defaultTrackerTiers())
+	return t, nil
 }
 
-// AddMagnet joins a swarm by hybrid Magnet URI (with embedded trackers and BEP-19 WebSeeds).
+// AddMagnet joins a swarm by hybrid Magnet URI (with embedded trackers and BEP-19 WebSeeds)
+// and merges OpenFace's default tracker roster at runtime.
 func (e *Engine) AddMagnet(magnetURI string) (*torrent.Torrent, error) {
-	return e.client.AddMagnet(magnetURI)
+	t, err := e.client.AddMagnet(magnetURI)
+	if err != nil {
+		return nil, err
+	}
+	t.AddTrackers(defaultTrackerTiers())
+	return t, nil
 }
 
 // SeedArchive adds an OpenFace archive (preferring raw .torrent bytes over magnet) and starts
@@ -280,6 +306,7 @@ func (e *Engine) SeedExistingLocal(torrentBytes []byte) (*torrent.Torrent, error
 	if err != nil {
 		return nil, err
 	}
+	t.AddTrackers(defaultTrackerTiers())
 	<-t.GotInfo()
 	// Ensure zero files are queued for download (pure verification & seeding).
 	for _, f := range t.Files() {

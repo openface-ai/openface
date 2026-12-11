@@ -7,7 +7,6 @@
 package seeder
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -25,6 +24,7 @@ import (
 	"time"
 
 	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
@@ -40,6 +40,7 @@ type Config struct {
 	PeerID                  string
 	Region                  string
 	CatalogAPI              string        // e.g. "https://openface.co" or "http://openface-api:8080"
+	Mirrors                 []string      // Optional failover mirror base URLs (defaults to official HTTPS mirrors when CatalogAPI is https://openface.co)
 	DataDir                 string        // Local storage directory for archived repos & manifests
 	WatchDir                string        // Optional BitTorrent client watch directory for .torrent auto-load
 	StorageBudget           int64         // Max bytes this volunteer node commits to seeding
@@ -738,19 +739,22 @@ func entryLabel(entry catalog.Entry) string {
 	return entry.Manifest.RepoID
 }
 
+func (d *Daemon) apiCandidates() []string {
+	return mirror.BuildCandidateList(d.cfg.CatalogAPI, d.cfg.Mirrors)
+}
+
 func (d *Daemon) fetchEndangeredList(ctx context.Context) ([]catalog.Entry, error) {
-	u := d.cfg.CatalogAPI + "/api/v1/swarm/endangered?limit=500&verified=true"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := d.httpClient.Do(req)
+	path := "/api/v1/swarm/endangered?limit=500&verified=true"
+	resp, winner, err := mirror.GetWithFailover(ctx, d.httpClient, d.apiCandidates(), path)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s returned HTTP %d", u, resp.StatusCode)
+		return nil, fmt.Errorf("GET %s%s returned HTTP %d", winner, path, resp.StatusCode)
+	}
+	if winner != d.cfg.CatalogAPI {
+		log.Printf("[openface-seeder] failover: fetched endangered list from mirror %s", winner)
 	}
 	var payload struct {
 		Items []catalog.Entry `json:"items"`
@@ -802,16 +806,12 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 		}
 	}
 	if len(tBytes) == 0 && entry.HasTorrentBlob {
-		tURL := fmt.Sprintf("%s/api/v1/torrents/%s.torrent", d.cfg.CatalogAPI, ih)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, tURL, nil)
-		if err == nil {
-			resp, err := d.httpClient.Do(req)
-			if err == nil && resp.StatusCode == http.StatusOK {
+		tPath := fmt.Sprintf("/api/v1/torrents/%s.torrent", ih)
+		if resp, _, err := mirror.GetWithFailover(ctx, d.httpClient, d.apiCandidates(), tPath); err == nil {
+			if resp.StatusCode == http.StatusOK {
 				tBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-				resp.Body.Close()
-			} else if resp != nil {
-				resp.Body.Close()
 			}
+			resp.Body.Close()
 		}
 	}
 	if len(tBytes) == 0 {
@@ -830,8 +830,14 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 		_ = os.WriteFile(localTorrentPath, tBytes, 0o644)
 	}
 	// Only drop into external BitTorrent client watchDir for whole-archive adoption so external clients don't exceed budget!
+	// Merge DefaultTrackers (including udp://tracker.openface.co:6969/announce) into watch-dir copies
+	// while keeping the info dict and infohash 100% identical.
 	if len(allowedPaths) == 0 && d.cfg.WatchDir != "" {
-		_ = os.WriteFile(filepath.Join(d.cfg.WatchDir, safeName+".torrent"), tBytes, 0o644)
+		watchBytes := tBytes
+		if merged, mErr := torrentpack.MergeTrackersInTorrent(tBytes, torrentpack.DefaultTrackers); mErr == nil && len(merged) > 0 {
+			watchBytes = merged
+		}
+		_ = os.WriteFile(filepath.Join(d.cfg.WatchDir, safeName+".torrent"), watchBytes, 0o644)
 	}
 	if d.p2pEngine != nil {
 		if _, err := d.p2pEngine.SeedArchiveSlice(tBytes, entry.Manifest.MagnetURI, allowedPaths); err != nil {
@@ -872,12 +878,7 @@ func (d *Daemon) sendHeartbeat(ctx context.Context) error {
 		payload["slices"] = sliceReports
 	}
 	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.CatalogAPI+"/api/v1/swarm/heartbeat", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := d.httpClient.Do(req)
+	resp, winner, err := mirror.PostJSONWithFailover(ctx, d.httpClient, d.apiCandidates(), "/api/v1/swarm/heartbeat", body)
 	if err != nil {
 		return err
 	}
@@ -889,7 +890,7 @@ func (d *Daemon) sendHeartbeat(ctx context.Context) error {
 	if sig != d.lastHeartbeatSig {
 		d.lastHeartbeatSig = sig
 		log.Printf("[openface-seeder] heartbeat synced with %s (peer=%s, full=%d, slices=%d)",
-			d.cfg.CatalogAPI, d.cfg.PeerID, len(fullHashes), len(sliceReports))
+			winner, d.cfg.PeerID, len(fullHashes), len(sliceReports))
 	}
 	return nil
 }

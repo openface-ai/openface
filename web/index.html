@@ -516,12 +516,13 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   ghcr.io/openface-ai/openface-api:latest</pre>
             </div>
+            <p class="subcopy" style="margin-top:10px;font-size:12px;">Built-in failover mirrors: <a href="https://us.mirror.openface.co" target="_blank" rel="noopener">US</a> · <a href="https://nl.mirror.openface.co" target="_blank" rel="noopener">NL</a> · <a href="https://se.mirror.openface.co" target="_blank" rel="noopener">SE</a> · Tracker: <code>udp://tracker.openface.co:6969/announce</code></p>
           </div>
 
           <div class="surface-card">
             <span class="card-num">03</span>
             <h3>Install the OpenFace CLI</h3>
-            <p class="subcopy">SHA-256 verified static binaries for macOS, Linux, and Windows with parallel WebSeed pulls, native BitTorrent P2P/DHT, opt-in zero-copy auto-seeding (<code>openface seed on|off|status</code>), drop-in <code>HF_ENDPOINT</code> proxy, and HF cache seeding.</p>
+            <p class="subcopy">SHA-256 verified static binaries for macOS, Linux, and Windows with parallel WebSeed pulls, native BitTorrent P2P/DHT, automatic multi-mirror failover, opt-in zero-copy auto-seeding (<code>openface pull &lt;repo&gt; --seed</code> / <code>openface daemon on --autostart</code>), drop-in <code>HF_ENDPOINT</code> proxy, and HF cache seeding.</p>
             <div class="drawer-tabs" id="install-mode-tabs" style="margin-top:12px;margin-bottom:8px;">
               <button class="dtab active" data-install-mode="cli">CLI Only</button>
               <button class="dtab" data-install-mode="all">Full Suite (CLI + Seeder + API)</button>
@@ -580,6 +581,7 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
         <a href="/privacy.html">Privacy</a>
         <a href="/takedown.html">Takedown &amp; Licenses</a>
         <a href="/api/v1/stats" target="_blank">API</a>
+        <a href="/api/v1/mirrors" target="_blank">Mirrors</a>
         <a href="/api/v1/snapshot/catalog.jsonl" target="_blank">Snapshot</a>
       </div>
     </div>

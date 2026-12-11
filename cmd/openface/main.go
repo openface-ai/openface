@@ -28,6 +28,7 @@ import (
 	"github.com/openface-ai/openface/pkg/hfclient"
 	"github.com/openface-ai/openface/pkg/hfproxy"
 	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/seeder"
 	"github.com/openface-ai/openface/pkg/torrentpack"
@@ -35,7 +36,7 @@ import (
 	"github.com/openface-ai/openface/pkg/worker"
 )
 
-const version = "0.2.8"
+const version = "0.2.9"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -51,7 +52,7 @@ func main() {
 		err = cmdVerify(os.Args[2:])
 	case "pull":
 		err = cmdPull(os.Args[2:])
-	case "seed":
+	case "seed", "daemon":
 		err = cmdSeed(os.Args[2:])
 	case "update":
 		err = cmdUpdate(os.Args[2:])
@@ -88,8 +89,8 @@ func main() {
 
 	// Non-blocking, 24h-cached update check on interactive CLI commands (opt-out: OPENFACE_NO_UPDATE_CHECK=1).
 	switch os.Args[1] {
-	case "pull", "seed", "seed-hf-cache", "index-hf", "mirror-sync":
-		if !(os.Args[1] == "seed" && len(os.Args) > 2 && os.Args[2] == "run") {
+	case "pull", "seed", "daemon", "seed-hf-cache", "index-hf", "mirror-sync":
+		if !((os.Args[1] == "seed" || os.Args[1] == "daemon") && len(os.Args) > 2 && os.Args[2] == "run") {
 			updater.NotifyIfOutdated(version, defaultOpenFaceHome(), os.Stderr)
 		}
 	}
@@ -102,8 +103,8 @@ Usage:
   openface <command> [flags]
 
 Commands:
-  pull           Download a verified model/dataset via BitTorrent v2 P2P or parallel WebSeeds
-  seed           Manage zero-copy background seeding for pulled models (on | off | status | rm)
+  pull           Download a verified model/dataset via BitTorrent v2 P2P or parallel WebSeeds (--seed for auto-seeding)
+  seed, daemon   Manage zero-copy background seeding for pulled models (on | off | status | rm)
   update         Check for updates and atomically self-upgrade via SHA-256 verified GitHub Releases
   serve          Start drop-in local HF_ENDPOINT proxy (export HF_ENDPOINT=http://127.0.0.1:8081)
   pack           Deterministically pack a local directory into Hybrid BT v1+v2 .torrent + manifest
@@ -153,22 +154,25 @@ func cmdPull(args []string) error {
 	defer stop()
 
 	apiBase := strings.TrimRight(*catalogAPI, "/")
+	apiMirrors := mirror.BuildCandidateList(apiBase, nil)
 	metaClient := &http.Client{Timeout: 30 * time.Second}
-	entryURL := fmt.Sprintf("%s/api/v1/repos/%s/%s", apiBase, *repoType, *repoID)
+	entryPath := fmt.Sprintf("/api/v1/repos/%s/%s", *repoType, *repoID)
 	if strings.TrimSpace(*subset) != "" {
-		entryURL += "?subset=" + url.QueryEscape(strings.TrimSpace(*subset))
+		entryPath += "?subset=" + url.QueryEscape(strings.TrimSpace(*subset))
 	}
 	var entry *catalog.Entry
-	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, entryURL, nil); err == nil {
-		if resp, err := metaClient.Do(req); err == nil {
-			if resp.StatusCode == http.StatusOK {
-				var e catalog.Entry
-				if json.NewDecoder(io.LimitReader(resp.Body, 25<<20)).Decode(&e) == nil {
-					entry = &e
+	if resp, winner, err := mirror.GetWithFailover(ctx, metaClient, apiMirrors, entryPath); err == nil {
+		if resp.StatusCode == http.StatusOK {
+			var e catalog.Entry
+			if json.NewDecoder(io.LimitReader(resp.Body, 25<<20)).Decode(&e) == nil {
+				entry = &e
+				if winner != "" && winner != apiBase {
+					fmt.Printf("[openface] failover: resolved %s via mirror %s\n", *repoID, winner)
+					apiBase = winner
 				}
 			}
-			resp.Body.Close()
 		}
+		resp.Body.Close()
 	}
 
 	if entry != nil && entry.Manifest.Security.HasPickleFiles {
@@ -180,16 +184,14 @@ func cmdPull(args []string) error {
 	if *useP2P && entry != nil && entry.HasTorrentBlob {
 		fmt.Printf("[openface] joining P2P swarm for %s (seeders=%d, health=%s)...\n", *repoID, entry.SeederCount, entry.Health)
 		var tBytes []byte
-		if tReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/v1/torrents/%s.torrent", apiBase, entry.Manifest.InfoHashV2), nil); err == nil {
-			if r, err := metaClient.Do(tReq); err == nil {
-				if r.StatusCode == http.StatusOK {
-					raw, _ := io.ReadAll(io.LimitReader(r.Body, 32<<20))
-					if _, gotV2, verr := torrentpack.VerifyTorrentInfoHashes(raw); verr == nil && strings.EqualFold(gotV2, entry.Manifest.InfoHashV2) {
-						tBytes = raw
-					}
+		if r, _, err := mirror.GetWithFailover(ctx, metaClient, apiMirrors, fmt.Sprintf("/api/v1/torrents/%s.torrent", entry.Manifest.InfoHashV2)); err == nil {
+			if r.StatusCode == http.StatusOK {
+				raw, _ := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+				if _, gotV2, verr := torrentpack.VerifyTorrentInfoHashes(raw); verr == nil && strings.EqualFold(gotV2, entry.Manifest.InfoHashV2) {
+					tBytes = raw
 				}
-				r.Body.Close()
 			}
+			r.Body.Close()
 		}
 		padMin, padMax, padErr := p2p.ParseLatencyPad(*latencyPad)
 		if padErr != nil {
@@ -427,14 +429,19 @@ func cmdMirrorSync(args []string) error {
 	}
 
 	httpClient := &http.Client{Timeout: 60 * time.Second}
+	candidates := mirror.BuildCandidateList(base, nil)
 	fmt.Printf("[openface] fetching catalog snapshot from %s/api/v1/snapshot/catalog.jsonl...\n", base)
-	resp, err := httpClient.Get(base + "/api/v1/snapshot/catalog.jsonl")
+	resp, winner, err := mirror.GetWithFailover(context.Background(), httpClient, candidates, "/api/v1/snapshot/catalog.jsonl")
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("snapshot HTTP %d", resp.StatusCode)
+	}
+	if winner != "" && winner != base {
+		fmt.Printf("[openface] failover: synced catalog snapshot from %s\n", winner)
+		base = winner
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 100<<20))
 	if err != nil {

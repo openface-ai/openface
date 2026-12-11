@@ -20,10 +20,11 @@ import (
 	"github.com/openface-ai/openface/pkg/updater"
 )
 
-const version = "0.2.8"
+const version = "0.2.9"
 
 func main() {
 	api := flag.String("api", envOr("OPENFACE_API", "https://openface.co"), "OpenFace catalog API URL")
+	mirrorsStr := flag.String("mirrors", envOr("OPENFACE_MIRRORS", ""), "Optional comma-separated failover mirror URLs (default: automatic global HTTPS mirrors when using openface.co)")
 	peerID := flag.String("peer-id", envOr("OPENFACE_PEER_ID", ""), "Unique seeder node identifier")
 	region := flag.String("region", envOr("OPENFACE_REGION", "global"), "Geographic region label (e.g. eu-central, us-east)")
 	dataDir := flag.String("data-dir", envOr("OPENFACE_DATA_DIR", "/data"), "Local storage directory")
@@ -75,10 +76,16 @@ func main() {
 		resolvedWatchDir = filepath.Join(*dataDir, "watch")
 	}
 
+	var extraMirrors []string
+	if strings.TrimSpace(*mirrorsStr) != "" {
+		extraMirrors = strings.Split(*mirrorsStr, ",")
+	}
+
 	d, err := seeder.NewDaemon(seeder.Config{
 		PeerID:                  *peerID,
 		Region:                  *region,
 		CatalogAPI:              *api,
+		Mirrors:                 extraMirrors,
 		DataDir:                 *dataDir,
 		WatchDir:                resolvedWatchDir,
 		StorageBudget:           budgetBytes,

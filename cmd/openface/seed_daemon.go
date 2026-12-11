@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/openface-ai/openface/pkg/catalog"
+	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/seeder"
 	"github.com/openface-ai/openface/pkg/torrentpack"
@@ -774,11 +775,8 @@ func registerPulledRepoForSeeding(ctx context.Context, home, apiBase string, ent
 	tBytes, err := os.ReadFile(tPath)
 	if err != nil || len(tBytes) == 0 {
 		client := &http.Client{Timeout: 30 * time.Second}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(apiBase, "/")+"/api/v1/torrents/"+ih+".torrent", nil)
-		if err != nil {
-			return err
-		}
-		resp, err := client.Do(req)
+		candidates := mirror.BuildCandidateList(apiBase, nil)
+		resp, _, err := mirror.GetWithFailover(ctx, client, candidates, "/api/v1/torrents/"+ih+".torrent")
 		if err != nil {
 			return err
 		}

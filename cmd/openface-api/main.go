@@ -29,6 +29,7 @@ import (
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/mirror"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 	"github.com/openface-ai/openface/pkg/tracker"
 )
@@ -136,9 +137,19 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":               "ok",
 			"service":              "openface-api",
-			"version":              "0.2.8",
+			"version":              "0.2.9",
 			"publish_auth_enabled": len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "",
 			"time":                 time.Now().UTC(),
+		})
+	})
+
+	mux.HandleFunc("/api/v1/mirrors", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		mirrors := mirror.ListMirrors(os.Getenv("OPENFACE_EXTRA_MIRRORS"))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"count":    len(mirrors),
+			"trackers": torrentpack.DefaultTrackers,
+			"items":    mirrors,
 		})
 	})
 
