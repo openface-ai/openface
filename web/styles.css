@@ -181,6 +181,25 @@ code, pre, .mono, .mono-sm { font-family: var(--mono); }
   cursor: pointer;
 }
 .icon-btn:hover { color: var(--text); border-color: var(--border-strong); background: var(--surface); }
+
+.github-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--sans);
+  font-size: 0.81rem;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+}
+.github-btn:hover { color: var(--text); border-color: var(--border-strong); background: var(--surface); }
 .icon-btn .icon-moon { display: none; }
 html[data-theme="light"] .icon-btn .icon-sun { display: none; }
 html[data-theme="light"] .icon-btn .icon-moon { display: block; }
@@ -1034,6 +1053,8 @@ html[data-theme="light"] .icon-btn .icon-moon { display: block; }
 @media (max-width: 1080px) {
   .shell { padding: 0 32px; }
   .nav-search-trigger { display: none; }
+  .github-btn { width: 34px; padding: 0; }
+  .github-btn span { display: none; }
 }
 @media (max-width: 960px) {
   .stats-bar { grid-template-columns: repeat(2, 1fr); }
