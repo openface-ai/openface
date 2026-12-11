@@ -24,13 +24,28 @@ func makeResp(status int, body string) *http.Response {
 func TestBuildCandidateListDefaultVsCustom(t *testing.T) {
 	t.Setenv("OPENFACE_MIRRORS", "")
 
-	// Default primary automatically appends all built-in HTTPS failover mirrors.
+	// Default primary automatically appends all built-in clearnet HTTPS failover mirrors (excluding Tor .onion).
 	def := BuildCandidateList("https://openface.co/", nil)
-	if len(def) != len(DefaultMirrors) {
-		t.Fatalf("expected %d default candidates, got %d (%v)", len(DefaultMirrors), len(def), def)
+	wantClearnet := 0
+	hasTorMirror := false
+	for _, m := range DefaultMirrors {
+		if m.Network == "tor" {
+			hasTorMirror = true
+		} else {
+			wantClearnet++
+		}
+	}
+	if !hasTorMirror {
+		t.Fatalf("expected a built-in Tor .onion mirror in DefaultMirrors")
+	}
+	if len(def) != wantClearnet {
+		t.Fatalf("expected %d default clearnet candidates, got %d (%v)", wantClearnet, len(def), def)
 	}
 	if def[0] != "https://openface.co" {
 		t.Fatalf("expected primary first, got %q", def[0])
+	}
+	if all := ListMirrors(""); len(all) != len(DefaultMirrors) {
+		t.Fatalf("expected ListMirrors to expose all %d mirrors including Tor, got %d", len(DefaultMirrors), len(all))
 	}
 
 	// Custom localhost/private mirror must NOT silently append public openface.co mirrors.

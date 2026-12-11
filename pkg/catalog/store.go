@@ -59,6 +59,7 @@ type Entry struct {
 	HasPickleFiles   bool              `json:"has_pickle_files,omitempty"`
 	HasPythonCode    bool              `json:"has_python_code,omitempty"`
 	PythonFiles      []string          `json:"python_files,omitempty"`
+	FileCount        int               `json:"file_count,omitempty"`
 	HasTorrentBlob   bool              `json:"has_torrent_blob"`
 	SliceHealth      *SliceHealth      `json:"slice_health,omitempty"`
 	UpdatedAt        time.Time         `json:"updated_at"`
@@ -118,6 +119,7 @@ type QueryFilters struct {
 	MinBytes     int64  // optional inclusive lower bound on TotalSizeBytes
 	MaxBytes     int64  // optional inclusive upper bound on TotalSizeBytes
 	VerifiedOnly bool   // if true, return only entries with a verified .torrent blob
+	Slim         bool   // if true, omit per-file manifest.files arrays from paginated list items (keeps file_count)
 	SortBy       string // "endangered", "relevance", "size_desc", "size_asc", "seeders_desc", "recent", "name_asc"
 	Limit        int
 	Offset       int
@@ -874,6 +876,9 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 
 	items := make([]*Entry, 0, end-start)
 	for _, se := range matched[start:end] {
+		if f.Slim {
+			se.entry.Manifest.Files = nil
+		}
 		items = append(items, se.entry)
 	}
 
@@ -1993,6 +1998,7 @@ func cloneEntry(e *Entry) *Entry {
 	cp := *e
 	cp.SliceHealth = cloneSliceHealth(e.SliceHealth)
 	cp.VerifiedOrg = IsOfficialOrg(e.Manifest.RepoID)
+	cp.FileCount = len(e.Manifest.Files)
 	eff := manifest.EffectiveSecurity(e.Manifest)
 	cp.HasPickleFiles = eff.HasPickleFiles
 	cp.HasPythonCode = eff.HasPythonCode

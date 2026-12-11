@@ -30,8 +30,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
-  <script src="/theme-init.js"></script>
-  <link rel="stylesheet" href="/styles.css?v=32" />
+  <script src="/theme-init.js?v=33"></script>
+  <link rel="stylesheet" href="/styles.css?v=33" />
 </head>
 <body>
   <!-- App Top Navigation -->
@@ -75,18 +75,13 @@
       <div class="hero-band">
         <div class="shell hero-compact">
           <div class="hero-copy">
-            <div class="status-pill">
-              <span class="status-dot"></span>
-              <span>BEP-52 Merkle Verified · P2P + WebSeed · 0 Central Storage</span>
-            </div>
-
             <h1>The permanent archive for open-source AI.</h1>
 
             <p class="hero-lead">
-              Open models and datasets archived across BitTorrent v2 swarms, direct HTTP WebSeeds, and drop-in <code>HF_ENDPOINT</code> mirrors.
+              Open models and datasets via BitTorrent v2, HTTP WebSeeds, and drop-in <code>HF_ENDPOINT</code> mirrors.
             </p>
             <p class="hero-ethos">
-              Not a company, commercial product, or HF rival — an MIT-licensed open archive nobody controls and anyone can mirror.
+              MIT-licensed, non-commercial, zero central storage — anyone can mirror it.
             </p>
           </div>
 
@@ -120,7 +115,7 @@
             </div>
             <div class="tele-divider"></div>
             <div class="tele-item">
-              <span class="tele-label">Noah's Ark Catalog</span>
+              <span class="tele-label">Catalog</span>
               <div class="tele-row">
                 <strong id="stat-repos">—</strong>
                 <span class="tele-sub" id="stat-breakdown">Loading...</span>
@@ -128,7 +123,7 @@
             </div>
             <div class="tele-divider"></div>
             <div class="tele-item">
-              <span class="tele-label">Live Swarm Seeders</span>
+              <span class="tele-label">Live Seeders</span>
               <div class="tele-row">
                 <strong class="text-safe" id="stat-nodes">—</strong>
                 <span class="tele-sub" id="stat-queue-sub">Loading swarm...</span>
@@ -137,7 +132,7 @@
             <div class="tele-divider"></div>
             <div class="tele-item tele-progress-item">
               <div class="tele-progress-head">
-                <span class="tele-label">Tier-0 Indexed Progress</span>
+                <span class="tele-label">Tier-0 Indexed</span>
                 <strong class="text-safe" id="stat-coverage">—</strong>
               </div>
               <div class="slim-bar"><div class="slim-bar-fill" id="stat-coverage-bar" style="width:0%"></div></div>
@@ -152,7 +147,7 @@
         <div class="catalog-search-row">
           <div class="hero-search-wrap catalog-search-wrap">
             <svg class="search-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input type="search" id="hero-search" class="hero-search-input" placeholder='Search models, datasets, tags, licenses, or infohashes (e.g. "qwen apache", "deepseek 1m", "multimodal")...' autocomplete="off" />
+            <input type="text" inputmode="search" enterkeyhint="search" spellcheck="false" id="hero-search" class="hero-search-input" placeholder="Search models, datasets, orgs, tags, licenses, or infohashes..." autocomplete="off" />
             <button type="button" id="search-clear-btn" class="search-clear-btn hidden" aria-label="Clear search">×</button>
             <kbd class="search-kbd" id="search-kbd">/</kbd>
           </div>
@@ -264,9 +259,8 @@
       <div class="shell page-section">
         <div class="page-head">
           <div>
-            <span class="kicker">SELF-HEALING STORAGE NETWORK</span>
             <h2>Swarm Health &amp; Volunteer Seeding</h2>
-            <p class="subcopy">Volunteer nodes continuously monitor which archived models have the fewest active copies and replicate them automatically within each operator's disk budget.</p>
+            <p class="subcopy">Volunteer nodes replicate the most endangered archives automatically within each operator's disk cap.</p>
           </div>
         </div>
 
@@ -274,7 +268,7 @@
         <div class="rescue-planner">
           <div class="planner-controls">
             <h3>Storage Pledge Planner</h3>
-            <p class="subcopy">Pick how much spare storage you want to allocate. Your node immediately seeds verified archives that fit and automatically grows into upcoming Tier-0 releases up to your disk cap.</p>
+            <p class="subcopy">Choose how much spare disk to dedicate. Your node seeds verified archives immediately and grows up to your cap as new Tier-0 releases finish indexing.</p>
             <div class="pledge-pills" id="budget-buttons">
               <button class="pledge-btn" data-budget="50GB">50 GB</button>
               <button class="pledge-btn" data-budget="100GB">100 GB</button>
@@ -336,31 +330,30 @@
         <div class="speed-strip-panel">
           <div class="speed-strip-head">
             <div>
-              <span class="kicker">FAST BY DEFAULT</span>
-              <h3>Why Downloads Stay Fast — Even on Day 1</h3>
+              <h3>Why Downloads Stay Fast</h3>
             </div>
-            <span class="mono-meta">Hybrid BitTorrent v2 + HTTP WebSeeds + Exact File Alignment</span>
+            <span class="mono-meta">BitTorrent v2 + HTTP WebSeeds + Piece Alignment</span>
           </div>
           <div class="speed-metrics-grid">
             <div class="speed-metric-card">
-              <span class="sm-label">WebSeed Floor on Day 1</span>
-              <strong class="sm-value">Direct HTTP Fallback</strong>
-              <span class="sm-desc">Every archive embeds HTTP WebSeeds (upstream hubs and mirrors) so downloads run at full link speed even before P2P peers join.</span>
+              <span class="sm-label">Day-1 Speed</span>
+              <strong class="sm-value">HTTP WebSeeds</strong>
+              <span class="sm-desc">Direct HTTP fallback keeps downloads at full link speed even with zero P2P peers.</span>
             </div>
             <div class="speed-metric-card">
               <span class="sm-label">Multi-Source Swarming</span>
               <strong class="sm-value">Scales with Demand</strong>
-              <span class="sm-desc">As developers, homelabs, and universities join a popular release, BitTorrent splits pieces across peers instead of bottlenecking one server.</span>
+              <span class="sm-desc">Popular releases fan out across peers instead of bottlenecking one origin server.</span>
             </div>
             <div class="speed-metric-card">
-              <span class="sm-label">Exact Per-File Alignment</span>
-              <strong class="sm-value">Selective Downloads</strong>
-              <span class="sm-desc">BEP-52 piece alignment lets clients fetch <code>config.json</code> or a single shard immediately without pulling unrelated files.</span>
+              <span class="sm-label">Per-File Alignment</span>
+              <strong class="sm-value">Selective Pulls</strong>
+              <span class="sm-desc">BEP-52 piece alignment lets clients fetch a single config or shard without unrelated files.</span>
             </div>
             <div class="speed-metric-card">
-              <span class="sm-label">Block-Level Integrity</span>
+              <span class="sm-label">Integrity</span>
               <strong class="sm-value">SHA-256 Merkle Trees</strong>
-              <span class="sm-desc">Every 16 KiB block is cryptographically verified against upstream commits and signed witness manifests before touching disk.</span>
+              <span class="sm-desc">Every 16 KiB block is verified against pinned commits and Ed25519 witness signatures.</span>
             </div>
           </div>
         </div>
@@ -372,9 +365,8 @@
       <div class="shell page-section">
         <div class="page-head">
           <div>
-            <span class="kicker">DISTRIBUTED ARCHIVAL QUEUE</span>
             <h2>Archive Any Hugging Face Repository</h2>
-            <p class="subcopy">Submit any public model or dataset URL. Volunteer <code>openface worker</code> nodes stream-hash every file through RAM (zero disk storage), verify upstream LFS SHA-256 digests, sign with Ed25519 witness keys, and publish the canonical <code>.torrent</code>.</p>
+            <p class="subcopy">Submit a public model or dataset URL. Witness workers stream-hash files in RAM (zero disk storage), verify upstream SHA-256s, sign with Ed25519, and publish the canonical <code>.torrent</code>.</p>
           </div>
         </div>
 
@@ -438,9 +430,8 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
       <div class="shell page-section">
         <div class="page-head">
           <div>
-            <span class="kicker">COMMUNITY INFRASTRUCTURE</span>
-            <h2>Keep Open-Source AI Alive Forever</h2>
-            <p class="subcopy">OpenFace hosts zero model binaries centrally so anyone can run a mirror, donate spare disk space, or share models they already have cached locally.</p>
+            <h2>Run an OpenFace Node</h2>
+            <p class="subcopy">OpenFace hosts zero model binaries centrally. Seed spare disk, share your existing HF cache, or run an independent mirror.</p>
           </div>
         </div>
 
@@ -448,9 +439,8 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
         <div class="surface-card" style="margin-bottom: 20px; border-color: var(--border-strong);">
           <div class="card-top-bar" style="margin-bottom: 10px;">
             <div>
-              <span class="kicker" style="margin-bottom: 4px; color: var(--safe);">RECOMMENDED · 1-COMMAND AUTO-SEEDER</span>
-              <h3>Contribute Spare Disk Space in 10 Seconds</h3>
-              <p class="subcopy">Automatically adopts the most endangered Tier-0 models and datasets up to your strict <code>STORAGE_BUDGET</code> cap, seeds via built-in BitTorrent v2 + DHT + WebSeeds, and self-heals as the catalog grows.</p>
+              <h3>Auto-Healing Seeder (1 Command)</h3>
+              <p class="subcopy">Adopts the most endangered Tier-0 archives up to your <code>STORAGE_BUDGET</code> cap and seeds over BitTorrent v2 + DHT.</p>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0;">
               <button class="btn-outline-sm" data-view-link="swarm">Preview Models for Budget →</button>
@@ -484,9 +474,8 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
         <div class="surface-card agent-setup-card" style="margin-bottom: 20px;">
           <div class="card-top-bar" style="margin-bottom: 10px;">
             <div>
-              <span class="kicker" style="margin-bottom: 4px;">AUTOMATED AGENT SETUP</span>
-              <h3>Have Your AI Agent Set Up a Node for You</h3>
-              <p class="subcopy">Using Hermes, Antigravity, Cursor, Codex, or any terminal agent? Copy this prompt—your agent will fetch the full setup guide at <code>/agent-setup.txt</code>, inspect your machine (Docker, disk budget, or existing Hugging Face cache), and configure the best contributor setup automatically.</p>
+              <h3>Automated AI Agent Setup</h3>
+              <p class="subcopy">Using Hermes, Antigravity, Cursor, or Codex? Copy this prompt to read <code>/agent-setup.txt</code> and configure the right node for your disk and HF cache.</p>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0;">
               <button class="btn-primary-sm" id="copy-agent-prompt">Copy Agent Prompt</button>
@@ -506,7 +495,7 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
           <div class="surface-card">
             <span class="card-num">01</span>
             <h3>Seed Your Existing HF Cache</h3>
-            <p class="subcopy">Already downloaded open weights via Hugging Face across one or multiple disks? Seed them via zero-copy symlinks using <strong>zero extra disk space</strong> — verifies LFS blob SHA-256s, matches both full and partial <code>from_pretrained()</code> caches into canonical swarms, and auto-submits healthy unindexed repos to the witness queue.</p>
+            <p class="subcopy">Seed existing Hugging Face weights via zero-copy symlinks using <strong>zero extra disk</strong> — matches both full and partial <code>from_pretrained()</code> caches.</p>
             <div class="drawer-tabs" id="cache-mode-tabs" style="margin-top:12px;margin-bottom:8px;">
               <button class="dtab active" data-cache-mode="seed">Live Zero-Copy Seed</button>
               <button class="dtab" data-cache-mode="multi">Multiple Caches</button>
@@ -524,7 +513,7 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
           <div class="surface-card">
             <span class="card-num">02</span>
             <h3>Launch an Independent Mirror</h3>
-            <p class="subcopy"><code>openface.co</code> is completely forkable. Continuously mirror the full catalog JSONL and cryptographically verified <code>.torrent</code> blobs on any domain, university host, or Tor <code>.onion</code>.</p>
+            <p class="subcopy">Mirror the entire JSONL catalog and verified <code>.torrent</code> files on any domain, university host, or Tor <code>.onion</code>.</p>
             <div class="drawer-tabs" id="mirror-mode-tabs" style="margin-top:12px;margin-bottom:8px;">
               <button class="dtab active" data-mirror-mode="docker">Docker (1 Command)</button>
               <button class="dtab" data-mirror-mode="native">Native Binary</button>
@@ -540,13 +529,13 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
   -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
   ghcr.io/openface-ai/openface-api:latest</pre>
             </div>
-            <p class="subcopy" style="margin-top:10px;font-size:12px;">Built-in failover mirrors: <a href="https://us.mirror.openface.co" target="_blank" rel="noopener">US</a> · <a href="https://nl.mirror.openface.co" target="_blank" rel="noopener">NL</a> · <a href="https://se.mirror.openface.co" target="_blank" rel="noopener">SE</a> · Tracker: <code>udp://tracker.openface.co:6969/announce</code></p>
+            <p class="subcopy" style="margin-top:10px;font-size:12px;">Mirrors: <a href="https://us.mirror.openface.co" target="_blank" rel="noopener">US</a> · <a href="https://nl.mirror.openface.co" target="_blank" rel="noopener">NL</a> · <a href="https://se.mirror.openface.co" target="_blank" rel="noopener">SE</a> · <a href="http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion" target="_blank" rel="noopener" title="Zero-DNS EU Tor v3 Hidden Service">Tor .onion</a> · Tracker: <code>udp://tracker.openface.co:6969/announce</code></p>
           </div>
 
           <div class="surface-card">
             <span class="card-num">03</span>
             <h3>Install the OpenFace CLI</h3>
-            <p class="subcopy">SHA-256 verified static binaries for macOS, Linux, and Windows with parallel WebSeed pulls, native BitTorrent P2P/DHT, automatic multi-mirror failover, opt-in zero-copy auto-seeding (<code>openface pull &lt;repo&gt; --seed</code> / <code>openface daemon on --autostart</code>), drop-in <code>HF_ENDPOINT</code> proxy, and HF cache seeding.</p>
+            <p class="subcopy">Static binaries for macOS, Linux, and Windows: verified pulls, native BitTorrent + WebSeeds, <code>--seed</code> background daemon, and drop-in <code>HF_ENDPOINT</code> proxy.</p>
             <div class="drawer-tabs" id="install-mode-tabs" style="margin-top:12px;margin-bottom:8px;">
               <button class="dtab active" data-install-mode="cli">CLI Only</button>
               <button class="dtab" data-install-mode="all">Full Suite (CLI + Seeder + API)</button>
@@ -564,9 +553,8 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
         <!-- Reference Infrastructure Economics & Dynamic Funding Channels -->
         <div class="two-col-studio" style="margin-top: 24px;">
           <div class="surface-card">
-            <span class="kicker">REFERENCE SELF-HOSTING FOOTPRINT</span>
-            <h3>Why the Catalog Costs Almost Nothing to Run</h3>
-            <p class="subcopy" style="margin-bottom: 16px;">Because <code>openface.co</code> stores only kilobyte-scale manifests and <code>.torrent</code> metadata, anyone can mirror the entire hub on a single modest VPS.</p>
+            <h3>Self-Hosting Footprint</h3>
+            <p class="subcopy" style="margin-bottom: 16px;">Because <code>openface.co</code> stores only manifests and <code>.torrent</code> metadata, anyone can mirror the entire hub on a single modest VPS.</p>
             <table class="ledger-table">
               <tbody>
                 <tr><td>Catalog API + Web Gateway (single 4 vCPU VPS)</td><td class="mono right">~$25–$35 / mo</td></tr>
@@ -578,9 +566,8 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
           </div>
 
           <div class="surface-card">
-            <span class="kicker">SUPPORT &amp; PARTNERSHIPS</span>
             <h3>Contribute Infrastructure or Funding</h3>
-            <p class="subcopy" style="margin-bottom: 16px;">No paywalls on open weights and no speculative tokens. Support OpenFace by seeding storage, mirroring on university networks, or funding core bandwidth.</p>
+            <p class="subcopy" style="margin-bottom: 16px;">No paywalls and no tokens. Help by seeding storage, mirroring on university networks, or funding core bandwidth.</p>
             <div class="fund-list" id="fund-channels-list">
               <!-- Populated dynamically from /site-config.json (zero fake links!) -->
             </div>
@@ -596,16 +583,17 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
         <img src="/logo.png" alt="" class="footer-logo-img" width="18" height="18" aria-hidden="true" />
         <strong>openface.co</strong>
         <span>·</span>
-        <span>MIT Licensed Protocol &amp; Tools</span>
+        <span>MIT Licensed</span>
         <span>·</span>
         <span>Zero central model binaries</span>
       </div>
       <div class="footer-links">
         <a href="/terms.html">Terms</a>
         <a href="/privacy.html">Privacy</a>
-        <a href="/takedown.html">Takedown &amp; Licenses</a>
+        <a href="/takedown.html">Takedown</a>
         <a href="/api/v1/stats" target="_blank">API</a>
         <a href="/api/v1/mirrors" target="_blank">Mirrors</a>
+        <a href="http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion" target="_blank" rel="noopener" title="Zero-DNS EU Tor v3 mirror">Tor .onion</a>
         <a href="/api/v1/snapshot/catalog.jsonl" target="_blank">Snapshot</a>
       </div>
     </div>
@@ -633,6 +621,6 @@ openface worker --api https://openface.co --sign-key witness.key --witness-id my
   </aside>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=32"></script>
+  <script src="/app.js?v=33"></script>
 </body>
 </html>

@@ -1,7 +1,14 @@
 (function () {
   try {
     var saved = localStorage.getItem("openface-theme");
-    var theme = saved === "light" || saved === "dark" ? saved : "dark";
+    var theme;
+    if (saved === "light" || saved === "dark") {
+      theme = saved;
+    } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+      theme = "light";
+    } else {
+      theme = "dark";
+    }
     document.documentElement.setAttribute("data-theme", theme);
     var meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute("content", theme === "light" ? "#f6f7f9" : "#09090b");

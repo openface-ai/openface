@@ -71,12 +71,46 @@ func TestBEP19WebSeedRedirector(t *testing.T) {
 		t.Fatalf("expected 404 for unindexed repo on /ws/, got %d", unindexedRec.Code)
 	}
 
-	// BEP-47 padding files must return 404 cleanly.
+	// BEP-47 padding files for verified repos serve synthetic zero bytes with RFC 7233 206 Range support
+	// so legacy v1 WebSeed clients (e.g. Ubuntu 24.04 transmission-cli 4.0.5) complete boundary pieces cleanly.
 	padReq := httptest.NewRequest(http.MethodGet, "/ws/model/Qwen/Qwen4-35B-A3B/abc123def/Qwen--Qwen4-35B-A3B@abc123def/.pad/12345", nil)
+	padReq.Header.Set("Range", "bytes=0-1023")
 	padRec := httptest.NewRecorder()
 	h.ServeHTTP(padRec, padReq)
-	if padRec.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 for .pad file, got %d", padRec.Code)
+	if padRec.Code != http.StatusPartialContent {
+		t.Fatalf("expected 206 Partial Content for verified .pad file Range request, got %d", padRec.Code)
+	}
+	if padRec.Header().Get("Content-Range") != "bytes 0-1023/12345" {
+		t.Fatalf("unexpected Content-Range: %q", padRec.Header().Get("Content-Range"))
+	}
+	if !bytes.Equal(padRec.Body.Bytes(), make([]byte, 1024)) {
+		t.Fatalf("expected 1024 zero bytes for .pad range, got len=%d", padRec.Body.Len())
+	}
+
+	// Unindexed repo .pad request and oversized/malformed .pad lengths MUST return 404.
+	badPadUnindexed := httptest.NewRecorder()
+	h.ServeHTTP(badPadUnindexed, httptest.NewRequest(http.MethodGet, "/ws/model/evil/unindexed/abc123/root/.pad/1024", nil))
+	if badPadUnindexed.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unindexed .pad request, got %d", badPadUnindexed.Code)
+	}
+	badPadHuge := httptest.NewRecorder()
+	h.ServeHTTP(badPadHuge, httptest.NewRequest(http.MethodGet, "/ws/model/Qwen/Qwen4-35B-A3B/abc123def/Qwen--Qwen4-35B-A3B@abc123def/.pad/999999999", nil))
+	if badPadHuge.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for oversized .pad length, got %d", badPadHuge.Code)
+	}
+
+	// Slim list projection omits manifest.files while preserving file_count.
+	slimRec := httptest.NewRecorder()
+	h.ServeHTTP(slimRec, httptest.NewRequest(http.MethodGet, "/api/v1/repos?slim=1&limit=10", nil))
+	if slimRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for slim repos, got %d", slimRec.Code)
+	}
+	var slimPage catalog.SearchPage
+	if err := json.NewDecoder(slimRec.Body).Decode(&slimPage); err != nil {
+		t.Fatalf("decode slim page: %v", err)
+	}
+	if len(slimPage.Items) != 1 || len(slimPage.Items[0].Manifest.Files) != 0 {
+		t.Fatalf("expected 1 slim item with empty manifest.files, got count=%d files=%d", len(slimPage.Items), len(slimPage.Items[0].Manifest.Files))
 	}
 }
 

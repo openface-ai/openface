@@ -21,36 +21,51 @@ type Mirror struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
 	Region  string `json:"region"`
+	Network string `json:"network,omitempty"` // "https" (default) or "tor" (.onion v3)
 	URL     string `json:"url"`
 	Primary bool   `json:"primary,omitempty"`
 }
 
-// DefaultMirrors is the built-in multi-continent HTTPS mirror roster.
+// DefaultTorOnionURL is the built-in zero-DNS EU Tor v3 hidden service mirror.
+const DefaultTorOnionURL = "http://khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion"
+
+// DefaultMirrors is the built-in multi-continent HTTPS + Tor mirror roster.
 var DefaultMirrors = []Mirror{
 	{
 		ID:      "primary-eu-fi",
 		Name:    "OpenFace Primary (Helsinki)",
 		Region:  "eu-north-fi",
+		Network: "https",
 		URL:     PrimaryURL,
 		Primary: true,
 	},
 	{
-		ID:     "mirror-us-il",
-		Name:   "OpenFace Mirror (US Chicago)",
-		Region: "us-central-il",
-		URL:    "https://us.mirror.openface.co",
+		ID:      "mirror-us-il",
+		Name:    "OpenFace Mirror (US Chicago)",
+		Region:  "us-central-il",
+		Network: "https",
+		URL:     "https://us.mirror.openface.co",
 	},
 	{
-		ID:     "mirror-eu-nl",
-		Name:   "OpenFace Mirror (NL Amsterdam)",
-		Region: "eu-west-nl",
-		URL:    "https://nl.mirror.openface.co",
+		ID:      "mirror-eu-nl",
+		Name:    "OpenFace Mirror (NL Amsterdam)",
+		Region:  "eu-west-nl",
+		Network: "https",
+		URL:     "https://nl.mirror.openface.co",
 	},
 	{
-		ID:     "mirror-eu-se",
-		Name:   "OpenFace Mirror (SE Stockholm)",
-		Region: "eu-north-se",
-		URL:    "https://se.mirror.openface.co",
+		ID:      "mirror-eu-se",
+		Name:    "OpenFace Mirror (SE Stockholm)",
+		Region:  "eu-north-se",
+		Network: "https",
+		URL:     "https://se.mirror.openface.co",
+	},
+	{
+		ID:      "mirror-eu-nl-tor",
+		Name:    "OpenFace Tor Mirror (NL Amsterdam · .onion v3)",
+		Region:  "eu-west-nl",
+		Network: "tor",
+		URL:     DefaultTorOnionURL,
 	},
 }
 
@@ -121,6 +136,9 @@ func BuildCandidateList(primary string, extraMirrors []string) []string {
 	}
 	if strings.EqualFold(p, PrimaryURL) {
 		for _, m := range DefaultMirrors {
+			if m.Network == "tor" || strings.Contains(strings.ToLower(m.URL), ".onion") {
+				continue
+			}
 			add(m.URL)
 		}
 	}

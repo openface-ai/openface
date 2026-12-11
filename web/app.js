@@ -20,7 +20,10 @@ const state = {
   total: 0,
   totalPages: 1,
   facets: { licenses: [], tags: [] },
+  lastFacetsKey: "",
   fetchSeq: 0,
+  fetchAbort: null,
+  fullEntryCache: new Map(),
   layout: "list",
   budget: "500GB",
   region: "global",
@@ -134,6 +137,19 @@ function applyTheme(theme, persist = true) {
 /* ================= VIEW SWITCHING ================= */
 const VALID_VIEWS = new Set(["explore", "swarm", "archive", "contribute"]);
 
+let searchTimer = null;
+
+function safeReplaceHistoryURL(nextURL) {
+  if (!window.history || !window.history.replaceState) return;
+  const currentURL = window.location.pathname + window.location.search + window.location.hash;
+  if (nextURL === currentURL) return;
+  try {
+    window.history.replaceState(null, "", nextURL);
+  } catch {
+    // Ignore browser history throttling / SecurityError in restricted contexts
+  }
+}
+
 function switchView(viewName, updateHash = true) {
   if (!VALID_VIEWS.has(viewName)) viewName = "explore";
   state.view = viewName;
@@ -143,11 +159,9 @@ function switchView(viewName, updateHash = true) {
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", String(active));
   });
-  if (updateHash && window.history && window.history.replaceState) {
+  if (updateHash) {
     const targetHash = viewName === "explore" ? "" : `#${viewName}`;
-    if (window.location.hash !== targetHash) {
-      window.history.replaceState(null, "", targetHash || window.location.pathname + window.location.search);
-    }
+    safeReplaceHistoryURL(window.location.pathname + window.location.search + targetHash);
   }
   window.scrollTo({ top: 0, behavior: "instant" });
   if (viewName === "swarm") renderRescuePlanner();
@@ -220,7 +234,7 @@ function writeExploreStateToURL() {
   const qs = params.toString();
   const hash = state.view === "explore" ? "" : `#${state.view}`;
   const nextURL = window.location.pathname + (qs ? `?${qs}` : "") + hash;
-  window.history.replaceState(null, "", nextURL);
+  safeReplaceHistoryURL(nextURL);
 }
 
 function syncExploreControlsUI() {
@@ -254,6 +268,7 @@ function hasActiveFilters() {
 }
 
 function resetExploreFilters() {
+  clearTimeout(searchTimer);
   state.q = "";
   state.status = "";
   state.type = "";
@@ -437,7 +452,8 @@ async function fetchStats() {
 
 async function fetchAllEntriesForPlanner() {
   try {
-    const res = await fetch("/api/v1/repos?sort=endangered&limit=200");
+    const res = await fetch("/api/v1/repos?sort=endangered&limit=200&slim=1");
+    if (!res.ok) return;
     const data = await res.json();
     state.allEntries = data.items || [];
     renderRescuePlanner();
@@ -446,8 +462,18 @@ async function fetchAllEntriesForPlanner() {
   }
 }
 
-async function fetchRepos(scrollToTop = false) {
+async function fetchRepos(scrollToTop = false, allowPageClamp = true) {
   const seq = ++state.fetchSeq;
+  if (state.fetchAbort) {
+    try {
+      state.fetchAbort.abort();
+    } catch {
+      // Ignore abort errors
+    }
+  }
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  state.fetchAbort = controller;
+
   const params = new URLSearchParams();
   if (state.q) params.set("q", state.q);
   if (state.status) params.set("status", state.status);
@@ -462,19 +488,21 @@ async function fetchRepos(scrollToTop = false) {
   if (state.sort) params.set("sort", state.sort);
   params.set("page", String(state.page));
   params.set("limit", String(state.limit));
+  params.set("slim", "1");
 
   writeExploreStateToURL();
 
   try {
-    const res = await fetch(`/api/v1/repos?${params.toString()}`);
+    const res = await fetch(`/api/v1/repos?${params.toString()}`, controller ? { signal: controller.signal } : undefined);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     if (seq !== state.fetchSeq) return; // Ignore stale out-of-order responses
 
     const total = Number(data.total ?? (data.items || []).length);
     const totalPages = Math.max(1, Number(data.total_pages ?? 1));
-    if (state.page > totalPages && total > 0) {
+    if (allowPageClamp && state.page > totalPages && total > 0) {
       state.page = totalPages;
-      return fetchRepos(scrollToTop);
+      return fetchRepos(scrollToTop, false);
     }
 
     state.filteredEntries = data.items || [];
@@ -493,12 +521,17 @@ async function fetchRepos(scrollToTop = false) {
       if (anchor) anchor.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   } catch (err) {
+    if (err && err.name === "AbortError") return;
     if (seq !== state.fetchSeq) return;
     $("#catalog-container").innerHTML = `<div class="empty-state">Unable to load OpenFace catalog: ${escapeHTML(err.message)}</div>`;
   }
 }
 
 function renderFacets() {
+  const key = JSON.stringify([state.facets.licenses || [], state.facets.tags || [], state.license, state.tag]);
+  if (key === state.lastFacetsKey) return;
+  state.lastFacetsKey = key;
+
   const licSel = $("#license-select");
   if (licSel && Array.isArray(state.facets.licenses)) {
     const current = state.license;
@@ -758,12 +791,8 @@ function renderOrgBadge(entry, verbose = false) {
   if (entry.verified_org) {
     return `<span class="tag-chip tag-official" title="Organization is on OpenFace's curated Official Org allowlist">✓ Official Org</span>`;
   }
-  const tier = entry?.manifest?.tier;
-  if (verbose || tier === 2) {
-    const lbl = verbose ? "Community / Unverified Org" : "Community Org";
-    return `<span class="tag-chip tag-community" title="Not on the Official Org allowlist — verify publisher identity and files before loading weights">⚠ ${lbl}</span>`;
-  }
-  return "";
+  const lbl = verbose ? "Community / Unverified Org" : "Unverified Org";
+  return `<span class="tag-chip tag-community" title="Not on the Official Org allowlist — verify publisher identity and files before loading weights">⚠ ${lbl}</span>`;
 }
 
 function renderSecurityChips(entry) {
@@ -790,10 +819,8 @@ function renderCatalog() {
   if (state.layout === "grid") {
     box.innerHTML = state.filteredEntries.map((entry, idx) => {
       const m = entry.manifest;
-      const tierChip = m.tier === 0 ? `<span class="tag-chip tag-ark">Tier 0 Ark</span>` : `<span class="tag-chip">Tier ${m.tier}</span>`;
-      const stateChip = entry.has_torrent_blob
-        ? `<span class="tag-chip tag-safe" title="Cryptographically matched to upstream commit SHA-256 + Ed25519 witness attestation">Hash-Verified</span>`
-        : `<span class="tag-chip">Ark Target</span>`;
+      const typeChip = m.repo_type === "dataset" ? `<span class="tag-chip tag-dataset">dataset</span>` : "";
+      const tierChip = m.tier === 0 ? `<span class="tag-chip tag-ark">Tier 0</span>` : "";
 
       return `
         <article class="repo-card" data-open-idx="${idx}">
@@ -803,12 +830,11 @@ function renderCatalog() {
           </div>
           <p class="repo-card-desc">${escapeHTML(m.summary || "Open-source AI repository tracked in OpenFace.")}</p>
           <div class="repo-card-meta">
-            <span class="tag-chip">${escapeHTML(m.repo_type.toUpperCase())}</span>
+            ${typeChip}
             ${tierChip}
             ${renderOrgBadge(entry, false)}
             <span class="tag-chip">${escapeHTML(m.license || "unknown")}</span>
             <span class="tag-chip">${formatBytes(m.total_size_bytes)}</span>
-            ${stateChip}
             ${renderSecurityChips(entry)}
           </div>
           <div class="repo-card-foot">
@@ -823,10 +849,8 @@ function renderCatalog() {
 
   box.innerHTML = state.filteredEntries.map((entry, idx) => {
     const m = entry.manifest;
-    const tierChip = m.tier === 0 ? `<span class="tag-chip tag-ark">Tier 0</span>` : `<span class="tag-chip">T${m.tier}</span>`;
-    const verifiedChip = entry.has_torrent_blob
-      ? `<span class="tag-chip tag-safe" title="Cryptographically matched to upstream commit SHA-256 + Ed25519 witness attestation">Hash-Verified</span>`
-      : `<span class="tag-chip">Target</span>`;
+    const typeChip = m.repo_type === "dataset" ? `<span class="tag-chip tag-dataset">dataset</span>` : "";
+    const tierChip = m.tier === 0 ? `<span class="tag-chip tag-ark">Tier 0</span>` : "";
 
     return `
       <div class="repo-row" data-open-idx="${idx}">
@@ -834,10 +858,9 @@ function renderCatalog() {
           <div class="repo-row-title">
             ${renderRepoNameHTML(m.repo_id)}
             ${renderSubsetChip(m)}
-            <span class="tag-chip">${escapeHTML(m.repo_type)}</span>
+            ${typeChip}
             ${tierChip}
             ${renderOrgBadge(entry, false)}
-            ${verifiedChip}
             ${renderSecurityChips(entry)}
           </div>
           <div class="repo-desc">${escapeHTML(m.summary || "Open-source AI repository tracked in OpenFace.")}</div>
@@ -965,8 +988,16 @@ function buildShareURLForEntry(entry) {
   return `${window.location.origin}${window.location.pathname}?${params.toString()}`;
 }
 
+function entryCacheKey(m) {
+  return `${m.repo_type || "model"}/${m.repo_id}${m.subset ? "::" + m.subset : ""}`;
+}
+
 /* ================= SLIDE-OVER ASSET INSPECTOR DRAWER ================= */
 function openAssetDrawer(entry, syncURL = true) {
+  const cacheKey = entryCacheKey(entry.manifest);
+  if ((!Array.isArray(entry.manifest.files) || entry.manifest.files.length === 0) && state.fullEntryCache.has(cacheKey)) {
+    entry = state.fullEntryCache.get(cacheKey);
+  }
   const m = entry.manifest;
   const origin = window.location.origin;
 
@@ -991,19 +1022,23 @@ function openAssetDrawer(entry, syncURL = true) {
   const isMultiTB = isOversizedForPublicWorker(m);
   const gated = isHFGated(m);
   const indexCmd = buildCLIIndexCommand(m, origin);
-  const files = Array.isArray(m.files) ? m.files : [];
+  let files = Array.isArray(m.files) ? m.files : [];
+  const fileCount = Math.max(files.length, Number(entry.file_count || 0));
+  const needsFullFiles = Boolean(entry.has_torrent_blob && files.length === 0 && fileCount > 0);
 
   let mainPanel = "";
   if (entry.has_torrent_blob) {
     const subsetRow = m.subset
       ? `<tr><td>Archive Subset</td><td class="mono right">${escapeHTML(m.subset)}${m.part_total > 1 ? ` (part ${m.part_index}/${m.part_total})` : ""}</td></tr>`
       : "";
-    const initFiles = renderFileBrowserRows(m, files, "", false);
+    const initFiles = needsFullFiles
+      ? { countText: `Loading ${fileCount} files...`, html: `<div class="empty-state-sm">Loading verified file manifest...</div>`, hasMore: false, remaining: 0 }
+      : renderFileBrowserRows(m, files, "", false);
     mainPanel = `
       <div>
         <div class="drawer-tabs" id="drawer-cmd-tabs">
           <button class="dtab active" data-dtab="pull">CLI Pull</button>
-          <button class="dtab" data-dtab="files">Files (${files.length})</button>
+          <button class="dtab" data-dtab="files">Files (${fileCount})</button>
           <button class="dtab" data-dtab="hf">HF_ENDPOINT</button>
           <button class="dtab" data-dtab="bt">BitTorrent / .torrent</button>
         </div>
@@ -1024,11 +1059,11 @@ function openAssetDrawer(entry, syncURL = true) {
 
         <div id="dpanel-files" class="file-browser-wrap hidden">
           <div class="file-browser-head">
-            <input type="search" id="drawer-file-search" class="file-search-input" placeholder="Filter files (.safetensors, Q4_K_M, .parquet)..." autocomplete="off" />
+            <input type="text" inputmode="search" id="drawer-file-search" class="file-search-input" placeholder="Filter files (.safetensors, Q4_K_M, .parquet)..." autocomplete="off" />
             <span class="file-browser-count" id="drawer-file-count">${escapeHTML(initFiles.countText)}</span>
           </div>
           <div class="file-list" id="drawer-file-list">${initFiles.html}</div>
-          <button type="button" class="file-show-more${initFiles.hasMore ? "" : " hidden"}" id="drawer-file-more">Show all ${files.length} files (${initFiles.remaining} more)</button>
+          <button type="button" class="file-show-more${initFiles.hasMore ? "" : " hidden"}" id="drawer-file-more">Show all ${fileCount} files (${initFiles.remaining} more)</button>
         </div>
 
         <div id="dpanel-hf" class="code-surface hidden">
@@ -1047,6 +1082,7 @@ function openAssetDrawer(entry, syncURL = true) {
           <pre>${escapeHTML(m.magnet_uri)}</pre>
           <div style="padding: 10px 12px; border-top: 1px solid var(--border);">
             <a class="btn-outline-sm" href="/api/v1/torrents/${encodeURIComponent(m.infohash_v2)}.torrent">Download .torrent file</a>
+            <p class="bt-compat-note">Hybrid BEP-52 v1+v2 · Recommended: qBittorrent 4.4+, Transmission 4.0.6+, aria2c, or <code>openface pull --p2p</code>. Ubuntu 24.04 <code>transmission-cli</code> 4.0.5 works via v1 + synthetic <code>.pad</code> WebSeeds (ignore harmless <code>file tree</code> stderr notices).</p>
           </div>
         </div>
       </div>
@@ -1062,7 +1098,7 @@ function openAssetDrawer(entry, syncURL = true) {
             <tr><td>Pinned Commit</td><td class="mono right">${escapeHTML(m.revision.slice(0, 16))}…</td></tr>
             <tr><td>BEP-52 InfoHash v2</td><td class="mono right" title="${escapeHTML(m.infohash_v2)}">${escapeHTML(m.infohash_v2.slice(0, 22))}…</td></tr>
             <tr><td>Hybrid InfoHash v1</td><td class="mono right">${escapeHTML(m.infohash_v1.slice(0, 22))}…</td></tr>
-            <tr><td>Indexed Files</td><td class="mono right">${files.length} files (${formatBytes(m.piece_length)} pieces)</td></tr>
+            <tr><td>Indexed Files</td><td class="mono right">${fileCount} files (${formatBytes(m.piece_length)} pieces)</td></tr>
             <tr><td>Ed25519 Witnesses</td><td class="mono right">${entry.verified_witnesses} verified</td></tr>
           </tbody>
         </table>
@@ -1070,7 +1106,7 @@ function openAssetDrawer(entry, syncURL = true) {
 
       <details class="manifest-fold">
         <summary>Inspect Immutable Manifest v1 JSON</summary>
-        <pre>${escapeHTML(JSON.stringify(m, null, 2))}</pre>
+        <pre id="drawer-manifest-json">${escapeHTML(JSON.stringify(m, null, 2))}</pre>
       </details>
     `;
   } else {
@@ -1234,6 +1270,29 @@ function openAssetDrawer(entry, syncURL = true) {
   $("#drawer-body").querySelectorAll("[data-copy]").forEach((btn) => {
     btn.addEventListener("click", () => copyText(btn.dataset.copy, "Copied to clipboard"));
   });
+
+  if (needsFullFiles) {
+    const subQS = m.subset ? `?subset=${encodeURIComponent(m.subset)}` : "";
+    const reqRepo = state.openRepo;
+    const reqSub = state.openSubset;
+    fetch(`/api/v1/repos/${encodeURIComponent(m.repo_type || "model")}/${m.repo_id}${subQS}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((full) => {
+        if (!full || !full.manifest) return;
+        state.fullEntryCache.set(cacheKey, full);
+        if (state.openRepo !== reqRepo || state.openSubset !== reqSub) return;
+        files = Array.isArray(full.manifest.files) ? full.manifest.files : [];
+        rerenderFiles();
+        const mfPre = $("#drawer-manifest-json");
+        if (mfPre) mfPre.textContent = JSON.stringify(full.manifest, null, 2);
+      })
+      .catch(() => {
+        const listEl = $("#drawer-file-list");
+        if (listEl && !files.length) {
+          listEl.innerHTML = `<div class="empty-state-sm">Could not load full file manifest.</div>`;
+        }
+      });
+  }
 
   $("#drawer-backdrop").classList.remove("hidden");
   $("#asset-drawer").classList.remove("hidden");
@@ -1575,12 +1634,13 @@ function wireEvents() {
     }
   });
 
-  let searchTimer;
   $("#hero-search").addEventListener("input", (e) => {
     clearTimeout(searchTimer);
     const val = e.target.value.trim();
     $("#search-clear-btn")?.classList.toggle("hidden", !val);
+    if (val === state.q) return;
     searchTimer = setTimeout(() => {
+      if (val === state.q) return;
       state.q = val;
       state.page = 1;
       if (!state.userPickedSort) {
@@ -1588,10 +1648,11 @@ function wireEvents() {
         if ($("#sort-select")) $("#sort-select").value = state.sort;
       }
       fetchRepos();
-    }, 150);
+    }, 220);
   });
 
   $("#search-clear-btn")?.addEventListener("click", () => {
+    clearTimeout(searchTimer);
     state.q = "";
     state.page = 1;
     if (!state.userPickedSort) state.sort = "endangered";
@@ -1862,6 +1923,19 @@ function wireEvents() {
 
 document.addEventListener("DOMContentLoaded", () => {
   applyTheme(getCurrentTheme(), false);
+  if (window.matchMedia) {
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const onSystemThemeChange = (ev) => {
+      try {
+        const saved = localStorage.getItem("openface-theme");
+        if (saved === "light" || saved === "dark") return;
+      } catch {
+        // Ignore storage restrictions
+      }
+      applyTheme(ev.matches ? "light" : "dark", false);
+    };
+    if (mq.addEventListener) mq.addEventListener("change", onSystemThemeChange);
+  }
   requestAnimationFrame(() => document.documentElement.classList.add("theme-ready"));
   readExploreStateFromURL();
   wireEvents();

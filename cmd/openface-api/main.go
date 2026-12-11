@@ -132,12 +132,13 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	pubLimiter := newRateLimiter(60, time.Minute)
 	snapshotLimiter := newRateLimiter(30, time.Minute)
 	torrentLimiter := newRateLimiter(180, time.Minute)
+	padLimiter := newRateLimiter(600, time.Minute)
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":               "ok",
 			"service":              "openface-api",
-			"version":              "0.3.0",
+			"version":              "0.3.1",
 			"publish_auth_enabled": len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "",
 			"time":                 time.Now().UTC(),
 		})
@@ -158,7 +159,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	//   GET /ws/{model|dataset}/{org}/{repo}/{rev}/{canonical_torrent_root}/{file_path...}
 	// Only redirects actively verified catalog entries (returning 404 for unindexed or delisted repos).
 	mux.HandleFunc("/ws/", func(w http.ResponseWriter, r *http.Request) {
-		handleWebSeedRedirect(w, r, store, cfg.upstreamHF)
+		handleWebSeedRedirect(w, r, store, cfg, padLimiter)
 	})
 
 	mux.HandleFunc("/api/v1/stats", func(w http.ResponseWriter, r *http.Request) {
@@ -241,6 +242,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			if v, err := strconv.ParseInt(q.Get("max_bytes"), 10, 64); err == nil && v > 0 {
 				maxBytes = v
 			}
+			slim := q.Get("slim") == "1" || strings.EqualFold(q.Get("slim"), "true")
 			pageRes := store.SearchPaginated(catalog.QueryFilters{
 				Query:    q.Get("q"),
 				RepoType: q.Get("type"),
@@ -253,6 +255,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				Format:   q.Get("format"),
 				MinBytes: minBytes,
 				MaxBytes: maxBytes,
+				Slim:     slim,
 				SortBy:   q.Get("sort"),
 				Limit:    limit,
 				Offset:   offset,
@@ -589,7 +592,10 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 //   GET /ws/{type}/{org}/{repo}/{rev}/{torrent_root}/{file_path...}
 // into a zero-bandwidth HTTP 302 redirect directly to Hugging Face's CDN resolve URL,
 // strictly gated on active verified catalog entries (prevents open redirects and honors takedowns).
-func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalog.Store, upstreamHF string) {
+// For legacy BitTorrent v1 clients (e.g. Ubuntu 24.04 transmission-cli 4.0.5) that request
+// BEP-47 alignment padding files (.pad/<len>) over HTTP WebSeed, it synthetically streams
+// zero bytes with full RFC 7233 Range / 206 Partial Content support so boundary pieces succeed.
+func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalog.Store, cfg apiConfig, padLimiter *rateLimiter) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -614,19 +620,33 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 		return
 	}
 
-	// BEP-47/BEP-52 virtual alignment padding files do not exist on upstream HTTP servers.
-	if strings.HasPrefix(filePath, ".pad/") {
-		http.NotFound(w, r)
-		return
-	}
-
-	// Only redirect repositories currently active and verified in this gateway's catalog.
+	// Only serve or redirect repositories currently active and verified in this gateway's catalog.
 	if store != nil && !store.HasVerifiedRepo(repoType, org+"/"+repo, rev) {
 		http.NotFound(w, r)
 		return
 	}
 
-	base := strings.TrimRight(upstreamHF, "/")
+	// Synthesize BEP-47/BEP-52 zero-byte alignment padding files (.pad/<len>) with RFC 7233 Range
+	// support so v1-only WebSeed clients (such as Ubuntu 24.04 transmission-cli 4.0.5) pass piece
+	// verification on file boundaries without hitting 404.
+	if strings.HasPrefix(filePath, ".pad/") {
+		padLen, ok := parsePadLength(strings.TrimPrefix(filePath, ".pad/"))
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if padLimiter != nil && !padLimiter.allow(clientIP(r, cfg)) {
+			http.Error(w, "pad webseed rate limit exceeded", http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+		w.Header().Set("X-OpenFace-WebSeed", "bep47-pad-zeros")
+		http.ServeContent(w, r, "pad", time.Time{}, &zeroReadSeeker{size: padLen})
+		return
+	}
+
+	base := strings.TrimRight(cfg.upstreamHF, "/")
 	var target string
 	if repoType == "dataset" {
 		target = fmt.Sprintf("%s/datasets/%s/%s/resolve/%s/%s", base, url.PathEscape(org), url.PathEscape(repo), url.PathEscape(rev), escapePathSegments(filePath))
@@ -637,6 +657,63 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.Header().Set("X-OpenFace-WebSeed", "bep19-redirect")
 	http.Redirect(w, r, target, http.StatusFound)
+}
+
+const maxBEP47PadBytes int64 = 64 << 20 // 64 MiB upper bound (canonical piece length max is 32 MiB)
+
+func parsePadLength(raw string) (int64, bool) {
+	if raw == "" || len(raw) > 10 {
+		return 0, false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 || n > maxBEP47PadBytes {
+		return 0, false
+	}
+	return n, true
+}
+
+// zeroReadSeeker is an allocation-free io.ReadSeeker yielding N zero bytes (0x00)
+// for RFC 7233 Range / 206 Partial Content synthesis of BEP-47 .pad/<len> files.
+type zeroReadSeeker struct {
+	size int64
+	off  int64
+}
+
+func (z *zeroReadSeeker) Read(p []byte) (int, error) {
+	if z.off >= z.size {
+		return 0, io.EOF
+	}
+	rem := z.size - z.off
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	clear(p)
+	z.off += int64(len(p))
+	return len(p), nil
+}
+
+func (z *zeroReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = z.off + offset
+	case io.SeekEnd:
+		next = z.size + offset
+	default:
+		return 0, fmt.Errorf("invalid whence %d", whence)
+	}
+	if next < 0 {
+		return 0, fmt.Errorf("negative seek offset %d", next)
+	}
+	z.off = next
+	return next, nil
 }
 
 func isSafeSegment(s string) bool {
