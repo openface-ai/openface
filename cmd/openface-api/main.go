@@ -138,7 +138,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":               "ok",
 			"service":              "openface-api",
-			"version":              "0.3.1",
+			"version":              "0.3.2",
 			"publish_auth_enabled": len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "",
 			"time":                 time.Now().UTC(),
 		})
@@ -243,22 +243,28 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				maxBytes = v
 			}
 			slim := q.Get("slim") == "1" || strings.EqualFold(q.Get("slim"), "true")
+			includeSlices := q.Get("include_slices") == "1" || strings.EqualFold(q.Get("include_slices"), "true")
+			officialOnly := q.Get("official") == "1" || strings.EqualFold(q.Get("official"), "true")
+			dedupe := q.Get("dedupe") == "1" || strings.EqualFold(q.Get("dedupe"), "true")
 			pageRes := store.SearchPaginated(catalog.QueryFilters{
-				Query:    q.Get("q"),
-				RepoType: q.Get("type"),
-				Status:   status,
-				Health:   q.Get("health"),
-				Tier:     tier,
-				License:  q.Get("license"),
-				Tag:      q.Get("tag"),
-				Org:      q.Get("org"),
-				Format:   q.Get("format"),
-				MinBytes: minBytes,
-				MaxBytes: maxBytes,
-				Slim:     slim,
-				SortBy:   q.Get("sort"),
-				Limit:    limit,
-				Offset:   offset,
+				Query:         q.Get("q"),
+				RepoType:      q.Get("type"),
+				Status:        status,
+				Health:        q.Get("health"),
+				Tier:          tier,
+				License:       q.Get("license"),
+				Tag:           q.Get("tag"),
+				Org:           q.Get("org"),
+				Format:        q.Get("format"),
+				MinBytes:      minBytes,
+				MaxBytes:      maxBytes,
+				OfficialOnly:  officialOnly,
+				DedupeRepos:   dedupe,
+				Slim:          slim,
+				IncludeSlices: includeSlices,
+				SortBy:        q.Get("sort"),
+				Limit:         limit,
+				Offset:        offset,
 			})
 			w.Header().Set("Cache-Control", "public, max-age=10")
 			writeJSON(w, http.StatusOK, pageRes)

@@ -30,8 +30,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
-  <script src="/theme-init.js?v=35"></script>
-  <link rel="stylesheet" href="/styles.css?v=35" />
+  <script src="/theme-init.js?v=36"></script>
+  <link rel="stylesheet" href="/styles.css?v=36" />
 </head>
 <body>
   <!-- Clean Top Navigation -->
@@ -91,8 +91,8 @@
 
           <div class="home-quick-links">
             <span>Browse:</span>
-            <button type="button" class="quick-pill" data-nav="models" id="home-pill-models">All Models</button>
-            <button type="button" class="quick-pill" data-nav="datasets" id="home-pill-datasets">All Datasets</button>
+            <button type="button" class="quick-pill" data-nav="models" id="home-pill-models">Models</button>
+            <button type="button" class="quick-pill" data-nav="datasets" id="home-pill-datasets">Datasets</button>
             <button type="button" class="quick-pill" data-jump-format="multimodal">Multimodal</button>
             <button type="button" class="quick-pill" data-jump-format="gguf">GGUF Quants</button>
             <button type="button" class="quick-pill" data-nav="swarm">Endangered Tier-0</button>
@@ -130,7 +130,7 @@
           <div class="shelf-head">
             <div>
               <h2>Featured Archives</h2>
-              <p class="muted">Verified open weights and datasets actively swarming across the network.</p>
+              <p class="muted">Flagship verified open-weight models actively swarming across the network.</p>
             </div>
             <button type="button" class="text-link" data-nav="models">Explore all models →</button>
           </div>
@@ -182,7 +182,7 @@
             </div>
             <div class="start-card">
               <h3>Run an Independent Mirror</h3>
-              <p class="muted">Zero central model storage. Mirror the full catalog JSONL and <code>.torrent</code> index on any VPS or Tor <code>.onion</code>.</p>
+              <p class="muted">Sync the complete catalog JSONL and <code>.torrent</code> index on any small VPS or Tor <code>.onion</code>.</p>
               <div class="mini-code">
                 <code id="home-mirror-snippet">openface-api --upstream-mirror https://openface.co</code>
                 <button type="button" class="copy-btn" id="home-mirror-copy" data-copy="openface-api --upstream-mirror https://openface.co">Copy</button>
@@ -280,7 +280,7 @@
             <div class="explore-controls">
               <div class="inline-search">
                 <svg class="search-icon-sm" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                <input type="text" inputmode="search" enterkeyhint="search" spellcheck="false" id="hero-search" placeholder="Filter by name, org, license, tag, or infohash…" autocomplete="off" />
+                <input type="text" inputmode="search" enterkeyhint="search" spellcheck="false" id="hero-search" placeholder="Filter by name, org, license, or tag…" autocomplete="off" />
                 <button type="button" class="clear-x hidden" id="search-clear-btn" aria-label="Clear search">×</button>
               </div>
 
@@ -374,8 +374,8 @@
             <p class="muted">Pick how much spare disk to dedicate. See which endangered verified archives your node adopts immediately.</p>
 
             <div class="pledge-pills" id="budget-buttons">
-              <button type="button" class="pill-btn" data-budget="50GB">50 GB</button>
               <button type="button" class="pill-btn" data-budget="100GB">100 GB</button>
+              <button type="button" class="pill-btn" data-budget="250GB">250 GB</button>
               <button type="button" class="pill-btn active" data-budget="500GB">500 GB</button>
               <button type="button" class="pill-btn" data-budget="2TB">2 TB</button>
               <button type="button" class="pill-btn" data-budget="20TB">20 TB</button>
@@ -534,6 +534,6 @@
   </div>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=34"></script>
+  <script src="/app.js?v=36"></script>
 </body>
 </html>

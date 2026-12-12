@@ -60,6 +60,7 @@ type Entry struct {
 	HasPythonCode    bool              `json:"has_python_code,omitempty"`
 	PythonFiles      []string          `json:"python_files,omitempty"`
 	FileCount        int               `json:"file_count,omitempty"`
+	SubsetCount      int               `json:"subset_count,omitempty"`
 	HasTorrentBlob   bool              `json:"has_torrent_blob"`
 	SliceHealth      *SliceHealth      `json:"slice_health,omitempty"`
 	UpdatedAt        time.Time         `json:"updated_at"`
@@ -118,9 +119,12 @@ type QueryFilters struct {
 	Format       string // "", "gguf", "safetensors", "parquet", "multimodal"
 	MinBytes     int64  // optional inclusive lower bound on TotalSizeBytes
 	MaxBytes     int64  // optional inclusive upper bound on TotalSizeBytes
-	VerifiedOnly bool   // if true, return only entries with a verified .torrent blob
-	Slim         bool   // if true, omit per-file manifest.files arrays from paginated list items (keeps file_count)
-	SortBy       string // "endangered", "relevance", "size_desc", "size_asc", "seeders_desc", "recent", "name_asc"
+	VerifiedOnly  bool   // if true, return only entries with a verified .torrent blob
+	OfficialOnly  bool   // if true, return only entries from the curated Official Org allowlist
+	DedupeRepos   bool   // if true, collapse multiple subsets of the same (repo_type, repo_id) into the top-ranked entry
+	Slim          bool   // if true, omit per-file manifest.files and per-slice arrays from paginated list items
+	IncludeSlices bool   // when Slim is true, preserve slice_health.slices for the Swarm Pledge simulator
+	SortBy        string // "endangered", "relevance", "size_desc", "size_asc", "seeders_desc", "recent", "name_asc"
 	Limit        int
 	Offset       int
 }
@@ -704,12 +708,17 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 	tagCounts := make(map[string]int)
 
 	for _, e := range s.entries {
+		// Scope sidebar facets strictly to the requested asset type (Models vs Datasets)
+		// so model tabs never show dataset-only licenses/tags and vice versa.
+		if f.RepoType != "" && !strings.EqualFold(e.Manifest.RepoType, f.RepoType) {
+			continue
+		}
 		if l := strings.TrimSpace(e.Manifest.License); l != "" {
 			lk := strings.ToLower(l)
 			licenseCounts[lk]++
-			// Prefer canonical capitalized display casing (e.g. "Apache-2.0" over "apache-2.0").
-			if prev, exists := licenseLabel[lk]; !exists || (prev == lk && l != lk) {
-				licenseLabel[lk] = l
+			canon := canonicalLicenseLabel(l)
+			if prev, exists := licenseLabel[lk]; !exists || (prev == lk && canon != lk) {
+				licenseLabel[lk] = canon
 			}
 		}
 		for _, tg := range e.Manifest.Tags {
@@ -726,7 +735,7 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 		if status == "target" && e.HasTorrentBlob {
 			continue
 		}
-		if f.RepoType != "" && !strings.EqualFold(e.Manifest.RepoType, f.RepoType) {
+		if f.OfficialOnly && !IsOfficialOrg(e.Manifest.RepoID) {
 			continue
 		}
 		if f.Health != "" && !strings.EqualFold(string(e.Health), f.Health) {
@@ -852,6 +861,27 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 		})
 	}
 
+	if f.DedupeRepos && len(matched) > 1 {
+		seenIdx := make(map[string]int, len(matched))
+		deduped := make([]scoredEntry, 0, len(matched))
+		for _, se := range matched {
+			rk := entryKey(se.entry.Manifest.RepoType, se.entry.Manifest.RepoID)
+			if idx, exists := seenIdx[rk]; exists {
+				deduped[idx].entry.SubsetCount++
+				continue
+			}
+			se.entry.SubsetCount = 1
+			seenIdx[rk] = len(deduped)
+			deduped = append(deduped, se)
+		}
+		for i := range deduped {
+			if deduped[i].entry.SubsetCount <= 1 {
+				deduped[i].entry.SubsetCount = 0
+			}
+		}
+		matched = deduped
+	}
+
 	total := len(matched)
 	offset := f.Offset
 	if offset < 0 {
@@ -878,6 +908,9 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 	for _, se := range matched[start:end] {
 		if f.Slim {
 			se.entry.Manifest.Files = nil
+			if !f.IncludeSlices && se.entry.SliceHealth != nil {
+				se.entry.SliceHealth.Slices = nil
+			}
 		}
 		items = append(items, se.entry)
 	}
@@ -908,6 +941,38 @@ func (s *Store) SearchPaginated(f QueryFilters) SearchPage {
 			Licenses: topFacets(namedLicenses, 20),
 			Tags:     topFacets(tagCounts, 16),
 		},
+	}
+}
+
+func canonicalLicenseLabel(raw string) string {
+	s := strings.TrimSpace(raw)
+	switch strings.ToLower(s) {
+	case "mit":
+		return "MIT"
+	case "apache-2.0":
+		return "Apache-2.0"
+	case "odc-by":
+		return "ODC-BY"
+	case "cc-by-4.0":
+		return "CC-BY-4.0"
+	case "cc-by-sa-4.0":
+		return "CC-BY-SA-4.0"
+	case "cc0-1.0":
+		return "CC0-1.0"
+	case "bsd-3-clause":
+		return "BSD-3-Clause"
+	case "bsd-2-clause":
+		return "BSD-2-Clause"
+	case "gpl-3.0":
+		return "GPL-3.0"
+	case "lgpl-3.0":
+		return "LGPL-3.0"
+	case "mpl-2.0":
+		return "MPL-2.0"
+	case "agpl-3.0":
+		return "AGPL-3.0"
+	default:
+		return s
 	}
 }
 

@@ -600,6 +600,171 @@ func TestClientIPBlocksDirectOriginCloudflareSpoofing(t *testing.T) {
 	}
 }
 
+func TestV032SlimSlicesOfficialDedupeAndScopedFacets(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	makePack := func(name, file string) *torrentpack.PackResult {
+		p, err := torrentpack.PackStream([]torrentpack.FileSpec{
+			{
+				RelPath: file,
+				Size:    16,
+				Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("m"), 16))), nil },
+			},
+		}, torrentpack.PackOptions{Name: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	pModelOfficial := makePack("Qwen--Qwen3-32B@rev1", "model.safetensors")
+	if _, err := store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "Qwen/Qwen3-32B",
+		RepoType:       "model",
+		Revision:       "rev1",
+		Tier:           0,
+		License:        "apache-2.0",
+		Tags:           []string{"reasoning", "moe"},
+		TotalSizeBytes: 32_000_000_000,
+		InfoHashV1:     pModelOfficial.InfoHashV1,
+		InfoHashV2:     pModelOfficial.InfoHashV2,
+		MagnetURI:      pModelOfficial.MagnetURI,
+		Files: []manifest.FileEntry{
+			{Path: "model-00001.safetensors", SizeBytes: 16_000_000_000},
+			{Path: "model-00002.safetensors", SizeBytes: 16_000_000_000},
+		},
+	}, pModelOfficial.TorrentBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	pModelCommunity := makePack("random-user--tiny-eval@rev1", "weights.safetensors")
+	if _, err := store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "random-user/tiny-eval",
+		RepoType:       "model",
+		Revision:       "rev1",
+		Tier:           2,
+		License:        "mit",
+		Tags:           []string{"eval"},
+		TotalSizeBytes: 5_000_000_000,
+		InfoHashV1:     pModelCommunity.InfoHashV1,
+		InfoHashV2:     pModelCommunity.InfoHashV2,
+		MagnetURI:      pModelCommunity.MagnetURI,
+		Files:          []manifest.FileEntry{{Path: "weights.safetensors", SizeBytes: 5_000_000_000}},
+	}, pModelCommunity.TorrentBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two subsets of the same official dataset -> tests dedupe=1 (subset_count=2) + dataset-scoped facets.
+	for _, sub := range []string{"rus_Cyrl-part01", "rus_Cyrl-part02"} {
+		pk := makePack("HuggingFaceFW--fineweb-2--"+sub+"@rev1", "data/"+sub+".parquet")
+		if _, err := store.UpsertManifest(manifest.Manifest{
+			SchemaVersion:  manifest.SchemaVersion,
+			RepoID:         "HuggingFaceFW/fineweb-2",
+			RepoType:       "dataset",
+			Subset:         sub,
+			Revision:       "rev1",
+			Tier:           0,
+			License:        "odc-by",
+			Tags:           []string{"web-corpus", "multilingual"},
+			TotalSizeBytes: 24_000_000_000,
+			InfoHashV1:     pk.InfoHashV1,
+			InfoHashV2:     pk.InfoHashV2,
+			MagnetURI:      pk.MagnetURI,
+			Files: []manifest.FileEntry{
+				{Path: "data/" + sub + "-000.parquet", SizeBytes: 12_000_000_000},
+				{Path: "data/" + sub + "-001.parquet", SizeBytes: 12_000_000_000},
+			},
+		}, pk.TorrentBytes); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h := buildRouter(store, "", apiConfig{upstreamHF: "https://huggingface.co"})
+
+	// 1. slim=1 strips BOTH manifest.files AND slice_health.slices, while preserving file_count and slice_health.total_slices.
+	recSlim := httptest.NewRecorder()
+	h.ServeHTTP(recSlim, httptest.NewRequest(http.MethodGet, "/api/v1/repos?type=model&official=1&slim=1", nil))
+	if recSlim.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", recSlim.Code)
+	}
+	var slimRes catalog.SearchPage
+	if err := json.NewDecoder(recSlim.Body).Decode(&slimRes); err != nil {
+		t.Fatal(err)
+	}
+	if slimRes.Total != 1 || len(slimRes.Items) != 1 || slimRes.Items[0].Manifest.RepoID != "Qwen/Qwen3-32B" {
+		t.Fatalf("expected only official Qwen model, got total=%d items=%+v", slimRes.Total, slimRes.Items)
+	}
+	it := slimRes.Items[0]
+	if len(it.Manifest.Files) != 0 || it.FileCount != 2 {
+		t.Fatalf("expected slim files stripped with file_count=2, got files=%d count=%d", len(it.Manifest.Files), it.FileCount)
+	}
+	if it.SliceHealth == nil || it.SliceHealth.TotalSlices != 2 || len(it.SliceHealth.Slices) != 0 {
+		t.Fatalf("expected slice_health summary preserved but slices[] stripped in slim=1, got %+v", it.SliceHealth)
+	}
+
+	// Verify model-scoped facets normalize casing ("Apache-2.0", "MIT") and exclude dataset-only "ODC-BY" / "web-corpus".
+	foundApache, foundMIT, foundODC := false, false, false
+	for _, lf := range slimRes.Facets.Licenses {
+		if lf.Value == "Apache-2.0" {
+			foundApache = true
+		}
+		if lf.Value == "MIT" {
+			foundMIT = true
+		}
+		if strings.EqualFold(lf.Value, "odc-by") {
+			foundODC = true
+		}
+	}
+	if !foundApache || !foundMIT || foundODC {
+		t.Fatalf("unexpected model-scoped license facets: %+v", slimRes.Facets.Licenses)
+	}
+	for _, tf := range slimRes.Facets.Tags {
+		if tf.Value == "web-corpus" {
+			t.Fatalf("dataset-only tag leaked into model facets: %+v", slimRes.Facets.Tags)
+		}
+	}
+
+	// 2. slim=1&include_slices=1 keeps slice_health.slices intact for the Swarm Pledge simulator!
+	recInc := httptest.NewRecorder()
+	h.ServeHTTP(recInc, httptest.NewRequest(http.MethodGet, "/api/v1/repos?type=model&official=1&slim=1&include_slices=1", nil))
+	var incRes catalog.SearchPage
+	if err := json.NewDecoder(recInc.Body).Decode(&incRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(incRes.Items) != 1 || incRes.Items[0].SliceHealth == nil || len(incRes.Items[0].SliceHealth.Slices) != 2 {
+		t.Fatalf("expected include_slices=1 to preserve 2 slices, got %+v", incRes.Items)
+	}
+
+	// 3. dedupe=1 collapses multi-subset repos and reports subset_count=2 while keeping dataset-scoped ODC-BY facet.
+	recDed := httptest.NewRecorder()
+	h.ServeHTTP(recDed, httptest.NewRequest(http.MethodGet, "/api/v1/repos?type=dataset&dedupe=1&slim=1", nil))
+	var dedRes catalog.SearchPage
+	if err := json.NewDecoder(recDed.Body).Decode(&dedRes); err != nil {
+		t.Fatal(err)
+	}
+	if dedRes.Total != 1 || len(dedRes.Items) != 1 || dedRes.Items[0].SubsetCount != 2 {
+		t.Fatalf("expected dedupe=1 to collapse 2 fineweb-2 subsets into 1 entry with subset_count=2, got total=%d items=%+v", dedRes.Total, dedRes.Items)
+	}
+	if len(dedRes.Facets.Licenses) != 1 || dedRes.Facets.Licenses[0].Value != "ODC-BY" {
+		t.Fatalf("expected dataset-scoped license facet ODC-BY, got %+v", dedRes.Facets.Licenses)
+	}
+
+	// 4. Without dedupe=1, both subsets are returned (backward compatibility).
+	recAll := httptest.NewRecorder()
+	h.ServeHTTP(recAll, httptest.NewRequest(http.MethodGet, "/api/v1/repos?type=dataset&slim=1", nil))
+	var allRes catalog.SearchPage
+	if err := json.NewDecoder(recAll.Body).Decode(&allRes); err != nil {
+		t.Fatal(err)
+	}
+	if allRes.Total != 2 || len(allRes.Items) != 2 {
+		t.Fatalf("expected 2 dataset subsets without dedupe, got total=%d", allRes.Total)
+	}
+}
+
 type roundTripHandler struct{ h http.Handler }
 
 func (rt roundTripHandler) RoundTrip(r *http.Request) (*http.Response, error) {
