@@ -68,10 +68,11 @@ type SecurityAudit struct {
 
 // Attestation is a cryptographic Ed25519 signature by an independent witness node verifying the archive.
 type Attestation struct {
-	WitnessID    string    `json:"witness_id"`
-	PublicKeyHex string    `json:"public_key_hex"`
-	SignatureHex string    `json:"signature_hex"`
-	SignedAt     time.Time `json:"signed_at"`
+	WitnessID      string    `json:"witness_id"`
+	PublicKeyHex   string    `json:"public_key_hex"`
+	SignatureHex   string    `json:"signature_hex"`
+	SignatureV2Hex string    `json:"signature_v2_hex,omitempty"` // Domain-separated Ed25519 signature binding witness_id, signed_at, and CanonicalDigest
+	SignedAt       time.Time `json:"signed_at"`
 }
 
 var pickleExtensions = map[string]bool{
@@ -207,23 +208,119 @@ func GenerateKeypair() (ed25519.PublicKey, ed25519.PrivateKey, error) {
 	return ed25519.GenerateKey(rand.Reader)
 }
 
-// Sign attaches a verifiable Ed25519 witness attestation to the manifest.
+// smallOrderEd25519Points contains the exact 8 canonical torsion points in E[8] on Edwards25519
+// plus the 2 non-canonical sign-bit encodings of (0, 1) and (0, p-1).
+// Go's crypto/ed25519.Verify accepts small-order keys without a private key; rejecting them
+// ensures keyless attestations can never verify or be counted as witnesses.
+var smallOrderEd25519Points = map[[32]byte]bool{
+	mustHex32("0100000000000000000000000000000000000000000000000000000000000000"): true, // (0, 1) order 1
+	mustHex32("0100000000000000000000000000000000000000000000000000000000000080"): true, // (0, 1) non-canonical sign
+	mustHex32("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"): true, // (0, p-1) order 2
+	mustHex32("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"): true, // (0, p-1) non-canonical sign
+	mustHex32("0000000000000000000000000000000000000000000000000000000000000000"): true, // (+sqrt(-1), 0) order 4
+	mustHex32("0000000000000000000000000000000000000000000000000000000000000080"): true, // (-sqrt(-1), 0) order 4
+	mustHex32("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"): true, // order 8
+	mustHex32("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"): true, // order 8
+	mustHex32("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"): true, // order 8
+	mustHex32("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"): true, // order 8
+}
+
+func mustHex32(s string) [32]byte {
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != 32 {
+		panic("manifest: invalid 32-byte constant " + s)
+	}
+	var out [32]byte
+	copy(out[:], b)
+	return out
+}
+
+// isCanonicalEd25519Y reports whether the 255-bit little-endian y-coordinate in pt is strictly < p (2^255 - 19).
+func isCanonicalEd25519Y(pt []byte) bool {
+	if len(pt) != ed25519.PublicKeySize {
+		return false
+	}
+	// p = 2^255 - 19 = [0xed, 0xff, ..., 0xff, 0x7f] in little-endian.
+	// Thus y >= p iff (pt[31]&0x7f) == 0x7f, pt[1..30] are all 0xff, and pt[0] >= 0xed.
+	if (pt[31] & 0x7f) != 0x7f {
+		return true
+	}
+	for i := 1; i <= 30; i++ {
+		if pt[i] != 0xff {
+			return true
+		}
+	}
+	return pt[0] < 0xed
+}
+
+// ValidateEd25519PublicKey checks that pub is 32 bytes, canonically encoded (y < p),
+// and not one of the 8 Ed25519 small-order torsion points.
+func ValidateEd25519PublicKey(pub []byte) bool {
+	if !isCanonicalEd25519Y(pub) {
+		return false
+	}
+	var key [32]byte
+	copy(key[:], pub)
+	return !smallOrderEd25519Points[key]
+}
+
+// ParseCanonicalEd25519PublicKey decodes a 64-char hex Ed25519 public key and validates
+// canonical encoding and non-small-order membership.
+func ParseCanonicalEd25519PublicKey(hexStr string) ([32]byte, bool) {
+	s := strings.TrimSpace(hexStr)
+	if len(s) != ed25519.PublicKeySize*2 {
+		return [32]byte{}, false
+	}
+	raw, err := hex.DecodeString(s)
+	if err != nil || !ValidateEd25519PublicKey(raw) {
+		return [32]byte{}, false
+	}
+	var out [32]byte
+	copy(out[:], raw)
+	return out, true
+}
+
+func witnessV2SigningMessage(witnessID string, signedAt time.Time, digest [32]byte) ([]byte, error) {
+	if strings.ContainsAny(witnessID, "\r\n\x00") {
+		return nil, fmt.Errorf("manifest: witness_id contains disallowed control characters")
+	}
+	if signedAt.IsZero() {
+		return nil, fmt.Errorf("manifest: signed_at is required for v2 witness attestation")
+	}
+	ts := signedAt.UTC().Truncate(time.Second).Format(time.RFC3339)
+	msg := "openface-witness-v2\n" + witnessID + "\n" + ts + "\n" + hex.EncodeToString(digest[:])
+	return []byte(msg), nil
+}
+
+// Sign attaches a verifiable Ed25519 witness attestation to the manifest, emitting both
+// the legacy v1 digest signature (for backward compatibility with v0.3.0-v0.3.4 nodes)
+// and a domain-separated v2 signature binding witness_id, signed_at, and CanonicalDigest.
 func (m *Manifest) Sign(witnessID string, priv ed25519.PrivateKey) error {
 	if len(priv) != ed25519.PrivateKeySize {
 		return fmt.Errorf("manifest: invalid Ed25519 private key length %d", len(priv))
+	}
+	pub := priv.Public().(ed25519.PublicKey)
+	if !ValidateEd25519PublicKey(pub) {
+		return fmt.Errorf("manifest: invalid or small-order Ed25519 public key")
 	}
 	digest, err := m.CanonicalDigest()
 	if err != nil {
 		return err
 	}
-	sig := ed25519.Sign(priv, digest[:])
-	pub := priv.Public().(ed25519.PublicKey)
+	signedAt := time.Now().UTC().Truncate(time.Second)
+	msgV2, err := witnessV2SigningMessage(witnessID, signedAt, digest)
+	if err != nil {
+		return err
+	}
+	sigV1 := ed25519.Sign(priv, digest[:])
+	sigV2 := ed25519.Sign(priv, msgV2)
 
 	m.Attestations = append(m.Attestations, Attestation{
-		WitnessID:    witnessID,
-		PublicKeyHex: hex.EncodeToString(pub),
-		SignatureHex: hex.EncodeToString(sig),
-		SignedAt:     time.Now().UTC().Truncate(time.Second),
+		WitnessID:      witnessID,
+		PublicKeyHex:   hex.EncodeToString(pub),
+		SignatureHex:   hex.EncodeToString(sigV1),
+		SignatureV2Hex: hex.EncodeToString(sigV2),
+		SignedAt:       signedAt,
 	})
 	return nil
 }
@@ -233,17 +330,40 @@ func (m *Manifest) Sign(witnessID string, priv ed25519.PrivateKey) error {
 const MaxAttestations = 32
 
 // VerifyAttestationWithDigest verifies a single Ed25519 witness attestation against a
-// precomputed CanonicalDigest, avoiding redundant full-manifest JSON marshaling in loops.
+// precomputed CanonicalDigest, rejecting small-order and non-canonical keys/R points and
+// enforcing v2 witness_id + signed_at binding whenever SignatureV2Hex is present.
 func VerifyAttestationWithDigest(att Attestation, digest [32]byte) bool {
-	pub, err := hex.DecodeString(att.PublicKeyHex)
-	if err != nil || len(pub) != ed25519.PublicKeySize {
+	pub, ok := ParseCanonicalEd25519PublicKey(att.PublicKeyHex)
+	if !ok {
 		return false
 	}
-	sig, err := hex.DecodeString(att.SignatureHex)
+	sig, err := hex.DecodeString(strings.TrimSpace(att.SignatureHex))
 	if err != nil || len(sig) != ed25519.SignatureSize {
 		return false
 	}
-	return ed25519.Verify(ed25519.PublicKey(pub), digest[:], sig)
+	if !ValidateEd25519PublicKey(sig[:32]) {
+		return false
+	}
+	if !ed25519.Verify(ed25519.PublicKey(pub[:]), digest[:], sig) {
+		return false
+	}
+	if v2Hex := strings.TrimSpace(att.SignatureV2Hex); v2Hex != "" {
+		sigV2, err := hex.DecodeString(v2Hex)
+		if err != nil || len(sigV2) != ed25519.SignatureSize {
+			return false
+		}
+		if !ValidateEd25519PublicKey(sigV2[:32]) {
+			return false
+		}
+		msgV2, err := witnessV2SigningMessage(att.WitnessID, att.SignedAt, digest)
+		if err != nil {
+			return false
+		}
+		if !ed25519.Verify(ed25519.PublicKey(pub[:]), msgV2, sigV2) {
+			return false
+		}
+	}
+	return true
 }
 
 // VerifyAttestation checks whether a single Ed25519 witness attestation matches the manifest payload.
@@ -255,7 +375,8 @@ func (m *Manifest) VerifyAttestation(att Attestation) bool {
 	return VerifyAttestationWithDigest(att, digest)
 }
 
-// VerifiedWitnessCount counts unique public keys with valid cryptographic signatures on this manifest.
+// VerifiedWitnessCount counts unique canonical, non-small-order public keys with valid
+// cryptographic signatures on this manifest.
 func (m *Manifest) VerifiedWitnessCount() int {
 	if len(m.Attestations) == 0 {
 		return 0
@@ -264,14 +385,17 @@ func (m *Manifest) VerifiedWitnessCount() int {
 	if err != nil {
 		return 0
 	}
-	seen := make(map[string]bool)
+	seen := make(map[[32]byte]bool)
 	limit := len(m.Attestations)
 	if limit > MaxAttestations {
 		limit = MaxAttestations
 	}
 	for _, att := range m.Attestations[:limit] {
-		pk := strings.ToLower(strings.TrimSpace(att.PublicKeyHex))
-		if !seen[pk] && VerifyAttestationWithDigest(att, digest) {
+		pk, ok := ParseCanonicalEd25519PublicKey(att.PublicKeyHex)
+		if !ok || seen[pk] {
+			continue
+		}
+		if VerifyAttestationWithDigest(att, digest) {
 			seen[pk] = true
 		}
 	}

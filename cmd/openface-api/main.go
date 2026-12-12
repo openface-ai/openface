@@ -85,10 +85,11 @@ func main() {
 	}
 	isMirror := strings.TrimSpace(*upstreamMirror) != ""
 	effectiveReadOnly := *readOnly || isMirror
-	if !effectiveReadOnly && len(parsedWitnesses) == 0 && strings.TrimSpace(*publishToken) == "" && !*insecureDev {
-		// Fail closed by default: refuse unauthenticated publish/worker writes unless explicitly opted into dev mode.
+	if !effectiveReadOnly && strings.TrimSpace(*publishToken) == "" && !*insecureDev {
+		// Fail closed by default: never treat a replayable public manifest attestation as sole publish
+		// authorization. Require --publish-token (optionally paired with --trusted-witnesses) or --insecure-dev-mode.
 		effectiveReadOnly = true
-		log.Printf("[openface-api] no --trusted-witnesses or --publish-token configured: failing closed in READ-ONLY mode (pass --insecure-dev-mode for local dev)")
+		log.Printf("[openface-api] no --publish-token configured: failing closed in READ-ONLY mode (set OPENFACE_PUBLISH_TOKEN or pass --insecure-dev-mode for local dev)")
 	}
 	var proxyCIDRs []*net.IPNet
 	if *trustProxy {
@@ -182,7 +183,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":               "ok",
 			"service":              "openface-api",
-			"version":              "0.3.4",
+			"version":              "0.3.5",
 			"publish_auth_enabled": cfg.readOnly || len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "",
 			"read_only":            cfg.readOnly,
 			"time":                 time.Now().UTC(),
@@ -323,8 +324,9 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				writeError(w, http.StatusTooManyRequests, "rate limit exceeded for publishing")
 				return
 			}
-			// Fast pre-decode auth rejection when token-only auth is configured (prevents 25 MiB pre-auth JSON DoS).
-			if len(cfg.trustedWitnesses) == 0 && cfg.publishToken != "" && !checkBearerToken(r, cfg.publishToken) {
+			// Fast pre-decode auth rejection whenever write auth is configured (prevents 25 MiB pre-auth
+			// JSON DoS and blocks unauthenticated replay of public witnessed manifests before parsing).
+			if (cfg.publishToken != "" || len(cfg.trustedWitnesses) > 0) && !checkBearerToken(r, cfg.publishToken) {
 				writeError(w, http.StatusForbidden, "publish requires valid Bearer publish token")
 				return
 			}
@@ -340,8 +342,12 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				writeError(w, http.StatusBadRequest, fmt.Sprintf("manifest exceeds maximum %d attestations", manifest.MaxAttestations))
 				return
 			}
+			if req.Manifest.HasInvalidAttestation() {
+				writeError(w, http.StatusBadRequest, "manifest contains an invalid, tampered, or non-canonical/small-order Ed25519 attestation")
+				return
+			}
 			if !authorizePublish(r, &req.Manifest, cfg) {
-				writeError(w, http.StatusForbidden, "publish requires a valid Ed25519 signature from a trusted witness")
+				writeError(w, http.StatusForbidden, "publish requires valid Bearer publish token and trusted Ed25519 witness signature")
 				return
 			}
 			var tBytes []byte
@@ -830,16 +836,21 @@ func authorizePublish(r *http.Request, m *manifest.Manifest, cfg apiConfig) bool
 	if len(cfg.trustedWitnesses) == 0 && cfg.publishToken == "" {
 		return true
 	}
-	// When trustedWitnesses is configured, ALWAYS require a valid Ed25519 signature from a trusted witness
-	// (preventing a compromised worker publish token from publishing unsigned/forged manifests).
+	// Never treat a replayable public manifest attestation as sole publish authorization:
+	// ALWAYS require a valid Bearer publish token whenever publish auth is configured.
+	if !checkBearerToken(r, cfg.publishToken) {
+		return false
+	}
+	// When trustedWitnesses is configured, ALSO require a valid canonical Ed25519 signature
+	// from a trusted witness and reject manifests containing any invalid/tampered attestation.
 	if len(cfg.trustedWitnesses) > 0 {
-		if m == nil {
+		if m == nil || m.HasInvalidAttestation() {
 			return false
 		}
 		_, ok := m.VerifyTrustedWitness(cfg.trustedWitnesses)
 		return ok
 	}
-	return checkBearerToken(r, cfg.publishToken)
+	return true
 }
 
 func checkAdminToken(r *http.Request, cfg apiConfig) bool {

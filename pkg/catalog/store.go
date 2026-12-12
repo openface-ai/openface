@@ -433,32 +433,63 @@ func (s *Store) UpsertManifest(m manifest.Manifest, torrentBytes []byte) (*Entry
 	var replacedOldHash string
 	hasTorrent := len(torrentBytes) > 0
 	if exists {
-		// Preserve existing editorial summary and Tier-0 Noah's Ark status without
-		// invalidating Ed25519 attestations (both Summary and Tier are excluded from CanonicalDigest).
-		if m.Summary == "" {
+		// Preserve existing editorial summary and curation tier without invalidating Ed25519
+		// attestations (Summary and Tier are excluded from CanonicalDigest; editorial edits
+		// belong strictly to admin PATCH /api/v1/repos/...).
+		if existing.Manifest.Summary != "" {
 			m.Summary = existing.Manifest.Summary
 		}
-		if existing.Manifest.Tier == 0 && m.Tier > 0 {
+		if existing.HasTorrentBlob {
+			m.Tier = existing.Manifest.Tier
+		} else if existing.Manifest.Tier == 0 && m.Tier > 0 {
 			m.Tier = 0
 		}
 		sameHash := strings.EqualFold(existing.Manifest.InfoHashV2, m.InfoHashV2)
 		// Stack unique verified Ed25519 attestations across multiple witnesses signing the exact same archive.
+		// Keep EXISTING stored attestations first so a re-publish can never overwrite stored witness_id or
+		// signed_at; only allow an in-place upgrade from legacy v1 to a cryptographically bound v2 signature
+		// (which requires the real private key), and append genuinely new unique canonical keys.
 		if existing.HasTorrentBlob && sameHash && len(existing.Manifest.Attestations) > 0 {
-			seenKey := make(map[string]bool, len(m.Attestations))
-			for _, att := range m.Attestations {
-				seenKey[strings.ToLower(att.PublicKeyHex)] = true
-			}
 			if digest, derr := m.CanonicalDigest(); derr == nil {
+				merged := make([]manifest.Attestation, 0, len(existing.Manifest.Attestations)+len(m.Attestations))
+				idxByKey := make(map[[32]byte]int, len(existing.Manifest.Attestations)+len(m.Attestations))
 				for _, oldAtt := range existing.Manifest.Attestations {
-					if len(m.Attestations) >= manifest.MaxAttestations {
+					if len(merged) >= manifest.MaxAttestations {
 						break
 					}
-					pk := strings.ToLower(oldAtt.PublicKeyHex)
-					if !seenKey[pk] && manifest.VerifyAttestationWithDigest(oldAtt, digest) {
-						m.Attestations = append(m.Attestations, oldAtt)
-						seenKey[pk] = true
+					pk, ok := manifest.ParseCanonicalEd25519PublicKey(oldAtt.PublicKeyHex)
+					if !ok {
+						continue
+					}
+					if _, dup := idxByKey[pk]; dup {
+						continue
+					}
+					if manifest.VerifyAttestationWithDigest(oldAtt, digest) {
+						oldAtt.PublicKeyHex = hex.EncodeToString(pk[:])
+						idxByKey[pk] = len(merged)
+						merged = append(merged, oldAtt)
 					}
 				}
+				for _, newAtt := range m.Attestations {
+					pk, ok := manifest.ParseCanonicalEd25519PublicKey(newAtt.PublicKeyHex)
+					if !ok || !manifest.VerifyAttestationWithDigest(newAtt, digest) {
+						continue
+					}
+					newAtt.PublicKeyHex = hex.EncodeToString(pk[:])
+					if prevIdx, existsKey := idxByKey[pk]; existsKey {
+						// Permit upgrading an unsigned-label v1 record to a signed v2 record only.
+						if strings.TrimSpace(merged[prevIdx].SignatureV2Hex) == "" && strings.TrimSpace(newAtt.SignatureV2Hex) != "" {
+							merged[prevIdx] = newAtt
+						}
+						continue
+					}
+					if len(merged) >= manifest.MaxAttestations {
+						break
+					}
+					idxByKey[pk] = len(merged)
+					merged = append(merged, newAtt)
+				}
+				m.Attestations = merged
 			}
 		}
 		if !hasTorrent && sameHash {
@@ -2120,27 +2151,34 @@ type WitnessSummary struct {
 	VerifiedCount int    `json:"verified_count"`
 }
 
-// ListWitnesses aggregates unique Ed25519 witness keys with verified manifest signatures.
-// Uses pre-validated attestations sanitized at write/load time to avoid O(N*Files) CPU DoS under RLock.
+// ListWitnesses aggregates unique canonical, non-small-order Ed25519 witness keys with verified
+// manifest signatures, using spoof-resistant witness labels (verified v2 or pinned key-to-name map).
 func (s *Store) ListWitnesses() []WitnessSummary {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	byKey := make(map[string]*WitnessSummary)
+	byKey := make(map[[32]byte]*WitnessSummary)
+	hasV2 := make(map[[32]byte]bool)
 	for _, e := range s.entries {
-		seen := make(map[string]bool, len(e.Manifest.Attestations))
+		seen := make(map[[32]byte]bool, len(e.Manifest.Attestations))
 		for _, att := range e.Manifest.Attestations {
-			pk := strings.ToLower(strings.TrimSpace(att.PublicKeyHex))
-			if pk == "" || seen[pk] {
+			pk, ok := manifest.ParseCanonicalEd25519PublicKey(att.PublicKeyHex)
+			if !ok || seen[pk] {
 				continue
 			}
 			seen[pk] = true
-			ws, ok := byKey[pk]
-			if !ok {
+			label := manifest.DisplayWitnessLabel(att)
+			isV2 := strings.TrimSpace(att.SignatureV2Hex) != ""
+			ws, exists := byKey[pk]
+			if !exists {
 				ws = &WitnessSummary{
-					WitnessID:    att.WitnessID,
-					PublicKeyHex: pk,
+					WitnessID:    label,
+					PublicKeyHex: hex.EncodeToString(pk[:]),
 				}
 				byKey[pk] = ws
+				hasV2[pk] = isV2
+			} else if !hasV2[pk] && isV2 {
+				ws.WitnessID = label
+				hasV2[pk] = true
 			}
 			ws.VerifiedCount++
 		}
@@ -2419,21 +2457,22 @@ func validateAndSanitizeManifest(m *manifest.Manifest, hasTorrent bool) error {
 			return fmt.Errorf("catalog: invalid SHA-256 digest for file %q", f.Path)
 		}
 	}
-	// Strip forged or duplicate Ed25519 attestations with a single CanonicalDigest calculation.
+	// Strip forged, non-canonical, small-order, or duplicate Ed25519 attestations with a single CanonicalDigest calculation.
 	if len(m.Attestations) > 0 {
 		digest, err := m.CanonicalDigest()
 		if err != nil {
 			return fmt.Errorf("catalog: manifest digest error: %w", err)
 		}
 		valid := make([]manifest.Attestation, 0, len(m.Attestations))
-		seen := make(map[string]bool, len(m.Attestations))
+		seen := make(map[[32]byte]bool, len(m.Attestations))
 		for _, att := range m.Attestations {
-			pk := strings.ToLower(strings.TrimSpace(att.PublicKeyHex))
-			if pk == "" || seen[pk] {
+			pk, ok := manifest.ParseCanonicalEd25519PublicKey(att.PublicKeyHex)
+			if !ok || seen[pk] {
 				continue
 			}
 			if manifest.VerifyAttestationWithDigest(att, digest) {
 				seen[pk] = true
+				att.PublicKeyHex = hex.EncodeToString(pk[:])
 				valid = append(valid, att)
 			}
 		}

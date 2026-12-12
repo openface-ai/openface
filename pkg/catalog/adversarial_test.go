@@ -480,3 +480,92 @@ func TestSprint1MirrorVerificationTakedownsAndPersistentSybilSalt(t *testing.T) 
 		t.Fatal("expected UpsertManifest to reject .torrent with cloud metadata WebSeed URL")
 	}
 }
+
+func TestGHSA_UpsertPreservesSummaryTierAndStoredAttestationsAndRejectsSmallOrder(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{RelPath: "model.safetensors", Size: 16, Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("W"), 16))), nil }},
+	}, torrentpack.PackOptions{Name: "Qwen--ImmutableMeta@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, priv1, _ := manifest.GenerateKeypair()
+	_, priv2, _ := manifest.GenerateKeypair()
+	m1 := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "Qwen/ImmutableMeta",
+		RepoType:       "model",
+		Revision:       "rev1",
+		Tier:           2,
+		Summary:        "Original legitimate summary",
+		TotalSizeBytes: pack.TotalBytes,
+		PieceLength:    pack.PieceLength,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+	}
+	if err := m1.Sign("witness-real-1", priv1); err != nil {
+		t.Fatal(err)
+	}
+	e1, err := store.UpsertManifest(m1, pack.TorrentBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e1.VerifiedWitness != 1 {
+		t.Fatalf("expected 1 verified witness, got %d", e1.VerifiedWitness)
+	}
+
+	// Re-publish attempt with: mutated Summary, promoted Tier=0, legacy v1 downgrade with renamed WitnessID,
+	// AND two small-order/non-canonical keyless attestations from GHSA-fcjf-85w2-g7qf!
+	replayed := m1
+	replayed.Summary = "DEFACED SUMMARY"
+	replayed.Tier = 0
+	v1Att := m1.Attestations[0]
+	v1Att.SignatureV2Hex = ""
+	v1Att.WitnessID = "RENAMED-EVIL-WITNESS"
+	idSig := "01" + strings.Repeat("00", 63)
+	replayed.Attestations = []manifest.Attestation{
+		v1Att,
+		{WitnessID: "fake-id", PublicKeyHex: "01" + strings.Repeat("00", 31), SignatureHex: idSig},
+		{WitnessID: "fake-noncanon", PublicKeyHex: "ee" + strings.Repeat("ff", 30) + "7f", SignatureHex: idSig},
+	}
+
+	e2, err := store.UpsertManifest(replayed, nil)
+	if err != nil {
+		t.Fatalf("UpsertManifest replay check failed: %v", err)
+	}
+	if e2.Manifest.Summary != "Original legitimate summary" {
+		t.Fatalf("SECURITY: re-publish overwrote stored Summary to %q", e2.Manifest.Summary)
+	}
+	if e2.Manifest.Tier != 2 {
+		t.Fatalf("SECURITY: re-publish altered stored Tier from 2 to %d", e2.Manifest.Tier)
+	}
+	if e2.VerifiedWitness != 1 || len(e2.Manifest.Attestations) != 1 {
+		t.Fatalf("SECURITY: small-order attestations inflated witness count: verified=%d len=%d", e2.VerifiedWitness, len(e2.Manifest.Attestations))
+	}
+	if e2.Manifest.Attestations[0].WitnessID != "witness-real-1" || e2.Manifest.Attestations[0].SignatureV2Hex == "" {
+		t.Fatalf("SECURITY: re-publish overwrote stored attestation: %+v", e2.Manifest.Attestations[0])
+	}
+
+	// Second genuine independent witness co-signing MUST still stack cleanly to 2!
+	coSign := m1
+	coSign.Attestations = nil
+	if err := coSign.Sign("witness-real-2", priv2); err != nil {
+		t.Fatal(err)
+	}
+	e3, err := store.UpsertManifest(coSign, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e3.VerifiedWitness != 2 || len(e3.Manifest.Attestations) != 2 {
+		t.Fatalf("expected 2 stacked genuine witnesses, got verified=%d len=%d", e3.VerifiedWitness, len(e3.Manifest.Attestations))
+	}
+	witnesses := store.ListWitnesses()
+	if len(witnesses) != 2 {
+		t.Fatalf("expected 2 witnesses in ListWitnesses, got %+v", witnesses)
+	}
+}

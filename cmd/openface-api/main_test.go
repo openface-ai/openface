@@ -128,6 +128,7 @@ func TestTrustedWitnessPublishEnforcement(t *testing.T) {
 
 	h := buildRouter(store, "", apiConfig{
 		trustedWitnesses: map[string]bool{pubHex: true},
+		publishToken:     "test-publish-secret",
 		upstreamHF:       "https://huggingface.co",
 	})
 
@@ -136,6 +137,8 @@ func TestTrustedWitnessPublishEnforcement(t *testing.T) {
 		RepoID:         "Qwen/Qwen4-35B-A3B",
 		RepoType:       "model",
 		Revision:       "abc123",
+		Summary:        "Legitimate editorial summary",
+		Tier:           1,
 		InfoHashV1:     "1111111111111111111111111111111111111111",
 		InfoHashV2:     "2222222222222222222222222222222222222222222222222222222222222222",
 		MagnetURI:      "magnet:?xt=urn:btmh:12202222222222222222222222222222222222222222222222222222222222222222",
@@ -145,30 +148,79 @@ func TestTrustedWitnessPublishEnforcement(t *testing.T) {
 		CreatedAt:      time.Now().UTC(),
 	}
 
-	// 1. Unsigned publish MUST be rejected (403 Forbidden).
+	// 1. Unsigned publish with valid Bearer token MUST be rejected (403 Forbidden).
 	unsignedBody, _ := json.Marshal(map[string]any{"manifest": m})
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/repos", bytes.NewReader(unsignedBody))
+	req1.Header.Set("Authorization", "Bearer test-publish-secret")
 	rec1 := httptest.NewRecorder()
-	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/api/v1/repos", bytes.NewReader(unsignedBody)))
+	h.ServeHTTP(rec1, req1)
 	if rec1.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for unsigned publish, got %d", rec1.Code)
 	}
 
-	// 2. Signed by trusted witness key MUST succeed (201 Created).
+	// 2. Signed by trusted witness key WITHOUT Bearer token MUST be rejected (403 — defeats GHSA-fcjf-85w2-g7qf replay!).
 	if err := m.Sign("founder-witness", priv); err != nil {
 		t.Fatal(err)
 	}
 	signedBody, _ := json.Marshal(map[string]any{"manifest": m})
-	rec2 := httptest.NewRecorder()
-	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/v1/repos", bytes.NewReader(signedBody)))
-	if rec2.Code != http.StatusCreated {
-		t.Fatalf("expected 201 for trusted witness publish, got %d (%s)", rec2.Code, rec2.Body.String())
+	recNoTok := httptest.NewRecorder()
+	h.ServeHTTP(recNoTok, httptest.NewRequest(http.MethodPost, "/api/v1/repos", bytes.NewReader(signedBody)))
+	if recNoTok.Code != http.StatusForbidden {
+		t.Fatalf("SECURITY: signed manifest without Bearer token MUST be rejected (403), got %d", recNoTok.Code)
 	}
 
-	// 3. Worker claim MUST fail closed (403) when trustedWitnesses is enabled without publishToken.
+	// 3. Signed by trusted witness key WITH Bearer token MUST succeed (201 Created).
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/repos", bytes.NewReader(signedBody))
+	req2.Header.Set("Authorization", "Bearer test-publish-secret")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for trusted witness + Bearer token publish, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+
+	// 4. GHSA-fcjf-85w2-g7qf Issue 1+2+3 attack chain: re-POSTing a public signed manifest with
+	// renamed witness_id, forged small-order attestations, and defaced Summary MUST be rejected!
+	tampered := m
+	tampered.Summary = "DEFACED BY REPLAY"
+	tampered.Attestations = append([]manifest.Attestation(nil), m.Attestations...)
+	tampered.Attestations[0].WitnessID = "spoofed-witness"
+	tampered.Attestations = append(tampered.Attestations, manifest.Attestation{
+		WitnessID:    "keyless-identity",
+		PublicKeyHex: "01" + strings.Repeat("00", 31),
+		SignatureHex: "01" + strings.Repeat("00", 63),
+	})
+	tamperedBody, _ := json.Marshal(map[string]any{"manifest": tampered})
+	// Without token -> 403
+	recReplayNoTok := httptest.NewRecorder()
+	h.ServeHTTP(recReplayNoTok, httptest.NewRequest(http.MethodPost, "/api/v1/repos", bytes.NewReader(tamperedBody)))
+	if recReplayNoTok.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on unauthenticated replay, got %d", recReplayNoTok.Code)
+	}
+	// Even with token -> 400 because HasInvalidAttestation catches renamed v2 witness & small-order key!
+	reqReplayTok := httptest.NewRequest(http.MethodPost, "/api/v1/repos", bytes.NewReader(tamperedBody))
+	reqReplayTok.Header.Set("Authorization", "Bearer test-publish-secret")
+	recReplayTok := httptest.NewRecorder()
+	h.ServeHTTP(recReplayTok, reqReplayTok)
+	if recReplayTok.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on tampered/small-order attestations, got %d (%s)", recReplayTok.Code, recReplayTok.Body.String())
+	}
+
+	// 5. Worker claim without Bearer token MUST fail closed (403).
 	rec3 := httptest.NewRecorder()
 	h.ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/api/v1/archive/jobs/claim", bytes.NewReader([]byte(`{"worker_id":"unauth"}`))))
 	if rec3.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for worker claim when witness auth enabled without publish token, got %d", rec3.Code)
+		t.Fatalf("expected 403 for unauthenticated worker claim, got %d", rec3.Code)
+	}
+
+	// 6. Witness-only gateway config (no publishToken) MUST ALSO reject unauthenticated POST /api/v1/repos!
+	hWitnessOnly := buildRouter(store, "", apiConfig{
+		trustedWitnesses: map[string]bool{pubHex: true},
+		upstreamHF:       "https://huggingface.co",
+	})
+	recWO := httptest.NewRecorder()
+	hWitnessOnly.ServeHTTP(recWO, httptest.NewRequest(http.MethodPost, "/api/v1/repos", bytes.NewReader(signedBody)))
+	if recWO.Code != http.StatusForbidden {
+		t.Fatalf("SECURITY: witness-only config without publishToken must fail closed (403), got %d", recWO.Code)
 	}
 }
 
