@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -845,6 +846,105 @@ func TestV033SyncingHeartbeatHonestyAndTransition(t *testing.T) {
 	got3, _ := store.Get("model", "Qwen/SyncDemo")
 	if got3.SeederCount != 0 || got3.SyncingCount != 1 {
 		t.Fatalf("expected stale full heartbeat cleared on syncing report, got seeders=%d syncing=%d", got3.SeederCount, got3.SyncingCount)
+	}
+}
+
+func TestSprint1HardeningReadOnlyCIDRRateLimitPadAndWitnessPublish(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Read-only mode blocks POST /api/v1/archive/jobs and POST /api/v1/repos.
+	ro := buildRouter(store, "", apiConfig{readOnly: true, upstreamHF: "https://huggingface.co"})
+	recRO := httptest.NewRecorder()
+	ro.ServeHTTP(recRO, httptest.NewRequest(http.MethodPost, "/api/v1/archive/jobs", strings.NewReader(`{"repo_id":"Qwen/Qwen3-0.6B-FP8","repo_type":"model"}`)))
+	if recRO.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on read-only archive job submit, got %d", recRO.Code)
+	}
+
+	// 2. clientIP validates proxy peer CIDR AND rejects garbage X-Real-IP headers!
+	proxyCfg := apiConfig{
+		trustProxy:        true,
+		trustedProxyCIDRs: parseCIDRs([]string{"127.0.0.0/8", "::1/128"}),
+	}
+	reqUntrustedPeer := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqUntrustedPeer.RemoteAddr = "198.51.100.77:54321"
+	reqUntrustedPeer.Header.Set("X-Real-IP", "1.2.3.4")
+	if got := clientIP(reqUntrustedPeer, proxyCfg); got != "198.51.100.77" {
+		t.Fatalf("untrusted peer spoofed clientIP: got %q want 198.51.100.77", got)
+	}
+	reqBadHeader := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqBadHeader.RemoteAddr = "127.0.0.1:54321"
+	reqBadHeader.Header.Set("X-Real-IP", "not-an-ip-spoof")
+	if got := clientIP(reqBadHeader, proxyCfg); got != "127.0.0.1" {
+		t.Fatalf("invalid X-Real-IP was accepted as rate-limit key: got %q want 127.0.0.1", got)
+	}
+
+	// 3. IPv6 /64 rate-limit key normalization defeats single-host /64 rotation.
+	k1 := rateLimitKey("2001:db8:abcd:1234::1")
+	k2 := rateLimitKey("2001:db8:abcd:1234:ffff:eeee:dddd:cccc")
+	if k1 != k2 || !strings.HasSuffix(k1, "/64") {
+		t.Fatalf("IPv6 addresses in same /64 must share rate-limit bucket: %q vs %q", k1, k2)
+	}
+
+	// 4. When trustedWitnesses is configured, publishToken ALONE cannot publish an unsigned manifest!
+	trustedPub, trustedPriv, _ := manifest.GenerateKeypair()
+	trustedSet := map[string]bool{hex.EncodeToString(trustedPub): true}
+	hAuth := buildRouter(store, "", apiConfig{
+		publishToken:     "secret-publish-token",
+		trustedWitnesses: trustedSet,
+		upstreamHF:       "https://huggingface.co",
+	})
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{RelPath: "config.json", Size: 12, Open: func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(`{"ok":true}` + "\n")), nil }},
+	}, torrentpack.PackOptions{Name: "Qwen--WitnessReq@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsignedManifest := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "Qwen/WitnessReq",
+		RepoType:       "model",
+		Revision:       "rev1",
+		TotalSizeBytes: pack.TotalBytes,
+		PieceLength:    pack.PieceLength,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+	}
+	bodyUnsigned, _ := json.Marshal(map[string]any{
+		"manifest":       unsignedManifest,
+		"torrent_base64": base64.StdEncoding.EncodeToString(pack.TorrentBytes),
+	})
+	reqUnsigned := httptest.NewRequest(http.MethodPost, "/api/v1/repos", bytes.NewReader(bodyUnsigned))
+	reqUnsigned.Header.Set("Authorization", "Bearer secret-publish-token")
+	recUnsigned := httptest.NewRecorder()
+	hAuth.ServeHTTP(recUnsigned, reqUnsigned)
+	if recUnsigned.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unsigned publish when trusted witnesses configured, got %d (%s)", recUnsigned.Code, recUnsigned.Body.String())
+	}
+
+	// Signed by trusted witness MUST succeed!
+	signedManifest := unsignedManifest
+	_ = signedManifest.Sign("official-w1", trustedPriv)
+	bodySigned, _ := json.Marshal(map[string]any{
+		"manifest":       signedManifest,
+		"torrent_base64": base64.StdEncoding.EncodeToString(pack.TorrentBytes),
+	})
+	reqSigned := httptest.NewRequest(http.MethodPost, "/api/v1/repos", bytes.NewReader(bodySigned))
+	reqSigned.Header.Set("Authorization", "Bearer secret-publish-token")
+	recSigned := httptest.NewRecorder()
+	hAuth.ServeHTTP(recSigned, reqSigned)
+	if recSigned.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for trusted-witness signed publish, got %d (%s)", recSigned.Code, recSigned.Body.String())
+	}
+
+	// 5. Synthetic .pad/<len> exceeding repo's PieceLength (256 KiB) MUST return 404!
+	recPadBad := httptest.NewRecorder()
+	hAuth.ServeHTTP(recPadBad, httptest.NewRequest(http.MethodGet, "/ws/model/Qwen/WitnessReq/rev1/Qwen--WitnessReq@rev1/.pad/524288", nil))
+	if recPadBad.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for .pad length >= piece_length, got %d", recPadBad.Code)
 	}
 }
 

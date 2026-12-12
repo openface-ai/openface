@@ -3,10 +3,15 @@ package manifest
 import (
 	"crypto/ed25519"
 	"encoding/hex"
+	"fmt"
 	"net/url"
 	"os"
 	"strings"
 )
+
+// DefaultTorOnionHost is the official OpenFace EU Tor v3 mirror onion hostname,
+// pinned alongside openface.co so Tor users retain strict Ed25519 witness verification.
+const DefaultTorOnionHost = "khhesi4kbuidv7rxsrvxhzfltwpfycnfhqu6ss2tlml347o7xlu5krid.onion"
 
 // DefaultTrustedWitnessKeys pins OpenFace's official Ed25519 witness public keys (hex).
 // Clients connecting to openface.co or *.openface.co verify manifests against these keys
@@ -19,18 +24,28 @@ var DefaultTrustedWitnessKeys = []string{
 
 // ParseTrustedWitnessKeys parses a comma-separated list of 64-char hex Ed25519 public keys.
 func ParseTrustedWitnessKeys(csv string) map[string]bool {
+	out, _ := ParseTrustedWitnessKeysStrict(csv)
+	return out
+}
+
+// ParseTrustedWitnessKeysStrict parses a comma-separated list of 64-char hex Ed25519 public keys,
+// returning an explicit error if any non-empty entry is malformed (preventing silent fail-open typos).
+func ParseTrustedWitnessKeysStrict(csv string) (map[string]bool, error) {
 	out := make(map[string]bool)
 	for _, part := range strings.Split(csv, ",") {
 		k := strings.ToLower(strings.TrimSpace(part))
-		if len(k) != ed25519.PublicKeySize*2 {
+		if k == "" {
 			continue
 		}
+		if len(k) != ed25519.PublicKeySize*2 {
+			return out, fmt.Errorf("invalid Ed25519 witness key length (%d chars, expected 64 hex): %q", len(k), part)
+		}
 		if _, err := hex.DecodeString(k); err != nil {
-			continue
+			return out, fmt.Errorf("invalid hex in Ed25519 witness key %q: %w", part, err)
 		}
 		out[k] = true
 	}
-	return out
+	return out, nil
 }
 
 // DefaultTrustedWitnessSet returns a fresh map of DefaultTrustedWitnessKeys.
@@ -42,14 +57,15 @@ func DefaultTrustedWitnessSet() map[string]bool {
 	return out
 }
 
-// IsOfficialGatewayURL returns true when apiURL points to openface.co or any *.openface.co mirror.
+// IsOfficialGatewayURL returns true when apiURL points to openface.co, any *.openface.co mirror,
+// or the official OpenFace Tor v3 .onion mirror.
 func IsOfficialGatewayURL(apiURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(apiURL))
 	if err != nil {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
-	return host == "openface.co" || strings.HasSuffix(host, ".openface.co")
+	return host == "openface.co" || strings.HasSuffix(host, ".openface.co") || host == DefaultTorOnionHost
 }
 
 // ResolveTrustedWitnessKeys returns the active trusted witness key set and whether strict
@@ -74,17 +90,27 @@ func ResolveTrustedWitnessKeys(catalogAPI, flagOrEnvCSV string) (map[string]bool
 }
 
 // VerifyTrustedWitness checks that at least one Ed25519 attestation on m is signed by a key
-// present in trusted AND cryptographically verifies against m.CanonicalDigest().
+// present in trusted AND cryptographically verifies against m.CanonicalDigest() (computed once).
 func (m *Manifest) VerifyTrustedWitness(trusted map[string]bool) (witnessID string, ok bool) {
-	if len(trusted) == 0 {
+	if len(trusted) == 0 || len(m.Attestations) == 0 {
 		return "", false
 	}
-	for _, att := range m.Attestations {
+	digest, err := m.CanonicalDigest()
+	if err != nil {
+		return "", false
+	}
+	limit := len(m.Attestations)
+	if limit > MaxAttestations {
+		limit = MaxAttestations
+	}
+	seen := make(map[string]bool, limit)
+	for _, att := range m.Attestations[:limit] {
 		key := strings.ToLower(strings.TrimSpace(att.PublicKeyHex))
-		if !trusted[key] {
+		if !trusted[key] || seen[key] {
 			continue
 		}
-		if m.VerifyAttestation(att) {
+		seen[key] = true
+		if VerifyAttestationWithDigest(att, digest) {
 			return att.WitnessID, true
 		}
 	}
@@ -94,8 +120,18 @@ func (m *Manifest) VerifyTrustedWitness(trusted map[string]bool) (witnessID stri
 // HasInvalidAttestation returns true if m carries any attestation whose Ed25519 signature
 // fails cryptographic verification (indicating tampering even on self-hosted gateways).
 func (m *Manifest) HasInvalidAttestation() bool {
+	if len(m.Attestations) == 0 {
+		return false
+	}
+	if len(m.Attestations) > MaxAttestations {
+		return true
+	}
+	digest, err := m.CanonicalDigest()
+	if err != nil {
+		return true
+	}
 	for _, att := range m.Attestations {
-		if !m.VerifyAttestation(att) {
+		if !VerifyAttestationWithDigest(att, digest) {
 			return true
 		}
 	}

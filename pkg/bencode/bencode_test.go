@@ -77,3 +77,35 @@ func TestBencodeRejectsOOMAndDeepNestingAttacks(t *testing.T) {
 		t.Fatal("expected error in ExtractInfoRaw for excessive nesting depth")
 	}
 }
+
+func TestBencodeRejectsDuplicateUnsortedAndTrailingGarbage(t *testing.T) {
+	// Duplicate "info" key smuggling must be rejected by both Unmarshal and ExtractInfoRaw.
+	dupInfo := []byte("d4:infod4:name1:ae4:infod4:name1:bee")
+	if _, err := Unmarshal(dupInfo); err == nil {
+		t.Fatal("expected Unmarshal to reject duplicate dictionary keys")
+	}
+	if _, err := ExtractInfoRaw(dupInfo); err == nil {
+		t.Fatal("expected ExtractInfoRaw to reject duplicate info keys")
+	}
+
+	// Unsorted dictionary keys must be rejected.
+	unsorted := []byte("d1:bi1e1:ai2ee")
+	if _, err := Unmarshal(unsorted); err == nil {
+		t.Fatal("expected Unmarshal to reject unsorted dictionary keys")
+	}
+
+	// Trailing garbage after root dict must be rejected.
+	trailing := []byte("d4:infod4:name1:aeeEXTRA")
+	if _, err := Unmarshal(trailing); err == nil {
+		t.Fatal("expected Unmarshal to reject trailing bytes")
+	}
+	if _, err := ExtractInfoRaw(trailing); err == nil {
+		t.Fatal("expected ExtractInfoRaw to reject trailing bytes")
+	}
+
+	// Non-dictionary "info" value must be rejected.
+	nonDictInfo := []byte("d4:info4:abcee")
+	if _, err := ExtractInfoRaw(nonDictInfo); err == nil {
+		t.Fatal("expected ExtractInfoRaw to reject non-dictionary info value")
+	}
+}

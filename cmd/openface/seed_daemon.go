@@ -151,12 +151,26 @@ func saveSeedRegistry(home string, items []seedRegistryEntry) error {
 	return os.Rename(tmp, seedRegistryPath(home))
 }
 
+type daemonPIDRecord struct {
+	PID       int       `json:"pid"`
+	Exe       string    `json:"exe,omitempty"`
+	StartedAt time.Time `json:"started_at,omitempty"`
+}
+
 func readDaemonPID(home string) int {
 	raw, err := os.ReadFile(seedPIDPath(home))
 	if err != nil {
 		return 0
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	trimmed := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(trimmed, "{") {
+		var rec daemonPIDRecord
+		if json.Unmarshal([]byte(trimmed), &rec) == nil && rec.PID > 0 {
+			return rec.PID
+		}
+		return 0
+	}
+	pid, err := strconv.Atoi(trimmed)
 	if err != nil || pid <= 0 {
 		return 0
 	}
@@ -167,7 +181,36 @@ func writeDaemonPID(home string, pid int) error {
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(seedPIDPath(home), []byte(strconv.Itoa(pid)+"\n"), 0o644)
+	exe, _ := os.Executable()
+	rec := daemonPIDRecord{
+		PID:       pid,
+		Exe:       exe,
+		StartedAt: time.Now().UTC(),
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	tmp := seedPIDPath(home) + ".tmp"
+	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, seedPIDPath(home))
+}
+
+func isSeedDaemonRunning(home string) (int, bool) {
+	pid := readDaemonPID(home)
+	if pid <= 0 {
+		return 0, false
+	}
+	if hasLock, held := isDaemonLockHeld(home); hasLock {
+		if !held {
+			return 0, false
+		}
+		return pid, isProcessAlive(pid)
+	}
+	// Legacy pre-v0.3.4 daemons without daemon.lock (or Windows): check PID ownership/liveness.
+	return pid, isProcessAlive(pid)
 }
 
 func isValidHex64(s string) bool {
@@ -292,17 +335,37 @@ func cmdSeedOn(args []string) error {
 	}
 
 	settingsChanged := cfg.ListenPort != prevPort || cfg.MaxUploadBytesPerS != prevUp || cfg.CatalogAPI != prevAPI || cfg.LatencyPad != prevPad
-	pid, err := ensureSeedDaemonRunning(*home, settingsChanged)
-	if err != nil {
-		return err
-	}
-
+	var pid int
+	var err error
 	if *autostart {
+		// Stop any manually spawned daemon before letting launchd/systemd own the single daemon instance
+		// (prevents duplicate-daemon restart loops).
+		if curPID, running := isSeedDaemonRunning(*home); running {
+			_ = terminateProcess(curPID, 3*time.Second)
+			_ = os.Remove(seedPIDPath(*home))
+		}
 		if svcPath, aErr := installAutostartService(*home); aErr != nil {
 			fmt.Fprintf(os.Stderr, "[openface] warning: could not configure login autostart: %v\n", aErr)
+			pid, err = ensureSeedDaemonRunning(*home, "", settingsChanged)
 		} else {
 			fmt.Printf("[openface] login autostart installed (%s)\n", svcPath)
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if p, running := isSeedDaemonRunning(*home); running {
+					pid = p
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			if pid == 0 {
+				pid, err = ensureSeedDaemonRunning(*home, "", false)
+			}
 		}
+	} else {
+		pid, err = ensureSeedDaemonRunning(*home, "", settingsChanged)
+	}
+	if err != nil {
+		return err
 	}
 
 	capLabel := "unlimited"
@@ -334,8 +397,7 @@ func cmdSeedOff(args []string) error {
 
 	removeAutostartService()
 
-	pid := readDaemonPID(*home)
-	if pid > 0 && isProcessAlive(pid) {
+	if pid, running := isSeedDaemonRunning(*home); running {
 		_ = terminateProcess(pid, 3*time.Second)
 		_ = os.Remove(seedPIDPath(*home))
 		fmt.Printf("[OK] Background seeder stopped (pid=%d). All downloaded models remain intact on disk.\n", pid)
@@ -354,8 +416,7 @@ func cmdSeedStatus(args []string) error {
 	}
 
 	cfg := loadSeedConfig(*home)
-	pid := readDaemonPID(*home)
-	alive := pid > 0 && isProcessAlive(pid)
+	pid, alive := isSeedDaemonRunning(*home)
 	reg := loadSeedRegistry(*home)
 
 	state := "OFF"
@@ -438,9 +499,8 @@ func cmdSeedRemove(args []string) error {
 	return nil
 }
 
-func ensureSeedDaemonRunning(home string, restartIfRunning bool) (int, error) {
-	pid := readDaemonPID(home)
-	if pid > 0 && isProcessAlive(pid) {
+func ensureSeedDaemonRunning(home, exeOverride string, restartIfRunning bool) (int, error) {
+	if pid, running := isSeedDaemonRunning(home); running {
 		if !restartIfRunning {
 			return pid, nil
 		}
@@ -450,9 +510,13 @@ func ensureSeedDaemonRunning(home string, restartIfRunning bool) (int, error) {
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		return 0, err
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return 0, fmt.Errorf("locate openface binary: %w", err)
+	exe := strings.TrimSpace(exeOverride)
+	if exe == "" {
+		var err error
+		exe, err = os.Executable()
+		if err != nil {
+			return 0, fmt.Errorf("locate openface binary: %w", err)
+		}
 	}
 	logFile, err := os.OpenFile(seedLogPath(home), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
@@ -489,6 +553,16 @@ func cmdSeedRun(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+
+	lockFile, err := acquireDaemonLock(*home)
+	if err != nil {
+		existing := readDaemonPID(*home)
+		if existing > 0 {
+			return fmt.Errorf("background seeder already running (pid=%d)", existing)
+		}
+		return fmt.Errorf("background seeder already running (%w)", err)
+	}
+	defer releaseDaemonLock(lockFile)
 
 	if existing := readDaemonPID(*home); existing > 0 && existing != os.Getpid() && isProcessAlive(existing) {
 		return fmt.Errorf("background seeder already running (pid=%d)", existing)
@@ -756,7 +830,7 @@ func maybeRegisterPulledArchive(ctx context.Context, apiBase string, entry *cata
 		fmt.Fprintf(os.Stderr, "[openface] background seed handoff skipped: %v\n", err)
 		return
 	}
-	pid, err := ensureSeedDaemonRunning(home, false)
+	pid, err := ensureSeedDaemonRunning(home, "", false)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[openface] registered for seeding, but could not start background daemon: %v\n", err)
 		return

@@ -63,13 +63,41 @@ const VERIFIED_SVG = `<svg class="verified-check" width="14" height="14" viewBox
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 let searchTimer = null;
+let lastModalFocusEl = null;
 
 function escapeHTML(str) {
   return String(str || "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+// POSIX shell-safe quoting: leaves clean alphanumeric/path tokens bare for readability,
+// and single-quotes anything containing shell metacharacters, spaces, or quotes.
+function shellQuote(raw) {
+  const s = String(raw ?? "").replace(/[\r\n\0]/g, "");
+  if (/^[A-Za-z0-9._/@:+-]+$/.test(s)) return s;
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function encodeRepoPath(repoID) {
+  return String(repoID || "")
+    .split("/")
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
+function buildRepoHref(m) {
+  const rType = m?.repo_type === "dataset" ? "dataset" : "model";
+  const rID = String(m?.repo_id || "");
+  if (!rID) return "#models";
+  const params = new URLSearchParams();
+  params.set("repo", `${rType}/${rID}`);
+  if (m?.subset) params.set("subset", String(m.subset));
+  return `${window.location.pathname}?${params.toString()}`;
 }
 
 function formatBytes(bytes) {
@@ -120,12 +148,33 @@ function showToast(msg) {
 }
 
 async function copyText(text, label = "Copied to clipboard") {
+  const val = String(text ?? "");
   try {
-    await navigator.clipboard.writeText(text);
-    showToast(label);
-  } catch {
-    showToast("Copy failed — select manually");
-  }
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function" && window.isSecureContext) {
+      await navigator.clipboard.writeText(val);
+      showToast(label);
+      return;
+    }
+  } catch {}
+  // Fallback for Tor .onion and plain-HTTP mirrors where navigator.clipboard is unavailable.
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = val;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand && document.execCommand("copy");
+    document.body.removeChild(ta);
+    if (ok) {
+      showToast(label);
+      return;
+    }
+  } catch {}
+  showToast("Copy failed — select manually");
 }
 
 /* ==================== THEME (SYSTEM + MANUAL TOGGLE) ==================== */
@@ -151,16 +200,40 @@ function applyTheme(theme, persist = true) {
 }
 
 /* ==================== SAFE HISTORY & URL STATE ==================== */
-function safeReplaceHistoryURL(nextURL) {
-  if (!window.history || !window.history.replaceState) return;
+function safeUpdateHistoryURL(nextURL, push = false) {
+  if (!window.history) return;
   const currentURL = window.location.pathname + window.location.search + window.location.hash;
   if (nextURL === currentURL) return;
   try {
-    window.history.replaceState(null, "", nextURL);
+    if (push && typeof window.history.pushState === "function") {
+      window.history.pushState(null, "", nextURL);
+    } else if (typeof window.history.replaceState === "function") {
+      window.history.replaceState(null, "", nextURL);
+    }
   } catch {}
 }
 
-function writeURLState() {
+function updateDocumentTitle() {
+  const base = "OpenFace";
+  if (state.view === "repo" && state.selectedEntry?.manifest?.repo_id) {
+    const m = state.selectedEntry.manifest;
+    document.title = `${m.repo_id}${m.subset ? ` [${m.subset}]` : ""} — ${base}`;
+  } else if (state.view === "models") {
+    document.title = state.q ? `${state.q} · Models — ${base}` : `Models — ${base}`;
+  } else if (state.view === "datasets") {
+    document.title = state.q ? `${state.q} · Datasets — ${base}` : `Datasets — ${base}`;
+  } else if (state.view === "swarm") {
+    document.title = `Swarm Health & Pledge Simulator — ${base}`;
+  } else if (state.view === "archive") {
+    document.title = `Archive Queue — ${base}`;
+  } else if (state.view === "node") {
+    document.title = `Run a Node — ${base}`;
+  } else {
+    document.title = "OpenFace — The Permanent Archive for Open-Source AI";
+  }
+}
+
+function writeURLState(push = false) {
   const params = new URLSearchParams();
   if (state.view === "repo" && state.openRepo) {
     params.set("repo", state.openRepo);
@@ -182,7 +255,8 @@ function writeURLState() {
   }
   const qs = params.toString();
   const hash = (state.view === "home" || state.view === "repo") ? "" : `#${state.view}`;
-  safeReplaceHistoryURL(window.location.pathname + (qs ? `?${qs}` : "") + hash);
+  safeUpdateHistoryURL(window.location.pathname + (qs ? `?${qs}` : "") + hash, push);
+  updateDocumentTitle();
 }
 
 function readInitialURLState() {
@@ -273,7 +347,8 @@ function navigate(view, opts = {}) {
     btn.setAttribute("aria-selected", String(active));
   });
 
-  if (!opts.skipURL) writeURLState();
+  if (!opts.skipURL) writeURLState(!opts.replaceHistory);
+  else updateDocumentTitle();
 
   if (opts.scroll === "support") {
     renderNodeRole();
@@ -290,7 +365,7 @@ function navigate(view, opts = {}) {
       if (state.type === "dataset" && (state.format === "safetensors" || state.format === "gguf")) state.format = "";
     }
     syncExploreUI();
-    fetchRepos();
+    fetchRepos(false, true, false);
   } else if (view === "repo") {
     renderRepoDetail();
   } else if (view === "swarm") {
@@ -355,6 +430,7 @@ function renderFundingChannels() {
 }
 
 function openCryptoModal() {
+  lastModalFocusEl = document.activeElement;
   const c = state.siteConfig.crypto || {};
   const blocks = [];
   if (c.btc) blocks.push(`<div class="code-box"><div class="code-box-head"><span>Bitcoin (BTC · Taproot)</span><button type="button" class="copy-btn" data-copy="${escapeHTML(c.btc)}">Copy</button></div><pre>${escapeHTML(c.btc)}</pre></div>`);
@@ -364,11 +440,17 @@ function openCryptoModal() {
   $("#crypto-modal-body").innerHTML = `<p class="muted" style="margin:0;font-size:0.84rem;">100% of donations fund bandwidth, seeders, trackers, and open archival infrastructure.</p>${blocks.join("")}`;
   $("#crypto-backdrop").classList.remove("hidden");
   $("#crypto-modal").classList.remove("hidden");
+  $("#crypto-close-btn")?.focus();
 }
 
 function closeCryptoModal() {
+  const wasOpen = !$("#crypto-modal")?.classList.contains("hidden");
   $("#crypto-backdrop")?.classList.add("hidden");
   $("#crypto-modal")?.classList.add("hidden");
+  if (wasOpen && lastModalFocusEl && typeof lastModalFocusEl.focus === "function") {
+    try { lastModalFocusEl.focus(); } catch {}
+    lastModalFocusEl = null;
+  }
 }
 
 /* ==================== LIVE DATA FETCHING ==================== */
@@ -471,7 +553,7 @@ async function ensurePlannerEntries() {
   }
 }
 
-async function fetchRepos(scrollToTop = false, allowPageClamp = true) {
+async function fetchRepos(scrollToTop = false, allowPageClamp = true, pushHistory = false) {
   const seq = ++state.fetchSeq;
   if (state.fetchAbort) {
     try { state.fetchAbort.abort(); } catch {}
@@ -496,7 +578,7 @@ async function fetchRepos(scrollToTop = false, allowPageClamp = true) {
   params.set("limit", String(state.limit));
   params.set("slim", "1");
 
-  writeURLState();
+  writeURLState(pushHistory);
 
   try {
     const res = await fetch(`/api/v1/repos?${params.toString()}`, controller ? { signal: controller.signal } : undefined);
@@ -560,27 +642,41 @@ function isOversizedForPublicWorker(m) {
 }
 
 function buildPullCommand(m, origin, withSeed = true) {
-  const typeFlag = m.repo_type && m.repo_type !== "model" ? `--type ${m.repo_type} ` : "";
-  const subFlag = m.subset ? ` --subset ${m.subset}` : "";
+  const rType = m?.repo_type === "dataset" ? "dataset" : "model";
+  const typeFlag = rType !== "model" ? `--type ${rType} ` : "";
+  const subFlag = m?.subset ? ` --subset ${shellQuote(m.subset)}` : "";
   const seedFlag = withSeed ? " --seed" : "";
-  const catFlag = origin && origin !== "https://openface.co" ? ` --catalog ${origin}` : "";
-  return `openface pull ${typeFlag}${m.repo_id}${subFlag}${seedFlag}${catFlag}`;
+  const catFlag = origin && origin !== "https://openface.co" ? ` --catalog ${shellQuote(origin)}` : "";
+  return `openface pull ${typeFlag}${shellQuote(m?.repo_id || "")}${subFlag}${seedFlag}${catFlag}`;
 }
 
 function buildCLIIndexCommand(m, origin) {
+  const rType = m?.repo_type === "dataset" ? "dataset" : "model";
+  const tierNum = Number.isInteger(Number(m?.tier)) && Number(m.tier) >= 0 && Number(m.tier) <= 2 ? Number(m.tier) : 1;
   const tokenPrefix = isHFGated(m) ? "HF_TOKEN=<your-hf-token> " : "";
   const chunkFlag = isOversizedForPublicWorker(m) ? " --max-archive-size 250GB" : "";
-  return `${tokenPrefix}openface index-hf --type ${m.repo_type} --repo ${m.repo_id} --tier ${m.tier}${chunkFlag} --publish ${origin}`;
+  return `${tokenPrefix}openface index-hf --type ${rType} --repo ${shellQuote(m?.repo_id || "")} --tier ${tierNum}${chunkFlag} --out ./indexed\n# Authorized witness nodes can also append: --publish ${shellQuote(origin)} --sign-key witness.key`;
 }
 
-function renderRepoName(entry) {
-  const s = String(entry?.manifest?.repo_id || "");
+function renderRepoName(entry, asLink = false) {
+  const m = entry?.manifest || {};
+  const s = String(m.repo_id || "");
+  const rType = m.repo_type === "dataset" ? "dataset" : "model";
   const check = entry?.verified_org ? VERIFIED_SVG : "";
+  const href = asLink ? buildRepoHref(m) : "";
   const idx = s.indexOf("/");
-  if (idx <= 0 || idx === s.length - 1) return `<span class="repo-id"><span>${escapeHTML(s)}</span>${check}</span>`;
+  if (idx <= 0 || idx === s.length - 1) {
+    const label = asLink
+      ? `<a class="repo-name-link" href="${escapeHTML(href)}" data-open-link="1" title="${escapeHTML(s)}">${escapeHTML(s)}</a>`
+      : `<span>${escapeHTML(s)}</span>`;
+    return `<span class="repo-id">${label}${check}</span>`;
+  }
   const org = s.slice(0, idx);
   const name = s.slice(idx + 1);
-  return `<span class="repo-id"><button type="button" class="repo-org-btn" data-org="${escapeHTML(org)}" title="Filter by ${escapeHTML(org)}">${escapeHTML(org)}</button>${check}<span class="repo-slash">/</span><span title="${escapeHTML(s)}">${escapeHTML(name)}</span></span>`;
+  const nameEl = asLink
+    ? `<a class="repo-name-link" href="${escapeHTML(href)}" data-open-link="1" title="${escapeHTML(s)}">${escapeHTML(name)}</a>`
+    : `<span title="${escapeHTML(s)}">${escapeHTML(name)}</span>`;
+  return `<span class="repo-id"><button type="button" class="repo-org-btn" data-org="${escapeHTML(org)}" data-repo-type="${rType}" title="Filter by ${escapeHTML(org)}">${escapeHTML(org)}</button>${check}<span class="repo-slash">/</span>${nameEl}</span>`;
 }
 
 function formatEntrySummary(entry) {
@@ -631,11 +727,14 @@ function renderOutlierChips(entry) {
   const m = entry.manifest;
   const out = [];
   if (m.tier === 0) out.push(`<span class="chip chip-tier0">Tier 0</span>`);
-  if (entry.subset_count > 1) {
-    out.push(`<button type="button" class="chip chip-subset chip-subset-btn" data-expand-repo="${escapeHTML(m.repo_id)}" data-expand-type="${escapeHTML(m.repo_type || "model")}" title="View all ${entry.subset_count} indexed partitions">${entry.subset_count} subsets →</button>`);
+  const subCount = Number(entry.subset_count) || 0;
+  if (subCount > 1) {
+    out.push(`<button type="button" class="chip chip-subset chip-subset-btn" data-expand-repo="${escapeHTML(m.repo_id)}" data-expand-type="${escapeHTML(m.repo_type || "model")}" title="View all ${subCount} indexed partitions">${subCount} subsets →</button>`);
   }
   if (m.subset) {
-    const extra = m.part_total > 1 ? ` (${m.part_index}/${m.part_total})` : "";
+    const pIdx = Number(m.part_index) || 0;
+    const pTot = Number(m.part_total) || 0;
+    const extra = pTot > 1 ? ` (${pIdx}/${pTot})` : "";
     out.push(`<span class="chip chip-subset">subset: ${escapeHTML(m.subset)}${extra}</span>`);
   }
   if (!entry.verified_org) out.push(`<span class="chip chip-warn" title="Not on the Official Org allowlist">⚠ Unverified Org</span>`);
@@ -688,8 +787,8 @@ function renderActionButtons(entry, source, idx, includePull = false) {
 function renderRepoCard(entry, source, idx) {
   const m = entry.manifest;
   return `
-    <article class="repo-card" data-open-src="${source}" data-open-idx="${idx}">
-      <div class="repo-card-top">${renderRepoName(entry)}</div>
+    <article class="repo-card" tabindex="0" data-open-src="${escapeHTML(source)}" data-open-idx="${Number(idx) || 0}">
+      <div class="repo-card-top">${renderRepoName(entry, true)}</div>
       <div class="repo-outliers">${renderOutlierChips(entry)}</div>
       <p class="repo-summary">${escapeHTML(formatEntrySummary(entry))}</p>
       <div class="repo-card-foot">
@@ -707,10 +806,10 @@ function renderRepoCard(entry, source, idx) {
 function renderQuietRow(entry, source, idx) {
   const m = entry.manifest;
   return `
-    <div class="quiet-row" data-open-src="${source}" data-open-idx="${idx}">
+    <div class="quiet-row" tabindex="0" data-open-src="${escapeHTML(source)}" data-open-idx="${Number(idx) || 0}">
       <div class="quiet-row-left">
         <div class="quiet-row-head">
-          ${renderRepoName(entry)}
+          ${renderRepoName(entry, true)}
           <div class="repo-outliers">${renderOutlierChips(entry)}</div>
         </div>
         <div class="meta-inline">
@@ -756,17 +855,17 @@ function renderFacets() {
   const licBox = $("#filter-licenses");
   if (licBox && Array.isArray(state.facets.licenses)) {
     licBox.innerHTML = state.facets.licenses.slice(0, 10).map((f) => {
-      const active = state.license.toLowerCase() === f.value.toLowerCase();
-      return `<button type="button" class="fpill${active ? " active" : ""}" data-license="${escapeHTML(f.value)}">${escapeHTML(f.value)} (${f.count})</button>`;
+      const active = state.license.toLowerCase() === String(f.value || "").toLowerCase();
+      return `<button type="button" class="fpill${active ? " active" : ""}" data-license="${escapeHTML(f.value)}">${escapeHTML(f.value)} (${Number(f.count) || 0})</button>`;
     }).join("");
   }
 
   const tagBox = $("#filter-tags");
   if (tagBox && Array.isArray(state.facets.tags)) {
-    const visible = state.facets.tags.filter((t) => !t.value.includes(":")).slice(0, 12);
+    const visible = state.facets.tags.filter((t) => !String(t.value || "").includes(":")).slice(0, 12);
     tagBox.innerHTML = visible.map((t) => {
-      const active = state.tag === t.value.toLowerCase();
-      return `<button type="button" class="fpill${active ? " active" : ""}" data-tag="${escapeHTML(t.value.toLowerCase())}">${escapeHTML(t.value)} (${t.count})</button>`;
+      const active = state.tag === String(t.value || "").toLowerCase();
+      return `<button type="button" class="fpill${active ? " active" : ""}" data-tag="${escapeHTML(String(t.value || "").toLowerCase())}">${escapeHTML(t.value)} (${Number(t.count) || 0})</button>`;
     }).join("");
   }
 }
@@ -846,7 +945,7 @@ function renderPagination() {
   pagesEl.innerHTML = btns.join("");
 }
 
-function resetExploreFilters() {
+function clearExploreFiltersState() {
   clearTimeout(searchTimer);
   state.q = state.status = state.license = state.health = state.tag = state.org = state.format = state.size = "";
   state.tier = "-1";
@@ -854,8 +953,12 @@ function resetExploreFilters() {
   state.userPickedSort = false;
   state.page = 1;
   state.lastFacetsKey = "";
+}
+
+function resetExploreFilters() {
+  clearExploreFiltersState();
   syncExploreUI();
-  fetchRepos();
+  fetchRepos(false, true, true);
 }
 
 /* ==================== FULL-WIDTH REPO DETAIL VIEW ==================== */
@@ -876,7 +979,6 @@ function openEntryDetail(entry, syncURL = true) {
   state.repoPullSubtab = "pull";
   state.repoFileShowAll = false;
   navigate("repo", { skipURL: !syncURL });
-  if (syncURL) writeURLState();
 
   // Lazily hydrate full files[] + slice_health.slices[] when opened from a slim list entry
   const files = Array.isArray(entry.manifest.files) ? entry.manifest.files : [];
@@ -891,7 +993,7 @@ function openEntryDetail(entry, syncURL = true) {
     const subQS = m.subset ? `?subset=${encodeURIComponent(m.subset)}` : "";
     const wantRepo = state.openRepo;
     const wantSub = state.openSubset;
-    fetch(`/api/v1/repos/${encodeURIComponent(m.repo_type || "model")}/${m.repo_id}${subQS}`)
+    fetch(`/api/v1/repos/${encodeURIComponent(m.repo_type || "model")}/${encodeRepoPath(m.repo_id)}${subQS}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((full) => {
         if (!full || !full.manifest) return;
@@ -914,7 +1016,7 @@ async function openRepoFromURL() {
   const subQS = state.openSubset ? `?subset=${encodeURIComponent(state.openSubset)}` : "";
   $("#repo-detail-root").innerHTML = `<div class="panel muted">Loading ${escapeHTML(repoID)}…</div>`;
   try {
-    const res = await fetch(`/api/v1/repos/${repoType}/${repoID}${subQS}`);
+    const res = await fetch(`/api/v1/repos/${repoType}/${encodeRepoPath(repoID)}${subQS}`);
     if (!res.ok) {
       $("#repo-detail-root").innerHTML = `<div class="panel muted">Repository not found in catalog.</div>`;
       return;
@@ -925,6 +1027,7 @@ async function openRepoFromURL() {
       state.selectedEntry = entry;
       state.type = entry.manifest.repo_type === "dataset" ? "dataset" : "model";
       renderRepoDetail();
+      updateDocumentTitle();
     }
   } catch (err) {
     $("#repo-detail-root").innerHTML = `<div class="panel muted">Failed to load repository: ${escapeHTML(err.message)}</div>`;
@@ -936,7 +1039,9 @@ function buildFileDownloadURL(m, filePath) {
   if (!clean || clean.includes("..")) return "";
   const encoded = clean.split("/").map((s) => encodeURIComponent(s)).join("/");
   const prefix = m.repo_type === "dataset" ? "datasets/" : "";
-  return `https://huggingface.co/${prefix}${m.repo_id}/resolve/${encodeURIComponent(m.revision || "main")}/${encoded}`;
+  const encodedRepo = encodeRepoPath(m.repo_id);
+  if (!encodedRepo) return "";
+  return `https://huggingface.co/${prefix}${encodedRepo}/resolve/${encodeURIComponent(m.revision || "main")}/${encoded}`;
 }
 
 function renderRepoFilesTable(m, files, query, showAll) {
@@ -979,7 +1084,7 @@ function renderRepoDetail() {
   const files = Array.isArray(m.files) ? m.files : [];
   const fCount = Math.max(files.length, Number(e.file_count || 0));
   const pullCmd = buildPullCommand(m, origin, state.repoPullSeed);
-  const hfCmd = `# 1. Start local P2P + WebSeed proxy\nopenface serve --addr localhost:8081 --catalog ${origin}\n# 2. Point transformers / vllm / diffusers at your proxy\nexport HF_ENDPOINT=http://localhost:8081`;
+  const hfCmd = `# 1. Start local P2P + WebSeed proxy\nopenface serve --p2p --addr 127.0.0.1:8081 --catalog ${shellQuote(origin)}\n# 2. Point transformers / vllm / diffusers at your proxy\nexport HF_ENDPOINT=http://127.0.0.1:8081`;
   const indexCmd = buildCLIIndexCommand(m, origin);
   const shareURL = `${origin}${window.location.pathname}?repo=${encodeURIComponent((m.repo_type || "model") + "/" + m.repo_id)}${m.subset ? "&subset=" + encodeURIComponent(m.subset) : ""}`;
 
@@ -1075,13 +1180,13 @@ function renderRepoDetail() {
           <h3>Provenance &amp; Swarm</h3>
           <table class="kv-table">
             <tr><td>Status</td><td><i class="dot ${healthDotClass(e)}"></i> ${escapeHTML(swarmStatusText(e))}</td></tr>
-            ${e.syncing_count > 0 ? `<tr><td>Syncing Nodes</td><td>${e.syncing_count} actively downloading</td></tr>` : ""}
+            ${(Number(e.syncing_count) || 0) > 0 ? `<tr><td>Syncing Nodes</td><td>${Number(e.syncing_count) || 0} actively downloading</td></tr>` : ""}
             <tr><td>Archive Size</td><td>${formatBytes(m.total_size_bytes)}</td></tr>
             <tr><td>License</td><td>${escapeHTML(m.license || "unknown")}</td></tr>
             <tr><td>Files</td><td>${fCount} ${fCount === 1 ? "file" : "files"}</td></tr>
             ${m.subset ? `<tr><td>Subset</td><td>${escapeHTML(m.subset)}</td></tr>` : ""}
             <tr><td>Pinned Commit</td><td>${escapeHTML((m.revision || "main").slice(0, 14))}</td></tr>
-            <tr><td>Ed25519 Witnesses</td><td>${e.verified_witnesses || 0} verified</td></tr>
+            <tr><td>Ed25519 Witnesses</td><td>${Number(e.verified_witnesses) || 0} verified</td></tr>
             ${m.infohash_v2 ? `<tr><td>InfoHash v2</td><td title="${escapeHTML(m.infohash_v2)}">${escapeHTML(m.infohash_v2.slice(0, 16))}…</td></tr>` : ""}
             ${m.infohash_v1 ? `<tr><td>InfoHash v1</td><td title="${escapeHTML(m.infohash_v1)}">${escapeHTML(m.infohash_v1.slice(0, 16))}…</td></tr>` : ""}
           </table>
@@ -1191,9 +1296,9 @@ function buildSeederCommand(budgetLabel, runtime, region = "global") {
   const budget = normalizeBudgetLabel(budgetLabel);
   const budgetBytes = parseBudgetBytes(budget) || 500e9;
   const strategy = budgetBytes >= 15e12 ? "tier0-only" : "endangered-first";
-  const api = window.location.origin;
-  const reg = region || "global";
-  const image = state.siteConfig.docker_image || "ghcr.io/openface-ai/openface-seeder:latest";
+  const api = shellQuote(window.location.origin);
+  const reg = shellQuote(/^[a-z0-9-]+$/i.test(String(region || "")) ? region : "global");
+  const image = shellQuote(state.siteConfig.docker_image || "ghcr.io/openface-ai/openface-seeder:latest");
 
   if (runtime === "native") {
     return {
@@ -1333,8 +1438,8 @@ function renderNodeRole() {
   $$("#node-role-tabs .role-tab").forEach((b) => b.classList.toggle("active", b.dataset.role === state.nodeRole));
   const panel = $("#node-role-panel");
   if (!panel) return;
-  const origin = window.location.origin;
-  const apiImg = state.siteConfig.api_docker_image || "ghcr.io/openface-ai/openface-api:latest";
+  const origin = shellQuote(window.location.origin);
+  const apiImg = shellQuote(state.siteConfig.api_docker_image || "ghcr.io/openface-ai/openface-api:latest");
   const r = state.nodeRole;
 
   if (r === "cache") {
@@ -1384,11 +1489,11 @@ function renderNodeRole() {
       <div class="code-box"><div class="code-box-head"><span>Auto-Syncing Mirror</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cmd)}">Copy</button></div><pre>${escapeHTML(cmd)}</pre></div>
     `;
   } else if (r === "worker") {
-    const cmd = `openface keygen --out witness.key\nopenface worker --api ${origin} --webseed-gateway ${origin} --sign-key witness.key --witness-id my-node`;
+    const cmd = `# 1. Generate your Ed25519 witness keypair\nopenface keygen --out witness.key\n# 2. Index any repo locally (zero disk) or connect to your own OpenFace gateway\nopenface index-hf --repo Qwen/Qwen3-0.6B-FP8 --sign-key witness.key --out ./indexed\n# 3. Authorized witness worker (requires an allowlisted witness key + --publish-token on ${origin})\nopenface worker --api ${origin} --webseed-gateway ${origin} --sign-key witness.key --witness-id my-node --publish-token <token>`;
     panel.innerHTML = `
       <h2>Run a Zero-Disk Witness Worker</h2>
-      <p class="muted">Donate bandwidth without storing weights — streams files through RAM, verifies upstream LFS SHA-256 digests, builds canonical BEP-52 torrents, and signs manifests with Ed25519.</p>
-      <div class="code-box"><div class="code-box-head"><span>Start Witness Worker</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cmd)}">Copy</button></div><pre>${escapeHTML(cmd)}</pre></div>
+      <p class="muted">Streams files through RAM without storing weights, verifies upstream LFS SHA-256 digests, builds canonical BEP-52 torrents, and signs manifests with Ed25519. Publishing directly to <code>openface.co</code> requires an allowlisted witness key; anyone can run standalone <code>index-hf</code> or operate workers for their own catalog.</p>
+      <div class="code-box"><div class="code-box-head"><span>Standalone Indexer &amp; Witness Worker</span><button type="button" class="copy-btn" data-copy="${escapeHTML(cmd)}">Copy</button></div><pre>${escapeHTML(cmd)}</pre></div>
     `;
   } else if (r === "agent") {
     const ghRepo = state.siteConfig.github_repo || "openface-ai/openface";
@@ -1453,6 +1558,12 @@ function wireEvents() {
       setTimeout(() => $("#hero-search")?.focus(), 20);
     } else if (e.key === "Escape") {
       closeCryptoModal();
+    } else if ((e.key === "Enter" || e.key === " ") && document.activeElement?.matches("[data-open-idx]")) {
+      if (e.target.closest("a, button, input, select, textarea")) return;
+      e.preventDefault();
+      const el = document.activeElement;
+      const entry = lookupEntry(el.dataset.openSrc, el.dataset.openIdx);
+      if (entry) openEntryDetail(entry, true);
     }
   });
 
@@ -1464,9 +1575,9 @@ function wireEvents() {
   $("#home-search-form")?.addEventListener("submit", (e) => {
     e.preventDefault();
     const val = ($("#home-search-input")?.value || "").trim();
+    clearExploreFiltersState();
     state.q = val;
-    state.page = 1;
-    if (!state.userPickedSort) state.sort = val ? "relevance" : "endangered";
+    state.sort = val ? "relevance" : "endangered";
     navigate("models");
   });
 
@@ -1487,7 +1598,7 @@ function wireEvents() {
         state.sort = val ? "relevance" : "endangered";
         if ($("#sort-select")) $("#sort-select").value = state.sort;
       }
-      fetchRepos();
+      fetchRepos(false, true, false);
     }, 220);
   });
 
@@ -1497,7 +1608,7 @@ function wireEvents() {
     state.page = 1;
     if (!state.userPickedSort) state.sort = "endangered";
     syncExploreUI();
-    fetchRepos();
+    fetchRepos(false, true, true);
     $("#hero-search")?.focus();
   });
 
@@ -1505,7 +1616,7 @@ function wireEvents() {
     state.sort = e.target.value;
     state.userPickedSort = true;
     state.page = 1;
-    fetchRepos();
+    fetchRepos(false, true, true);
   });
 
   $("#layout-toggle")?.addEventListener("click", (e) => {
@@ -1521,7 +1632,7 @@ function wireEvents() {
     if (![25, 50, 100].includes(v)) return;
     state.limit = v;
     state.page = 1;
-    fetchRepos();
+    fetchRepos(false, true, true);
   });
 
   $("#pagination-pages")?.addEventListener("click", (e) => {
@@ -1530,7 +1641,7 @@ function wireEvents() {
     const p = parseInt(btn.dataset.page, 10);
     if (!Number.isFinite(p) || p < 1 || p > state.totalPages || p === state.page) return;
     state.page = p;
-    fetchRepos(true);
+    fetchRepos(true, true, true);
   });
 
   $("#filter-sidebar")?.addEventListener("click", (e) => {
@@ -1546,7 +1657,7 @@ function wireEvents() {
     else if (b.dataset.tag !== undefined) state.tag = state.tag === b.dataset.tag ? "" : b.dataset.tag;
     state.page = 1;
     syncExploreUI();
-    fetchRepos();
+    fetchRepos(false, true, true);
   });
 
   $("#active-filter-pills")?.addEventListener("click", (e) => {
@@ -1557,7 +1668,7 @@ function wireEvents() {
     else state[k] = "";
     state.page = 1;
     syncExploreUI();
-    fetchRepos();
+    fetchRepos(false, true, true);
   });
 
   // Swarm planner events
@@ -1639,9 +1750,9 @@ function wireEvents() {
       e.stopPropagation();
       const repoID = expBtn.dataset.expandRepo || "";
       const repoType = expBtn.dataset.expandType === "dataset" ? "dataset" : "model";
+      clearExploreFiltersState();
       state.q = repoID;
-      state.page = 1;
-      if (!state.userPickedSort) state.sort = "name_asc";
+      state.sort = "name_asc";
       navigate(repoType === "dataset" ? "datasets" : "models");
       return;
     }
@@ -1649,10 +1760,24 @@ function wireEvents() {
     if (orgBtn) {
       e.stopPropagation();
       const org = orgBtn.dataset.org || "";
-      state.org = state.org.toLowerCase() === org.toLowerCase() ? "" : org;
+      const targetType = orgBtn.dataset.repoType === "dataset" ? "dataset" : (orgBtn.dataset.repoType === "model" ? "model" : state.type);
+      const sameOrg = state.org.toLowerCase() === org.toLowerCase() && (state.view === "models" || state.view === "datasets") && state.type === targetType;
+      if (state.view !== "models" && state.view !== "datasets") {
+        clearExploreFiltersState();
+      }
+      state.org = sameOrg ? "" : org;
       state.page = 1;
-      navigate(state.type === "dataset" ? "datasets" : "models");
+      navigate(targetType === "dataset" ? "datasets" : "models");
       return;
+    }
+    const openLink = e.target.closest("a[data-open-link]");
+    if (openLink) {
+      // Allow Cmd/Ctrl/Shift/middle-click to open in a new tab natively.
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+        e.stopPropagation();
+        return;
+      }
+      e.preventDefault();
     }
     const actBtn = e.target.closest("button[data-act]");
     if (actBtn) {
@@ -1680,8 +1805,8 @@ function wireEvents() {
     }
     const jumpFmt = e.target.closest("[data-jump-format]");
     if (jumpFmt) {
+      clearExploreFiltersState();
       state.format = jumpFmt.dataset.jumpFormat;
-      state.page = 1;
       navigate("models");
       return;
     }

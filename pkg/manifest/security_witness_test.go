@@ -136,4 +136,22 @@ func TestResolveTrustedWitnessKeys(t *testing.T) {
 	if !enforce || !keys[hex.EncodeToString(pub)] {
 		t.Fatalf("expected explicit --trusted-witnesses override to enforce on custom gateway")
 	}
+
+	// Official EU Tor .onion mirror MUST automatically enforce OpenFace witness pins!
+	keys, enforce = ResolveTrustedWitnessKeys("http://"+DefaultTorOnionHost, "")
+	if !enforce || len(keys) != len(DefaultTrustedWitnessKeys) {
+		t.Fatalf("expected official Tor .onion mirror to enforce %d default pins, got enforce=%v len=%d", len(DefaultTrustedWitnessKeys), enforce, len(keys))
+	}
+
+	// Strict key parser MUST reject malformed keys instead of silently ignoring them.
+	if _, err := ParseTrustedWitnessKeysStrict("not-a-valid-key"); err == nil {
+		t.Fatal("expected ParseTrustedWitnessKeysStrict to reject malformed key")
+	}
+	if _, err := ParseTrustedWitnessKeysStrict(hex.EncodeToString(pub) + ",badkey"); err == nil {
+		t.Fatal("expected ParseTrustedWitnessKeysStrict to reject mixed valid/malformed keys")
+	}
+	strictKeys, err := ParseTrustedWitnessKeysStrict(hex.EncodeToString(pub))
+	if err != nil || !strictKeys[hex.EncodeToString(pub)] {
+		t.Fatalf("expected valid key to pass ParseTrustedWitnessKeysStrict, got err=%v", err)
+	}
 }

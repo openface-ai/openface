@@ -252,6 +252,13 @@ func TestSeederPartialSliceAdoptionAndEndangeredSelection(t *testing.T) {
 			return rec.Result(), nil
 		}),
 	}
+	// Simulate embedded P2P mode reporting verified slice completion (without binding real sockets)
+	// while WatchDir is also configured, matching default ENABLE_P2P=true production behavior.
+	d.progressFn = func() []p2p.TorrentProgress {
+		return []p2p.TorrentProgress{
+			{InfoHash: pack.InfoHashV1, Name: "HuggingFaceFW--fineweb-sample@rev1", Seeding: true},
+		}
+	}
 
 	if err := d.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("SyncOnce failed: %v", err)
@@ -520,4 +527,141 @@ func TestSeederVerifiedVsSyncingHeartbeat(t *testing.T) {
 	if len(gotFull) != 0 || len(gotSyncing) != 2 {
 		t.Fatalf("expected watch-dir handoffs in syncing_infohashes only, got full=%v syncing=%v", gotFull, gotSyncing)
 	}
+}
+
+func TestSprint1RebalanceVerifiesTargetBeforeEvictionAndWatchDirNoGhostSlices(t *testing.T) {
+	packOver := makeTestTorrent(t, "org--healthy-held@rev1", []byte("healthy-weights"))
+	packUnverified := makeTestTorrent(t, "org--forged-tier0@rev1", []byte("forged-weights"))
+
+	trustedPub, _, _ := manifest.GenerateKeypair()
+	trustedSet := map[string]bool{strings.ToLower(string(hexEncode(trustedPub))): true}
+
+	mockEntries := []catalog.Entry{
+		{
+			Manifest: manifest.Manifest{
+				SchemaVersion:  manifest.SchemaVersion,
+				RepoID:         "org/forged-tier0",
+				RepoType:       "model",
+				Revision:       "rev1",
+				Tier:           0,
+				TotalSizeBytes: 7_000_000_000,
+				InfoHashV1:     packUnverified.InfoHashV1,
+				InfoHashV2:     packUnverified.InfoHashV2,
+				MagnetURI:      packUnverified.MagnetURI,
+				// Unsigned! Must NOT trigger eviction of held archive.
+			},
+			SeederCount:    0,
+			Health:         catalog.HealthEndangered,
+			HasTorrentBlob: true,
+		},
+		{
+			Manifest: manifest.Manifest{
+				SchemaVersion:  manifest.SchemaVersion,
+				RepoID:         "org/healthy-held",
+				RepoType:       "model",
+				Revision:       "rev1",
+				Tier:           1,
+				TotalSizeBytes: 8_000_000_000,
+				InfoHashV1:     packOver.InfoHashV1,
+				InfoHashV2:     packOver.InfoHashV2,
+				MagnetURI:      packOver.MagnetURI,
+			},
+			SeederCount:    40,
+			Health:         catalog.HealthImmortal,
+			HasTorrentBlob: true,
+		},
+	}
+
+	mockHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/swarm/endangered":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": mockEntries})
+		case "/api/v1/torrents/" + packUnverified.InfoHashV2 + ".torrent":
+			_, _ = w.Write(packUnverified.TorrentBytes)
+		case "/api/v1/swarm/heartbeat":
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "recorded"})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	d, err := NewDaemon(Config{
+		PeerID:                  "rebalance-safe-node",
+		CatalogAPI:              "https://openface.local",
+		DataDir:                 t.TempDir(),
+		StorageBudget:           10_000_000_000,
+		OverReplicatedThreshold: 25,
+		EndangeredThreshold:     3,
+		MinHoldDuration:         -1,
+		TrustedWitnesses:        trustedSet,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			mockHandler.ServeHTTP(rec, r)
+			return rec.Result(), nil
+		}),
+	}
+	d.adopted[packOver.InfoHashV2] = adoptedRepo{
+		RepoID:     "org/healthy-held",
+		InfoHashV1: packOver.InfoHashV1,
+		InfoHashV2: packOver.InfoHashV2,
+		SizeBytes:  8_000_000_000,
+		Full:       true,
+	}
+	d.usedBytes = 8_000_000_000
+
+	if err := d.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce failed: %v", err)
+	}
+	if _, stillHeld := d.adopted[packOver.InfoHashV2]; !stillHeld {
+		t.Fatal("SECURITY: rebalance evicted healthy held archive even though rescue target failed Ed25519 witness check!")
+	}
+	if _, adoptedForged := d.adopted[packUnverified.InfoHashV2]; adoptedForged {
+		t.Fatal("forged Tier-0 target must not be adopted")
+	}
+
+	// Pure external watch-dir mode (no embedded P2P) must NOT adopt phantom partial slices.
+	watchOnly, err := NewDaemon(Config{
+		PeerID:        "watch-only-node",
+		CatalogAPI:    "https://openface.local",
+		DataDir:       t.TempDir(),
+		WatchDir:      t.TempDir(),
+		StorageBudget: 10_000_000_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	largeEntry := catalog.Entry{
+		HasTorrentBlob: true,
+		Manifest: manifest.Manifest{
+			RepoID:         "HuggingFaceFW/huge",
+			RepoType:       "dataset",
+			Revision:       "rev1",
+			TotalSizeBytes: 24_000_000_000,
+			InfoHashV2:     strings.Repeat("c", 64),
+			Files: []manifest.FileEntry{
+				{Path: "0.parquet", SizeBytes: 6_000_000_000},
+				{Path: "1.parquet", SizeBytes: 6_000_000_000},
+				{Path: "2.parquet", SizeBytes: 6_000_000_000},
+				{Path: "3.parquet", SizeBytes: 6_000_000_000},
+			},
+		},
+	}
+	if watchOnly.tryAdoptEntry(context.Background(), largeEntry) {
+		t.Fatal("external watch-dir-only mode must not adopt partial slices without embedded P2P")
+	}
+}
+
+func hexEncode(b []byte) []byte {
+	const hexDigits = "0123456789abcdef"
+	out := make([]byte, len(b)*2)
+	for i, v := range b {
+		out[i*2] = hexDigits[v>>4]
+		out[i*2+1] = hexDigits[v&0x0f]
+	}
+	return out
 }

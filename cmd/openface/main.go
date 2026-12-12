@@ -36,7 +36,7 @@ import (
 	"github.com/openface-ai/openface/pkg/worker"
 )
 
-const version = "0.3.3"
+const version = "0.3.4"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -441,6 +441,8 @@ func cmdMirrorSync(args []string) error {
 	upstream := fs.String("upstream", "https://openface.co", "Upstream OpenFace API URL to clone")
 	dataDir := fs.String("data-dir", "./mirror-data", "Local mirror catalog directory")
 	withTorrents := fs.Bool("with-torrents", true, "Also mirror raw .torrent blobs for indexed repositories")
+	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex) overriding built-in OpenFace witness pins")
+	allowUnverified := fs.Bool("allow-unverified", false, "Allow importing verified snapshot entries without trusted Ed25519 witness signatures (unsafe)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -448,6 +450,18 @@ func cmdMirrorSync(args []string) error {
 	base := strings.TrimRight(strings.TrimSpace(*upstream), "/")
 	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 		return fmt.Errorf("--upstream must use http:// or https:// (got %q)", *upstream)
+	}
+	var trustedKeys map[string]bool
+	var enforceWitness bool
+	if strings.TrimSpace(*trustedWitnesses) != "" {
+		var err error
+		trustedKeys, err = manifest.ParseTrustedWitnessKeysStrict(*trustedWitnesses)
+		if err != nil {
+			return fmt.Errorf("invalid --trusted-witnesses: %w", err)
+		}
+		enforceWitness = !*allowUnverified
+	} else if !*allowUnverified {
+		trustedKeys, enforceWitness = manifest.ResolveTrustedWitnessKeys(base, "")
 	}
 	store, err := catalog.NewStore(*dataDir)
 	if err != nil {
@@ -473,7 +487,7 @@ func cmdMirrorSync(args []string) error {
 	if err != nil {
 		return err
 	}
-	n, err := store.ImportSnapshotJSONL(raw)
+	n, err := store.ImportSnapshotJSONLVerified(raw, trustedKeys, enforceWitness, true)
 	if err != nil {
 		return err
 	}
@@ -624,8 +638,19 @@ func cmdVerify(args []string) error {
 	torrentFile := fs.String("torrent", "", "Path to .torrent file")
 	manifestFile := fs.String("manifest", "", "Optional path to OpenFace manifest JSON")
 	dataDir := fs.String("dir", "", "Optional local directory to verify file SHA-256 digests against manifest")
+	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex) required to verify manifest")
+	allowUnverified := fs.Bool("allow-unverified", false, "Allow verifying an unsigned or untrusted manifest (unsafe)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	var trustedKeys map[string]bool
+	if strings.TrimSpace(*trustedWitnesses) != "" {
+		var err error
+		trustedKeys, err = manifest.ParseTrustedWitnessKeysStrict(*trustedWitnesses)
+		if err != nil {
+			return fmt.Errorf("invalid --trusted-witnesses: %w", err)
+		}
 	}
 
 	var tv1, tv2 string
@@ -650,24 +675,44 @@ func cmdVerify(args []string) error {
 		if err := json.Unmarshal(raw, &m); err != nil {
 			return err
 		}
-		if tv2 != "" && tv2 != m.InfoHashV2 {
+		if tv2 != "" && !strings.EqualFold(tv2, m.InfoHashV2) {
 			return fmt.Errorf("MISMATCH: torrent infohash_v2=%s != manifest=%s", tv2, m.InfoHashV2)
 		}
-		if tv1 != "" && m.InfoHashV1 != "" && tv1 != m.InfoHashV1 {
+		if tv1 != "" && m.InfoHashV1 != "" && !strings.EqualFold(tv1, m.InfoHashV1) {
 			return fmt.Errorf("MISMATCH: torrent infohash_v1=%s != manifest=%s", tv1, m.InfoHashV1)
 		}
+		if m.HasInvalidAttestation() && !*allowUnverified {
+			return fmt.Errorf("SECURITY: manifest for %s contains an invalid/tampered Ed25519 witness signature (pass --allow-unverified to ignore)", m.RepoID)
+		}
 		witnesses := m.VerifiedWitnessCount()
+		if len(trustedKeys) > 0 {
+			if _, ok := m.VerifyTrustedWitness(trustedKeys); !ok && !*allowUnverified {
+				return fmt.Errorf("SECURITY: manifest for %s has no valid signature from --trusted-witnesses", m.RepoID)
+			}
+		} else if witnesses == 0 && !*allowUnverified {
+			return fmt.Errorf("SECURITY: manifest for %s has 0 verified Ed25519 witness signatures (pass --allow-unverified to verify an unsigned local manifest)", m.RepoID)
+		}
 		fmt.Printf("[OK] manifest repo=%s@%s security=%s verified_witnesses=%d/%d\n",
 			m.RepoID, m.Revision, m.Security.Status, witnesses, len(m.Attestations))
 
 		if *dataDir != "" {
 			for _, f := range m.Files {
-				full := filepath.Join(*dataDir, filepath.FromSlash(f.Path))
+				full, jErr := safeJoinUnder(*dataDir, f.Path)
+				if jErr != nil {
+					return fmt.Errorf("unsafe manifest file path %q: %w", f.Path, jErr)
+				}
+				fi, statErr := os.Lstat(full)
+				if statErr != nil {
+					return fmt.Errorf("missing or unreadable %s: %w", f.Path, statErr)
+				}
+				if !fi.Mode().IsRegular() {
+					return fmt.Errorf("SECURITY: refusing non-regular file/symlink at %s", f.Path)
+				}
 				got, err := sha256File(full)
 				if err != nil {
 					return fmt.Errorf("missing or unreadable %s: %w", f.Path, err)
 				}
-				if got != f.SHA256 {
+				if !strings.EqualFold(got, f.SHA256) {
 					return fmt.Errorf("CORRUPT FILE %s: got=%s want=%s", f.Path, got, f.SHA256)
 				}
 			}
@@ -829,11 +874,18 @@ func cmdSeedHFCache(args []string) error {
 	region := fs.String("region", "global", "Geographic region label for heartbeats (e.g. us-east, eu-central)")
 	publishURL := fs.String("publish", "", "Optional OpenFace API URL to publish manifests + torrents")
 	publishToken := fs.String("publish-token", os.Getenv("OPENFACE_PUBLISH_TOKEN"), "Optional Bearer publish token")
+	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness public keys (hex) overriding built-in OpenFace witness pins")
+	allowUnverified := fs.Bool("allow-unverified", false, "Allow matching catalog manifests without a verified trusted Ed25519 witness signature (unsafe)")
 	signKey := fs.String("sign-key", "", "Optional Ed25519 witness key file when using --publish")
 	witnessID := fs.String("witness-id", "hf-cache-witness", "Witness ID when using --sign-key")
 	dryRun := fs.Bool("dry-run", false, "Only list discovered cached repos without hashing")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if strings.TrimSpace(*trustedWitnesses) != "" {
+		if _, err := manifest.ParseTrustedWitnessKeysStrict(*trustedWitnesses); err != nil {
+			return fmt.Errorf("invalid --trusted-witnesses: %w", err)
+		}
 	}
 
 	resolvedDirs := hfclient.ExpandCacheDirs(cacheDirs)
@@ -908,7 +960,7 @@ func cmdSeedHFCache(args []string) error {
 			continue
 		}
 
-		cand, unindexed, corruptedMsg, err := evaluateCachedSnapshot(ctx, httpClient, apiBase, s, packRes)
+		cand, unindexed, corruptedMsg, err := evaluateCachedSnapshot(ctx, httpClient, apiBase, s, packRes, *trustedWitnesses, *allowUnverified)
 		if err != nil {
 			fmt.Printf("  warning (%s): %v\n", s.RepoID, err)
 			continue
@@ -1164,7 +1216,7 @@ func cmdSeedHFCache(args []string) error {
 			promoted := 0
 			batchSubmits := 0
 			for _, p := range pending {
-				cand, unindexed, corruptedMsg, evalErr := evaluateCachedSnapshot(ctx, httpClient, apiBase, p.snap, p.pack)
+				cand, unindexed, corruptedMsg, evalErr := evaluateCachedSnapshot(ctx, httpClient, apiBase, p.snap, p.pack, *trustedWitnesses, *allowUnverified)
 				if evalErr != nil {
 					stillPending = append(stillPending, p)
 					continue
@@ -1304,6 +1356,8 @@ func evaluateCachedSnapshot(
 	apiBase string,
 	s hfclient.CachedSnapshot,
 	packRes *torrentpack.PackResult,
+	trustedWitnessCSV string,
+	allowUnverified bool,
 ) (cand *cacheSeedCandidate, unindexed bool, corruptedMsg string, err error) {
 	defaultCand := &cacheSeedCandidate{
 		snap:         s,
@@ -1336,6 +1390,9 @@ func evaluateCachedSnapshot(
 	var entry catalog.Entry
 	if decErr := json.NewDecoder(io.LimitReader(resp.Body, 25<<20)).Decode(&entry); decErr != nil || !entry.HasTorrentBlob {
 		return defaultCand, true, "", nil
+	}
+	if wErr := verifyEntryWitness(&entry, s.RepoType, s.RepoID, "", apiBase, trustedWitnessCSV, allowUnverified, nil); wErr != nil {
+		return nil, false, "", wErr
 	}
 
 	// Fast path: 100% bit-identical full archive infohash_v2 match!
@@ -1473,6 +1530,9 @@ func submitArchiveJobToCatalog(ctx context.Context, httpClient *http.Client, api
 // stageZeroCopySymlinkTree constructs <targetRoot>/<file> symlinks pointing directly to each
 // resolved file inside snapshotDir so BitTorrent reads existing HF cache blobs with zero disk copy
 // and never writes metadata or .pad files inside ~/.cache/huggingface/hub.
+// Any symlink inside snapshotDir must resolve to a regular file strictly inside the snapshot's own
+// Hugging Face repo cache root (e.g. models--org--repo/blobs/<sha256>) to prevent exfiltrating
+// arbitrary host files via planted symlinks.
 func stageZeroCopySymlinkTree(snapshotDir, targetRoot string, files []torrentpack.PackedFile) error {
 	cleanRoot := filepath.Clean(targetRoot)
 	if cleanRoot == "" || cleanRoot == "." || cleanRoot == string(filepath.Separator) {
@@ -1482,6 +1542,16 @@ func stageZeroCopySymlinkTree(snapshotDir, targetRoot string, files []torrentpac
 	if err != nil {
 		return err
 	}
+	realSnap, err := filepath.EvalSymlinks(absSnap)
+	if err != nil {
+		realSnap = absSnap
+	}
+	allowedSourceRoot := realSnap
+	if filepath.Base(filepath.Dir(realSnap)) == "snapshots" {
+		// Allow standard Hugging Face cache symlinks from snapshots/<rev>/file -> ../../blobs/<sha256>
+		// while keeping every resolved target confined to this repo's cache directory.
+		allowedSourceRoot = filepath.Dir(filepath.Dir(realSnap))
+	}
 	// Clear any stale symlinks from prior partial/different runs inside our staging subdir only.
 	if err := os.RemoveAll(cleanRoot); err != nil {
 		return err
@@ -1490,10 +1560,20 @@ func stageZeroCopySymlinkTree(snapshotDir, targetRoot string, files []torrentpac
 		return err
 	}
 	for _, f := range files {
-		src := filepath.Join(absSnap, filepath.FromSlash(f.Path))
+		src, err := safeJoinUnder(absSnap, f.Path)
+		if err != nil {
+			return fmt.Errorf("unsafe source path %q: %w", f.Path, err)
+		}
 		realSrc, err := filepath.EvalSymlinks(src)
 		if err != nil {
-			realSrc = src
+			return fmt.Errorf("resolve source file %q: %w", f.Path, err)
+		}
+		if realSrc != allowedSourceRoot && !strings.HasPrefix(realSrc, allowedSourceRoot+string(filepath.Separator)) {
+			return fmt.Errorf("SECURITY: refusing symlink outside HF cache root for %q", f.Path)
+		}
+		fi, statErr := os.Stat(realSrc)
+		if statErr != nil || !fi.Mode().IsRegular() {
+			return fmt.Errorf("refusing non-regular source file for %q", f.Path)
 		}
 		dst, err := safeJoinUnder(cleanRoot, f.Path)
 		if err != nil {
@@ -1510,11 +1590,18 @@ func stageZeroCopySymlinkTree(snapshotDir, targetRoot string, files []torrentpac
 	return nil
 }
 
+func defaultProxyCacheDir() string {
+	if cacheBase, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheBase) != "" {
+		return filepath.Join(cacheBase, "openface", "proxy-cache")
+	}
+	return filepath.Join(defaultOpenFaceHome(), "proxy-cache")
+}
+
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:8081", "Listen address for local HF_ENDPOINT proxy")
 	catalogAPI := fs.String("catalog", "https://openface.co", "OpenFace catalog API URL")
-	cacheDir := fs.String("cache-dir", filepath.Join(os.TempDir(), "openface-proxy-cache"), "Verified local cache directory")
+	cacheDir := fs.String("cache-dir", defaultProxyCacheDir(), "Verified local cache directory (0700 private user cache by default)")
 	concurrency := fs.Int("concurrency", fastfetch.DefaultConcurrency, "Parallel multi-range HTTP connections per file")
 	enableP2P := fs.Bool("p2p", false, "Enable embedded BitTorrent P2P + DHT selective file engine alongside parallel WebSeeds")
 	latencyPad := fs.String("latency-pad", os.Getenv("LATENCY_PAD_MS"), "Optional P2P/DHT outbound RTT padding to resist timing geolocation (e.g. 50ms-200ms)")
@@ -1532,7 +1619,11 @@ func cmdServe(args []string) error {
 	srv.Concurrency = *concurrency
 	srv.AuthToken = *hfToken
 	if strings.TrimSpace(*trustedWitnesses) != "" {
-		srv.TrustedWitnesses = manifest.ParseTrustedWitnessKeys(*trustedWitnesses)
+		parsedKeys, parseErr := manifest.ParseTrustedWitnessKeysStrict(*trustedWitnesses)
+		if parseErr != nil {
+			return fmt.Errorf("invalid --trusted-witnesses: %w", parseErr)
+		}
+		srv.TrustedWitnesses = parsedKeys
 	}
 	srv.AllowUnverified = *allowUnverified
 
@@ -1685,18 +1776,42 @@ func publishToCatalog(apiBase, publishToken string, m *manifest.Manifest, torren
 }
 
 func safeJoinUnder(baseDir, relPath string) (string, error) {
+	if relPath == "" || strings.HasPrefix(relPath, "/") || strings.ContainsAny(relPath, "\\\x00:") {
+		return "", fmt.Errorf("invalid relative path")
+	}
+	segs := strings.Split(relPath, "/")
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid relative path segment %q", seg)
+		}
+	}
 	absBase, err := filepath.Abs(baseDir)
 	if err != nil {
 		return "", err
 	}
-	cleaned := filepath.Clean(filepath.FromSlash("/" + relPath))
-	cleaned = strings.TrimPrefix(cleaned, string(filepath.Separator))
-	if cleaned == "" || cleaned == "." || strings.HasPrefix(cleaned, "..") {
-		return "", fmt.Errorf("invalid relative path")
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		realBase = absBase
 	}
-	target := filepath.Join(absBase, cleaned)
+	parts := append([]string{absBase}, segs...)
+	target := filepath.Join(parts...)
 	if !strings.HasPrefix(target, absBase+string(filepath.Separator)) {
 		return "", fmt.Errorf("path escapes destination directory")
+	}
+	// Verify no existing intermediate directory is a symlink escaping realBase.
+	cur := absBase
+	for _, seg := range segs[:len(segs)-1] {
+		cur = filepath.Join(cur, seg)
+		if fi, statErr := os.Lstat(cur); statErr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				resolved, rErr := filepath.EvalSymlinks(cur)
+				if rErr != nil || (resolved != realBase && !strings.HasPrefix(resolved, realBase+string(filepath.Separator))) {
+					return "", fmt.Errorf("symlink escapes destination directory")
+				}
+			}
+		} else {
+			break
+		}
 	}
 	return target, nil
 }
@@ -1771,7 +1886,18 @@ func verifyEntryWitness(entry *catalog.Entry, wantType, wantRepoID, wantSubset, 
 			wantSubset, entry.Manifest.Subset)
 	}
 
-	trustedKeys, enforce := manifest.ResolveTrustedWitnessKeys(catalogAPI, trustedCSV)
+	var trustedKeys map[string]bool
+	var enforce bool
+	if strings.TrimSpace(trustedCSV) != "" {
+		var parseErr error
+		trustedKeys, parseErr = manifest.ParseTrustedWitnessKeysStrict(trustedCSV)
+		if parseErr != nil {
+			return fmt.Errorf("invalid --trusted-witnesses: %w", parseErr)
+		}
+		enforce = true
+	} else {
+		trustedKeys, enforce = manifest.ResolveTrustedWitnessKeys(catalogAPI, "")
+	}
 	if !allowUnverified && entry.Manifest.HasInvalidAttestation() {
 		return fmt.Errorf("SECURITY: rejected manifest for %s — invalid/tampered Ed25519 witness signature detected (pass --allow-unverified to override)", entry.Manifest.RepoID)
 	}
@@ -1824,11 +1950,14 @@ func verifyManifestAgainstHF(ctx context.Context, hf *hfclient.Client, repoType,
 		if !ok {
 			return fmt.Errorf("SECURITY: upstream Hugging Face cross-check mismatch — file %q not found in %s@%s", rel, repoID, m.Revision)
 		}
-		if te.Size > 0 && f.SizeBytes > 0 && te.Size != f.SizeBytes {
-			return fmt.Errorf("SECURITY: upstream Hugging Face size mismatch for %s (manifest=%d upstream=%d)", rel, f.SizeBytes, te.Size)
+		upSize := hfclient.EntrySize(te)
+		if upSize != f.SizeBytes {
+			return fmt.Errorf("SECURITY: upstream Hugging Face size mismatch for %s (manifest=%d upstream=%d)", rel, f.SizeBytes, upSize)
 		}
-		if te.LFS != nil && te.LFS.OID != "" && f.SHA256 != "" && !strings.EqualFold(te.LFS.OID, f.SHA256) {
-			return fmt.Errorf("SECURITY: upstream Hugging Face LFS SHA-256 mismatch for %s (manifest=%s upstream=%s)", rel, f.SHA256, te.LFS.OID)
+		if te.LFS != nil && te.LFS.OID != "" {
+			if f.SHA256 == "" || !strings.EqualFold(te.LFS.OID, f.SHA256) {
+				return fmt.Errorf("SECURITY: upstream Hugging Face LFS SHA-256 mismatch for %s (manifest=%s upstream=%s)", rel, f.SHA256, te.LFS.OID)
+			}
 		}
 	}
 	return nil

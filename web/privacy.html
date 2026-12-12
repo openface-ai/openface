@@ -5,11 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Privacy Policy — OpenFace (openface.co)</title>
   <link rel="icon" type="image/png" href="/logo.png" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <script src="/theme-init.js?v=36"></script>
-  <link rel="stylesheet" href="/styles.css?v=36" />
+  <script src="/theme-init.js?v=39"></script>
+  <link rel="stylesheet" href="/styles.css?v=39" />
   <style>
     .legal-wrap { max-width: 780px; margin: 0 auto; padding: 48px 24px 80px; }
     .legal-wrap h1 { font-size: 2rem; letter-spacing: -0.03em; margin: 0 0 8px; }
@@ -49,7 +46,8 @@
 
     <h2>2. Minimal Transient Operational Data</h2>
     <ul>
-      <li><strong>Abuse Prevention, Anti-Sybil &amp; Rate Limiting:</strong> To protect the gateway against denial-of-service attacks, Sybil heartbeat inflation, and queue spam, the server holds ephemeral, short-lived in-memory IP rate-limit counters (discarded after ~60 seconds) and per-boot randomly salted <code>/24</code> (IPv4) / <code>/48</code> (IPv6) subnet hashes in RAM only—never persisted to disk or exposed via any API. Edge network providers (such as Cloudflare, when enabled) may process standard HTTP transit metadata strictly for DDoS mitigation.</li>
+      <li><strong>Abuse Prevention, Anti-Sybil &amp; Rate Limiting:</strong> To protect the gateway against denial-of-service attacks, Sybil heartbeat inflation, and queue spam, the server holds ephemeral, short-lived in-memory IP rate-limit counters (discarded after ~60 seconds) and locally salted one-way HMAC hashes of <code>/24</code> (IPv4) / <code>/48</code> (IPv6) subnets (using a private node-local random salt, never raw IP addresses and never exposed via any public API). Edge network providers (such as Cloudflare, when enabled) may process standard HTTP transit metadata strictly for DDoS mitigation.</li>
+      <li><strong>Zero External Asset Tracking:</strong> OpenFace loads no third-party fonts, analytics, or CDNs on its web pages, preventing clearnet metadata leaks when accessed via mirrors or Tor <code>.onion</code>.</li>
       <li><strong>Voluntary Public Contributions:</strong> If you voluntarily submit an archival job, publish a signed witness attestation, or run a seeder heartbeat, the public metadata you submit (repository ID, optional user-chosen node/witness label, public Ed25519 key, and seeded infohashes) is published as part of the open catalog and swarm telemetry. Do not include personal information in node labels or witness IDs.</li>
     </ul>
 
@@ -58,12 +56,15 @@
 
     <h2>4. Third-Party WebSeeds &amp; External Links</h2>
     <p>When using WebSeed redirects (<code>/ws/...</code>) or clicking external links, your client connects directly to third-party origins (such as Hugging Face or independent university mirrors), which operate under their own privacy policies.</p>
+
+    <h2>5. Contact</h2>
+    <p>Privacy questions can be sent to <a href="mailto:maintainers@openface.co">maintainers@openface.co</a> or submitted privately via <a href="https://github.com/openface-ai/openface/security/advisories/new" target="_blank" rel="noopener">GitHub Security Advisories</a>.</p>
   </main>
 
   <footer class="footer">
     <div class="shell footer-inner">
       <div class="footer-left">
-        <img src="/logo.png" alt="" class="footer-logo-img" width="18" height="18" aria-hidden="true" />
+        <img src="/logo.png" alt="" class="brand-logo" width="18" height="18" aria-hidden="true" />
         <strong>openface.co</strong>
       </div>
       <div class="footer-links">

@@ -128,9 +128,10 @@ func cmdUpdate(args []string) error {
 	}
 
 	// If the lightweight background `openface seed` daemon is active, restart it cleanly onto the new binary.
+	// Pass the pre-upgrade executable path explicitly so Linux does not resolve `/proc/self/exe` to "... (deleted)".
 	seedHome := defaultSeedHome()
-	if pid := readDaemonPID(seedHome); pid > 0 && isProcessAlive(pid) {
-		if newPID, err := ensureSeedDaemonRunning(seedHome, true); err == nil {
+	if _, running := isSeedDaemonRunning(seedHome); running {
+		if newPID, err := ensureSeedDaemonRunning(seedHome, exe, true); err == nil {
 			fmt.Printf("[OK] restarted background seeder daemon on %s (pid=%d)\n", tag, newPID)
 		} else {
 			fmt.Fprintf(os.Stderr, "[openface] warning: upgraded binary, but could not restart background seeder: %v\n", err)

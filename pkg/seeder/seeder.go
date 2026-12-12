@@ -416,6 +416,10 @@ func (d *Daemon) SyncOnce(ctx context.Context) error {
 	return nil
 }
 
+func (d *Daemon) isExternalWatchOnly() bool {
+	return d.p2pEngine == nil && d.progressFn == nil && d.cfg.WatchDir != ""
+}
+
 func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 	ih := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
 	if !isHex64(ih) || !entry.HasTorrentBlob {
@@ -437,6 +441,9 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 	}
 
 	sz := entry.Manifest.TotalSizeBytes
+	if sz <= 0 {
+		return false
+	}
 	// Path A (v0.1 compatible): Whole archive fits within remaining budget -> seed whole!
 	if !already && (d.cfg.StorageBudget == 0 || sz <= rem) {
 		if d.cfg.DryRun {
@@ -469,6 +476,11 @@ func (d *Daemon) tryAdoptEntry(ctx context.Context, entry catalog.Entry) bool {
 	}
 
 	// Path B (v0.2): Verified archive exceeds remaining budget -> adopt endangered piece-aligned slices!
+	// Skip slice adoption in pure external watch-dir mode (ENABLE_P2P=false) because external clients
+	// do not receive partial slice torrents; adopting slices without embedded P2P would waste budget.
+	if d.isExternalWatchOnly() {
+		return false
+	}
 	slices := entrySlices(entry)
 	if len(slices) <= 1 {
 		return false
@@ -665,6 +677,18 @@ func (d *Daemon) rebalanceForEndangeredTier0(ctx context.Context, entries []cata
 			continue
 		}
 
+		// Verify the rescue target's Ed25519 witness attestation AND pre-fetch/verify its canonical
+		// .torrent blob BEFORE evicting any healthy local archive (prevents compromised gateways from
+		// causing destructive evictions using forged/unreachable Tier-0 entries).
+		if err := d.verifyEntryWitness(target); err != nil {
+			log.Printf("[openface-seeder] rebalance aborted before eviction for %s: %v", entryLabel(target), err)
+			continue
+		}
+		if _, err := d.fetchAndVerifyTorrent(ctx, target); err != nil {
+			log.Printf("[openface-seeder] rebalance aborted before eviction for %s (torrent unavailable/invalid): %v", entryLabel(target), err)
+			continue
+		}
+
 		for _, cand := range toEvict {
 			d.evictAdopted(cand.ih, cand.rec, cand.seeders, entryLabel(target))
 			changed = true
@@ -679,12 +703,18 @@ func (d *Daemon) rebalanceForEndangeredTier0(ctx context.Context, entries []cata
 // endangeredRescueBytesNeeded returns the minimum bytes required to rescue target (either whole repo
 // or its smallest unadopted endangered slice), or 0 if target is not endangered below EndangeredThreshold.
 func (d *Daemon) endangeredRescueBytesNeeded(target catalog.Entry) int64 {
+	if target.Manifest.TotalSizeBytes <= 0 {
+		return 0
+	}
 	ih := strings.ToLower(strings.TrimSpace(target.Manifest.InfoHashV2))
 	existing, already := d.adopted[ih]
 	if target.SeederCount < d.cfg.EndangeredThreshold && !already {
 		if target.Manifest.TotalSizeBytes <= d.cfg.StorageBudget {
 			return target.Manifest.TotalSizeBytes
 		}
+	}
+	if d.isExternalWatchOnly() {
+		return 0
 	}
 	// Check endangered unadopted slices for large archives (or partially held archives).
 	slices := entrySlices(target)
@@ -788,21 +818,77 @@ func (d *Daemon) fetchEndangeredList(ctx context.Context) ([]catalog.Entry, erro
 	return payload.Items, nil
 }
 
+func (d *Daemon) verifyEntryWitness(entry catalog.Entry) error {
+	if d.cfg.AllowUnverified {
+		return nil
+	}
+	if entry.Manifest.HasInvalidAttestation() {
+		return fmt.Errorf("SECURITY: rejected tampered manifest for %s (invalid Ed25519 signature)", entryLabel(entry))
+	}
+	if d.enforceWitness {
+		if _, ok := entry.Manifest.VerifyTrustedWitness(d.trustedWitnesses); !ok {
+			return fmt.Errorf("SECURITY: rejected unverified manifest for %s (no valid signature from a trusted witness)", entryLabel(entry))
+		}
+	}
+	return nil
+}
+
+func (d *Daemon) fetchAndVerifyTorrent(ctx context.Context, entry catalog.Entry) ([]byte, error) {
+	ih := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
+	if !isHex64(ih) {
+		return nil, fmt.Errorf("invalid infohash_v2 %q", entry.Manifest.InfoHashV2)
+	}
+	torrentDir := filepath.Join(d.cfg.DataDir, "torrents")
+	localTorrentPath := filepath.Join(torrentDir, ih+".torrent")
+	tBytes, _ := os.ReadFile(localTorrentPath)
+	if len(tBytes) > 0 {
+		if v1, v2, err := torrentpack.VerifyTorrentInfoHashes(tBytes); err != nil || !strings.EqualFold(v2, ih) ||
+			(entry.Manifest.InfoHashV1 != "" && !strings.EqualFold(v1, entry.Manifest.InfoHashV1)) {
+			log.Printf("[openface-seeder] discarding corrupted local torrent cache %s; refetching...", localTorrentPath)
+			_ = os.Remove(localTorrentPath)
+			tBytes = nil
+		}
+	}
+	if len(tBytes) == 0 && entry.HasTorrentBlob {
+		tPath := fmt.Sprintf("/api/v1/torrents/%s.torrent", ih)
+		if resp, _, err := mirror.GetWithFailover(ctx, d.httpClient, d.apiCandidates(), tPath); err == nil {
+			if resp.StatusCode == http.StatusOK {
+				tBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+			}
+			resp.Body.Close()
+		}
+	}
+	if len(tBytes) == 0 {
+		return nil, fmt.Errorf("failed to download .torrent blob for %s (%s)", entryLabel(entry), ih)
+	}
+	// Cryptographically verify downloaded .torrent against manifest infohash_v2 + infohash_v1
+	// so a compromised mirror or MITM can never poison volunteer seeders!
+	v1, v2, err := torrentpack.VerifyTorrentInfoHashes(tBytes)
+	if err != nil {
+		return nil, fmt.Errorf("invalid .torrent blob for %s: %w", entryLabel(entry), err)
+	}
+	if !strings.EqualFold(v2, ih) || (entry.Manifest.InfoHashV1 != "" && !strings.EqualFold(v1, entry.Manifest.InfoHashV1)) {
+		return nil, fmt.Errorf("SECURITY: rejected poisoned .torrent for %s (blob v2=%s != manifest v2=%s)", entryLabel(entry), v2, ih)
+	}
+	if err := os.MkdirAll(torrentDir, 0o755); err == nil {
+		_ = os.WriteFile(localTorrentPath, tBytes, 0o644)
+	}
+	return tBytes, nil
+}
+
 func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPaths map[string]bool) error {
 	ih := strings.ToLower(strings.TrimSpace(entry.Manifest.InfoHashV2))
 	if !isHex64(ih) {
 		return fmt.Errorf("invalid infohash_v2 %q", entry.Manifest.InfoHashV2)
 	}
-	if !d.cfg.AllowUnverified {
-		if entry.Manifest.HasInvalidAttestation() {
-			return fmt.Errorf("SECURITY: rejected tampered manifest for %s (invalid Ed25519 signature)", entryLabel(entry))
-		}
-		if d.enforceWitness {
-			if _, ok := entry.Manifest.VerifyTrustedWitness(d.trustedWitnesses); !ok {
-				return fmt.Errorf("SECURITY: rejected unverified manifest for %s (no valid signature from a trusted witness)", entryLabel(entry))
-			}
-		}
+	if err := d.verifyEntryWitness(entry); err != nil {
+		return err
 	}
+	tBytes, err := d.fetchAndVerifyTorrent(ctx, entry)
+	if err != nil {
+		return err
+	}
+
 	safeName := safeArtifactName(entry.Manifest.RepoID, entry.Manifest.Subset)
 	manifestDir := filepath.Join(d.cfg.DataDir, "manifests")
 	if err := os.MkdirAll(manifestDir, 0o755); err != nil {
@@ -826,42 +912,6 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 		}
 	}
 
-	// Load cached local .torrent blob first (re-verifying its infohash), or fetch from catalog API.
-	torrentDir := filepath.Join(d.cfg.DataDir, "torrents")
-	localTorrentPath := filepath.Join(torrentDir, ih+".torrent")
-	tBytes, _ := os.ReadFile(localTorrentPath)
-	if len(tBytes) > 0 {
-		if v1, v2, err := torrentpack.VerifyTorrentInfoHashes(tBytes); err != nil || !strings.EqualFold(v2, ih) ||
-			(entry.Manifest.InfoHashV1 != "" && !strings.EqualFold(v1, entry.Manifest.InfoHashV1)) {
-			log.Printf("[openface-seeder] discarding corrupted local torrent cache %s; refetching...", localTorrentPath)
-			_ = os.Remove(localTorrentPath)
-			tBytes = nil
-		}
-	}
-	if len(tBytes) == 0 && entry.HasTorrentBlob {
-		tPath := fmt.Sprintf("/api/v1/torrents/%s.torrent", ih)
-		if resp, _, err := mirror.GetWithFailover(ctx, d.httpClient, d.apiCandidates(), tPath); err == nil {
-			if resp.StatusCode == http.StatusOK {
-				tBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-			}
-			resp.Body.Close()
-		}
-	}
-	if len(tBytes) == 0 {
-		return fmt.Errorf("failed to download .torrent blob for %s (%s)", entryLabel(entry), ih)
-	}
-	// Cryptographically verify downloaded .torrent against manifest infohash_v2 + infohash_v1
-	// so a compromised mirror or MITM can never poison volunteer seeders!
-	v1, v2, err := torrentpack.VerifyTorrentInfoHashes(tBytes)
-	if err != nil {
-		return fmt.Errorf("invalid .torrent blob for %s: %w", entryLabel(entry), err)
-	}
-	if !strings.EqualFold(v2, ih) || (entry.Manifest.InfoHashV1 != "" && !strings.EqualFold(v1, entry.Manifest.InfoHashV1)) {
-		return fmt.Errorf("SECURITY: rejected poisoned .torrent for %s (blob v2=%s != manifest v2=%s)", entryLabel(entry), v2, ih)
-	}
-	if err := os.MkdirAll(torrentDir, 0o755); err == nil {
-		_ = os.WriteFile(localTorrentPath, tBytes, 0o644)
-	}
 	// Only drop into external BitTorrent client watchDir for whole-archive adoption so external clients don't exceed budget!
 	// Merge DefaultTrackers (including udp://tracker.openface.co:6969/announce) into watch-dir copies
 	// while keeping the info dict and infohash 100% identical.
@@ -898,9 +948,10 @@ func (d *Daemon) isRecordVerifiedComplete(ih string, rec adoptedRepo, progress [
 		return false
 	}
 	// External watch-dir handoff mode (ENABLE_P2P=false): openface-seeder hands off .torrent files
-	// to qBittorrent/Transmission/aria2c without observing local completion. Report full watch-dir
-	// handoffs as syncing so the external client's real left=0 tracker announce reports verified seeds!
-	if d.cfg.WatchDir != "" && rec.Full {
+	// to qBittorrent/Transmission/aria2c without observing local completion. Report ALL watch-dir
+	// records as syncing so the external client's real left=0 tracker announce reports verified seeds
+	// (and stale partial-slice records never claim phantom slice coverage).
+	if d.cfg.WatchDir != "" {
 		return false
 	}
 	return true
@@ -995,9 +1046,18 @@ func (d *Daemon) loadState() {
 		if !it.Full && len(it.Slices) == 0 {
 			it.Full = true
 		}
+		if it.SizeBytes < 0 {
+			it.SizeBytes = 0
+		}
 		d.adopted[ih] = it
 		d.usedBytes += it.SizeBytes
 		if d.p2pEngine != nil {
+			// Guard against corrupted/incomplete partial slice state missing slice_files:
+			// never pass nil allowedPaths for a partial record, which would call DownloadAll() and exceed budget.
+			if !it.Full && len(it.SliceFiles) == 0 {
+				log.Printf("[openface-seeder] skipping P2P restore for partial slice record %s missing slice_files (protects storage budget)", it.RepoID)
+				continue
+			}
 			tPath := filepath.Join(d.cfg.DataDir, "torrents", ih+".torrent")
 			tBytes, _ := os.ReadFile(tPath)
 			if len(tBytes) > 0 {

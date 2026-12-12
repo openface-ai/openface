@@ -7,7 +7,7 @@ set -euo pipefail
 OPENFACE_BIN="${OPENFACE_BIN:-./bin/openface}"
 API_URL="${OPENFACE_API:-http://127.0.0.1:8080}"
 WEBSEED_GW="${OPENFACE_WEBSEED_GW:-https://openface.co}"
-KEY_FILE="${OPENFACE_SIGN_KEY:-./founder-witness.key}"
+KEY_FILE="${OPENFACE_SIGN_KEY:-$HOME/.config/openface/founder-witness.key}"
 WITNESS_ID="${OPENFACE_WITNESS_ID:-openface-founder-1}"
 OUT_DIR="${OPENFACE_INDEX_OUT:-./indexed-wave1}"
 MODE="${1:-starter}" # "starter" (fast <10GB test wave) or "full" (full Wave 1 2026 frontier)

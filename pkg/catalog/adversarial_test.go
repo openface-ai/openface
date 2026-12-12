@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/openface-ai/openface/pkg/manifest"
@@ -311,5 +312,171 @@ func TestTier0PreservationMultiWitnessAndNonDestructiveSeed(t *testing.T) {
 	fwResults := store.Search(QueryFilters{Query: "fineweb-2", Tier: -1})
 	if len(fwResults) != 1 || fwResults[0].Manifest.Subset != "isl_Latn" {
 		t.Fatalf("expected exactly 1 fineweb-2 entry (isl_Latn) with no duplicate parent placeholder, got %d entries", len(fwResults))
+	}
+}
+
+func TestSprint1MirrorVerificationTakedownsAndPersistentSybilSalt(t *testing.T) {
+	trustedPub, trustedPriv, _ := manifest.GenerateKeypair()
+	_, roguePriv, _ := manifest.GenerateKeypair()
+	trustedSet := map[string]bool{strings.ToLower(fmt.Sprintf("%x", trustedPub)): true}
+
+	// 1. Mirror snapshot import MUST reject unsigned/rogue verified entries and reconcile upstream removals.
+	upstream, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	packGood, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{RelPath: "model.safetensors", Size: 16, Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("A"), 16))), nil }},
+	}, torrentpack.PackOptions{Name: "Qwen--Trusted@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mGood := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "Qwen/Trusted",
+		RepoType:       "model",
+		Revision:       "rev1",
+		Tier:           0,
+		TotalSizeBytes: packGood.TotalBytes,
+		PieceLength:    packGood.PieceLength,
+		InfoHashV1:     packGood.InfoHashV1,
+		InfoHashV2:     packGood.InfoHashV2,
+		MagnetURI:      packGood.MagnetURI,
+	}
+	_ = mGood.Sign("trusted-witness", trustedPriv)
+	if _, err := upstream.UpsertManifest(mGood, packGood.TorrentBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	packRogue, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{RelPath: "model.safetensors", Size: 16, Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("B"), 16))), nil }},
+	}, torrentpack.PackOptions{Name: "Qwen--Rogue@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mRogue := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "Qwen/Rogue",
+		RepoType:       "model",
+		Revision:       "rev1",
+		Tier:           0,
+		TotalSizeBytes: packRogue.TotalBytes,
+		PieceLength:    packRogue.PieceLength,
+		InfoHashV1:     packRogue.InfoHashV1,
+		InfoHashV2:     packRogue.InfoHashV2,
+		MagnetURI:      packRogue.MagnetURI,
+	}
+	_ = mRogue.Sign("rogue-witness", roguePriv)
+	if _, err := upstream.UpsertManifest(mRogue, packRogue.TorrentBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	packKeep, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{RelPath: "model.safetensors", Size: 16, Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("K"), 16))), nil }},
+	}, torrentpack.PackOptions{Name: "Qwen--TrustedKeep@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mKeep := manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "Qwen/TrustedKeep",
+		RepoType:       "model",
+		Revision:       "rev1",
+		Tier:           0,
+		TotalSizeBytes: packKeep.TotalBytes,
+		PieceLength:    packKeep.PieceLength,
+		InfoHashV1:     packKeep.InfoHashV1,
+		InfoHashV2:     packKeep.InfoHashV2,
+		MagnetURI:      packKeep.MagnetURI,
+	}
+	_ = mKeep.Sign("trusted-witness", trustedPriv)
+	if _, err := upstream.UpsertManifest(mKeep, packKeep.TorrentBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	snap1, err := upstream.ExportSnapshotJSONL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirrorStore, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	imported, err := mirrorStore.ImportSnapshotJSONLVerified(snap1, trustedSet, true, true)
+	if err != nil {
+		t.Fatalf("ImportSnapshotJSONLVerified failed: %v", err)
+	}
+	if imported != 2 {
+		t.Fatalf("expected only 2 trusted entries imported (rogue rejected), got %d", imported)
+	}
+	if _, ok := mirrorStore.Get("model", "Qwen/Trusted"); !ok {
+		t.Fatal("expected Qwen/Trusted to be imported")
+	}
+	if _, ok := mirrorStore.Get("model", "Qwen/Rogue"); ok {
+		t.Fatal("SECURITY: rogue-signed entry was imported into verified mirror!")
+	}
+
+	// Simulate upstream takedown of Qwen/Trusted -> mirror MUST reconcile removal while retaining Qwen/TrustedKeep!
+	if deleted, err := upstream.Delete("model", "Qwen/Trusted", ""); err != nil || !deleted {
+		t.Fatalf("upstream delete failed: deleted=%v err=%v", deleted, err)
+	}
+	snap2, err := upstream.ExportSnapshotJSONL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mirrorStore.ImportSnapshotJSONLVerified(snap2, trustedSet, true, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, stillThere := mirrorStore.Get("model", "Qwen/Trusted"); stillThere {
+		t.Fatal("mirror failed to reconcile upstream takedown removal")
+	}
+	if _, kept := mirrorStore.Get("model", "Qwen/TrustedKeep"); !kept {
+		t.Fatal("mirror unexpectedly dropped retained trusted entry")
+	}
+
+	// 2. Persistent anti-Sybil salt + maxPeersPerSubnet cap survive store restarts!
+	saltDir := t.TempDir()
+	s1, err := NewStore(saltDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s1.UpsertManifest(mGood, packGood.TorrentBytes); err != nil {
+		t.Fatal(err)
+	}
+	s1.RecordHeartbeatV3("sybil-1", "eu", "203.0.113.10", []string{packGood.InfoHashV2}, nil, nil)
+	s1.RecordHeartbeatV3("sybil-2", "eu", "203.0.113.11", []string{packGood.InfoHashV2}, nil, nil)
+	if e, _ := s1.Get("model", "Qwen/Trusted"); e.SeederCount != 1 {
+		t.Fatalf("same /24 must collapse to 1 seeder, got %d", e.SeederCount)
+	}
+	// Reload store from disk and send another peer from the exact same /24 subnet -> MUST still collapse to 1!
+	s2, err := NewStore(saltDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2.RecordHeartbeatV3("sybil-3", "eu", "203.0.113.12", []string{packGood.InfoHashV2}, nil, nil)
+	if e, _ := s2.Get("model", "Qwen/Trusted"); e.SeederCount != 1 {
+		t.Fatalf("post-restart same /24 Sybil inflated seeder count to %d (expected 1)", e.SeederCount)
+	}
+
+	// 3. Torrent blob with private/metadata WebSeed URL MUST be rejected on UpsertManifest!
+	badPack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{RelPath: "model.safetensors", Size: 8, Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader([]byte("12345678"))), nil }},
+	}, torrentpack.PackOptions{
+		Name:     "Qwen--SSRF@rev1",
+		WebSeeds: []string{"http://169.254.169.254/latest/meta-data/"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "Qwen/SSRF",
+		RepoType:       "model",
+		Revision:       "rev1",
+		TotalSizeBytes: badPack.TotalBytes,
+		InfoHashV1:     badPack.InfoHashV1,
+		InfoHashV2:     badPack.InfoHashV2,
+	}, badPack.TorrentBytes); err == nil {
+		t.Fatal("expected UpsertManifest to reject .torrent with cloud metadata WebSeed URL")
 	}
 }

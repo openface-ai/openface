@@ -10,8 +10,8 @@
   --border-strong: rgba(255, 255, 255, 0.16);
   --text: #f4f4f5;
   --text-secondary: #a1a1aa;
-  --text-tertiary: #71717a;
-  --text-muted: #71717a;
+  --text-tertiary: #94949f;
+  --text-muted: #94949f;
   --topbar-bg: rgba(9, 9, 11, 0.86);
   --code-bg: #0c0c0f;
   --safe: #22c55e;
@@ -27,8 +27,8 @@
   --accent-bg: rgba(56, 189, 248, 0.12);
   --backdrop-bg: rgba(0, 0, 0, 0.6);
   --shadow-sm: none;
-  --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
 }
 
 html[data-theme="light"] {
@@ -43,8 +43,8 @@ html[data-theme="light"] {
   --border-strong: rgba(15, 23, 42, 0.18);
   --text: #111318;
   --text-secondary: #4b5563;
-  --text-tertiary: #6b7280;
-  --text-muted: #6b7280;
+  --text-tertiary: #59606d;
+  --text-muted: #59606d;
   --topbar-bg: rgba(255, 255, 255, 0.88);
   --code-bg: #f3f5f8;
   --safe: #16a34a;
@@ -56,8 +56,8 @@ html[data-theme="light"] {
   --danger: #dc2626;
   --danger-text: #b91c1c;
   --danger-bg: rgba(220, 38, 38, 0.09);
-  --accent: #0284c7;
-  --accent-bg: rgba(2, 132, 199, 0.1);
+  --accent: #0369a1;
+  --accent-bg: rgba(3, 105, 161, 0.1);
   --backdrop-bg: rgba(15, 23, 42, 0.42);
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
 }
@@ -80,6 +80,7 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 a { color: inherit; text-decoration: none; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 code, pre, .mono, .mono-sm { font-family: var(--mono); }
 .mono-sm { font-size: 0.78rem; }
 .muted { color: var(--text-secondary); }
@@ -464,12 +465,16 @@ html[data-theme="light"] .icon-btn .icon-moon { display: block; }
   min-width: 0;
   max-width: 100%;
 }
-.repo-id > span:last-child {
+.repo-id > span:last-child,
+.repo-name-link {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+  color: inherit;
+  text-decoration: none;
 }
+.repo-name-link:hover { text-decoration: underline; }
 .repo-org-btn {
   background: none;
   border: none;
@@ -1072,6 +1077,8 @@ html[data-theme="light"] .icon-btn .icon-moon { display: block; }
   transform: translate(-50%, -50%);
   z-index: 80;
   width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   border-radius: 14px;

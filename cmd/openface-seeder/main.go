@@ -21,7 +21,7 @@ import (
 	"github.com/openface-ai/openface/pkg/updater"
 )
 
-const version = "0.3.3"
+const version = "0.3.4"
 
 func main() {
 	api := flag.String("api", envOr("OPENFACE_API", "https://openface.co"), "OpenFace catalog API URL")
@@ -86,9 +86,10 @@ func main() {
 
 	var trustedSet map[string]bool
 	if strings.TrimSpace(*trustedWitnessesCSV) != "" {
-		trustedSet = manifest.ParseTrustedWitnessKeys(*trustedWitnessesCSV)
-		if len(trustedSet) == 0 {
-			log.Fatalf("invalid --trusted-witnesses: no valid 64-char hex Ed25519 public keys provided")
+		var wErr error
+		trustedSet, wErr = manifest.ParseTrustedWitnessKeysStrict(*trustedWitnessesCSV)
+		if wErr != nil {
+			log.Fatalf("invalid --trusted-witnesses: %v", wErr)
 		}
 	}
 

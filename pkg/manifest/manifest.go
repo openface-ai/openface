@@ -228,8 +228,13 @@ func (m *Manifest) Sign(witnessID string, priv ed25519.PrivateKey) error {
 	return nil
 }
 
-// VerifyAttestation checks whether a single Ed25519 witness attestation matches the manifest payload.
-func (m *Manifest) VerifyAttestation(att Attestation) bool {
+// MaxAttestations caps the number of Ed25519 witness attestations processed per manifest
+// to defend against pre-auth algorithmic verification DoS.
+const MaxAttestations = 32
+
+// VerifyAttestationWithDigest verifies a single Ed25519 witness attestation against a
+// precomputed CanonicalDigest, avoiding redundant full-manifest JSON marshaling in loops.
+func VerifyAttestationWithDigest(att Attestation, digest [32]byte) bool {
 	pub, err := hex.DecodeString(att.PublicKeyHex)
 	if err != nil || len(pub) != ed25519.PublicKeySize {
 		return false
@@ -238,19 +243,36 @@ func (m *Manifest) VerifyAttestation(att Attestation) bool {
 	if err != nil || len(sig) != ed25519.SignatureSize {
 		return false
 	}
+	return ed25519.Verify(ed25519.PublicKey(pub), digest[:], sig)
+}
+
+// VerifyAttestation checks whether a single Ed25519 witness attestation matches the manifest payload.
+func (m *Manifest) VerifyAttestation(att Attestation) bool {
 	digest, err := m.CanonicalDigest()
 	if err != nil {
 		return false
 	}
-	return ed25519.Verify(ed25519.PublicKey(pub), digest[:], sig)
+	return VerifyAttestationWithDigest(att, digest)
 }
 
 // VerifiedWitnessCount counts unique public keys with valid cryptographic signatures on this manifest.
 func (m *Manifest) VerifiedWitnessCount() int {
+	if len(m.Attestations) == 0 {
+		return 0
+	}
+	digest, err := m.CanonicalDigest()
+	if err != nil {
+		return 0
+	}
 	seen := make(map[string]bool)
-	for _, att := range m.Attestations {
-		if !seen[att.PublicKeyHex] && m.VerifyAttestation(att) {
-			seen[att.PublicKeyHex] = true
+	limit := len(m.Attestations)
+	if limit > MaxAttestations {
+		limit = MaxAttestations
+	}
+	for _, att := range m.Attestations[:limit] {
+		pk := strings.ToLower(strings.TrimSpace(att.PublicKeyHex))
+		if !seen[pk] && VerifyAttestationWithDigest(att, digest) {
+			seen[pk] = true
 		}
 	}
 	return len(seen)

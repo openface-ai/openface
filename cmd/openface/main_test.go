@@ -189,7 +189,7 @@ func TestEvaluateCachedSnapshotPartialAndAutoSubmitEndToEnd(t *testing.T) {
 	snap := hfclient.CachedSnapshot{RepoType: "model", RepoID: "org/demo", Revision: "abc123def456", SnapshotPath: snapDir}
 
 	// Phase 1: Repo not yet indexed -> detected as unindexed and auto-submits exact revision!
-	_, unindexed, corrupted, err := evaluateCachedSnapshot(context.Background(), client, apiBase, snap, localPack)
+	_, unindexed, corrupted, err := evaluateCachedSnapshot(context.Background(), client, apiBase, snap, localPack, "", false)
 	if err != nil || !unindexed || corrupted != "" {
 		t.Fatalf("expected unindexed=true corrupted=\"\" err=nil, got unindexed=%v corrupted=%q err=%v", unindexed, corrupted, err)
 	}
@@ -200,7 +200,7 @@ func TestEvaluateCachedSnapshotPartialAndAutoSubmitEndToEnd(t *testing.T) {
 
 	// Phase 2: Witness finishes indexing -> partial local cache seamlessly matches canonical .torrent!
 	indexed = true
-	cand, unindexed, corrupted, err := evaluateCachedSnapshot(context.Background(), client, apiBase, snap, localPack)
+	cand, unindexed, corrupted, err := evaluateCachedSnapshot(context.Background(), client, apiBase, snap, localPack, "", false)
 	if err != nil || unindexed || corrupted != "" {
 		t.Fatalf("post-index match failed: unindexed=%v corrupted=%q err=%v", unindexed, corrupted, err)
 	}
@@ -215,4 +215,56 @@ func (h handlerRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) 
 	rec := httptest.NewRecorder()
 	h(rec, r)
 	return rec.Result(), nil
+}
+
+func TestSprint1CLISafeJoinSymlinkAndHFVerify(t *testing.T) {
+	base := t.TempDir()
+	// 1. safeJoinUnder MUST reject raw traversal segments BEFORE cleaning!
+	for _, bad := range []string{"../escape", "a/../../escape", "/etc/passwd", "a\\b", "./file"} {
+		if _, err := safeJoinUnder(base, bad); err == nil {
+			t.Fatalf("expected safeJoinUnder to reject %q", bad)
+		}
+	}
+	if got, err := safeJoinUnder(base, "weights/shard.safetensors"); err != nil || !strings.HasSuffix(got, filepath.Join("weights", "shard.safetensors")) {
+		t.Fatalf("expected clean nested path to pass, got %q err=%v", got, err)
+	}
+
+	// 2. stageZeroCopySymlinkTree MUST reject symlinks escaping the HF cache root!
+	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
+	_ = os.WriteFile(outsideFile, []byte("top-secret"), 0o600)
+	snapDir := filepath.Join(t.TempDir(), "models--org--demo", "snapshots", "rev1")
+	_ = os.MkdirAll(snapDir, 0o755)
+	if err := os.Symlink(outsideFile, filepath.Join(snapDir, "leak.bin")); err == nil {
+		err = stageZeroCopySymlinkTree(snapDir, filepath.Join(t.TempDir(), "staged"), []torrentpack.PackedFile{
+			{Path: "leak.bin", SizeBytes: 10},
+		})
+		if err == nil {
+			t.Fatal("SECURITY: stageZeroCopySymlinkTree allowed external symlink outside HF cache root!")
+		}
+	}
+
+	// 3. verifyManifestAgainstHF MUST catch 0-byte size spoofing and missing LFS SHA-256!
+	treePayload := `[{"type":"file","path":"model.safetensors","size":1024,"lfs":{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":1024}}]`
+	hfMock := hfclient.NewClient("")
+	hfMock.BaseURL = "https://huggingface.test"
+	hfMock.HTTPClient = &http.Client{
+		Transport: handlerRoundTripper(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(treePayload))
+		}),
+	}
+	// Forged manifest claiming SizeBytes=0 or empty SHA256 MUST fail!
+	if err := verifyManifestAgainstHF(context.Background(), hfMock, "model", "org/demo", manifest.Manifest{
+		Revision: "rev1",
+		Files:    []manifest.FileEntry{{Path: "model.safetensors", SizeBytes: 0, SHA256: ""}},
+	}); err == nil {
+		t.Fatal("verifyManifestAgainstHF must reject 0-byte size / empty SHA-256 bypass")
+	}
+	// Matching manifest MUST pass!
+	if err := verifyManifestAgainstHF(context.Background(), hfMock, "model", "org/demo", manifest.Manifest{
+		Revision: "rev1",
+		Files:    []manifest.FileEntry{{Path: "model.safetensors", SizeBytes: 1024, SHA256: strings.Repeat("a", 64)}},
+	}); err != nil {
+		t.Fatalf("expected valid HF cross-check to pass, got %v", err)
+	}
 }

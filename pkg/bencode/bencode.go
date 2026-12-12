@@ -96,13 +96,16 @@ const (
 	maxBencodeString = 32 * 1024 * 1024 // 32 MiB cap against OOM attacks
 )
 
-// Unmarshal parses a single Bencode value from data.
+// Unmarshal parses a single Bencode value from data, rejecting trailing bytes.
 // Byte strings are decoded as []byte, integers as int64, lists as []any, dicts as map[string]any.
 func Unmarshal(data []byte) (any, error) {
 	r := bufio.NewReader(bytes.NewReader(data))
 	val, err := decodeValue(r, 0, len(data))
 	if err != nil {
 		return nil, err
+	}
+	if _, err := r.ReadByte(); err != io.EOF {
+		return nil, errors.New("bencode: trailing bytes after root value")
 	}
 	return val, nil
 }
@@ -147,6 +150,8 @@ func decodeValue(r *bufio.Reader, depth int, maxBytes int) (any, error) {
 
 	case b == 'd':
 		dict := make(map[string]any)
+		var prevKey string
+		hasPrev := false
 		for {
 			peek, err := r.Peek(1)
 			if err != nil {
@@ -164,11 +169,17 @@ func decodeValue(r *bufio.Reader, depth int, maxBytes int) (any, error) {
 			if !ok {
 				return nil, errors.New("bencode: dictionary key must be byte string")
 			}
+			ks := string(keyBytes)
+			if hasPrev && ks <= prevKey {
+				return nil, fmt.Errorf("bencode: non-canonical or duplicate dictionary key %q", ks)
+			}
+			prevKey = ks
+			hasPrev = true
 			val, err := decodeValue(r, depth+1, maxBytes)
 			if err != nil {
 				return nil, err
 			}
-			dict[string(keyBytes)] = val
+			dict[ks] = val
 		}
 
 	case b >= '0' && b <= '9':
@@ -195,33 +206,58 @@ func decodeValue(r *bufio.Reader, depth int, maxBytes int) (any, error) {
 }
 
 // ExtractInfoRaw returns the exact raw bencoded bytes of the top-level "info" dictionary
-// inside a .torrent byte slice, preserving exact wire bytes for infohash verification.
+// inside a .torrent byte slice, preserving exact wire bytes for infohash verification while
+// enforcing BEP-3 strictly ascending unique root keys and rejecting trailing garbage bytes.
 func ExtractInfoRaw(torrentData []byte) ([]byte, error) {
 	if len(torrentData) == 0 || torrentData[0] != 'd' {
 		return nil, errors.New("bencode: torrent root must be a dictionary")
 	}
 	pos := 1
+	var prevKey string
+	hasPrev := false
+	infoStart, infoEnd := -1, -1
+	closed := false
 	for pos < len(torrentData) {
 		if torrentData[pos] == 'e' {
+			pos++
+			closed = true
 			break
 		}
 		key, nextPos, err := readByteStringSpan(torrentData, pos)
 		if err != nil {
 			return nil, err
 		}
+		ks := string(key)
+		if hasPrev && ks <= prevKey {
+			return nil, fmt.Errorf("bencode: non-canonical or duplicate root key %q", ks)
+		}
+		prevKey = ks
+		hasPrev = true
 		valStart := nextPos
 		valEnd, err := skipValueSpan(torrentData, valStart, 0)
 		if err != nil {
 			return nil, err
 		}
-		if string(key) == "info" {
-			out := make([]byte, valEnd-valStart)
-			copy(out, torrentData[valStart:valEnd])
-			return out, nil
+		if ks == "info" {
+			if valStart >= len(torrentData) || torrentData[valStart] != 'd' {
+				return nil, errors.New("bencode: top-level info value must be a dictionary")
+			}
+			infoStart, infoEnd = valStart, valEnd
 		}
 		pos = valEnd
 	}
-	return nil, errors.New("bencode: top-level info dictionary not found")
+	if !closed {
+		return nil, errors.New("bencode: unterminated root dictionary")
+	}
+	if pos != len(torrentData) {
+		return nil, errors.New("bencode: unexpected trailing bytes after root dictionary")
+	}
+	if infoStart < 0 {
+		return nil, errors.New("bencode: top-level info dictionary not found")
+	}
+	out := make([]byte, infoEnd-infoStart)
+	copy(out, torrentData[infoStart:infoEnd])
+	return out, nil
 }
 
 func readByteStringSpan(data []byte, pos int) ([]byte, int, error) {

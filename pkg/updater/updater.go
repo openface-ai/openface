@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -56,6 +57,32 @@ type cachedCheck struct {
 	CheckedAt     time.Time `json:"checked_at"`
 }
 
+func safeGitHubRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("updater: stopped after 10 redirects")
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("updater: blocked non-HTTPS redirect to %s", req.URL.Scheme)
+	}
+	host := strings.ToLower(req.URL.Hostname())
+	allowed := host == "github.com" || host == "api.github.com" ||
+		strings.HasSuffix(host, ".github.com") || strings.HasSuffix(host, ".githubusercontent.com")
+	if !allowed {
+		return fmt.Errorf("updater: blocked redirect to untrusted host %q", host)
+	}
+	return nil
+}
+
+func defaultHTTPClient(timeout time.Duration, rawURL string) *http.Client {
+	c := &http.Client{Timeout: timeout}
+	if u, err := url.Parse(rawURL); err == nil {
+		host := strings.ToLower(u.Hostname())
+		if host == "github.com" || host == "api.github.com" {
+			c.CheckRedirect = safeGitHubRedirect
+		}
+	}
+	return c
+}
 // Disabled reports whether update checks are opted out via OPENFACE_NO_UPDATE_CHECK.
 func Disabled() bool {
 	v := strings.TrimSpace(strings.ToLower(os.Getenv("OPENFACE_NO_UPDATE_CHECK")))
@@ -144,7 +171,7 @@ func CheckLatest(ctx context.Context, opts Options) (CheckResult, error) {
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 4 * time.Second}
+		client = defaultHTTPClient(4*time.Second, apiURL)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
@@ -232,10 +259,10 @@ func FetchChecksums(ctx context.Context, tag string, opts Options) (map[string]s
 	base = strings.TrimRight(base, "/")
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = defaultHTTPClient(30*time.Second, base)
 	}
-	url := fmt.Sprintf("%s/%s/SHA256SUMS.txt", base, tag)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	u := fmt.Sprintf("%s/%s/SHA256SUMS.txt", base, tag)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -282,10 +309,10 @@ func InstallVerifiedBinary(ctx context.Context, tag, binName, destPath string, s
 	base = strings.TrimRight(base, "/")
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Minute}
+		client = defaultHTTPClient(5*time.Minute, base)
 	}
-	url := fmt.Sprintf("%s/%s/%s", base, tag, asset)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	u := fmt.Sprintf("%s/%s/%s", base, tag, asset)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return "", err
 	}
@@ -303,18 +330,24 @@ func InstallVerifiedBinary(ctx context.Context, tag, binName, destPath string, s
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	tmpPath := fmt.Sprintf("%s.update.%d.tmp", destPath, os.Getpid())
-	defer func() { _ = os.Remove(tmpPath) }()
-
-	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	// Create an unpredictable 0o600 temp file (O_EXCL) so an unverified binary is never executable
+	// and predictable-name symlink attacks in shared directories are prevented.
+	out, err := os.CreateTemp(dir, ".openface-update-*.tmp")
 	if err != nil {
 		return "", err
 	}
+	tmpPath := out.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+
 	h := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, maxBinaryBytes))
+	written, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, maxBinaryBytes+1))
+	syncErr := out.Sync()
 	closeErr := out.Close()
 	if copyErr != nil {
 		return "", copyErr
+	}
+	if syncErr != nil {
+		return "", syncErr
 	}
 	if closeErr != nil {
 		return "", closeErr
@@ -322,11 +355,15 @@ func InstallVerifiedBinary(ctx context.Context, tag, binName, destPath string, s
 	if written == 0 {
 		return "", fmt.Errorf("downloaded empty binary for %s", asset)
 	}
+	if written > maxBinaryBytes {
+		return "", fmt.Errorf("downloaded binary for %s exceeds maximum safety limit (%d bytes)", asset, maxBinaryBytes)
+	}
 	gotSHA := hex.EncodeToString(h.Sum(nil))
 	if !strings.EqualFold(gotSHA, wantSHA) {
 		return "", fmt.Errorf("SHA-256 mismatch for %s (got=%s want=%s)", asset, gotSHA, wantSHA)
 	}
 
+	// Only mark executable AFTER exact SHA-256 verification passes.
 	if err := os.Chmod(tmpPath, 0o755); err != nil {
 		return "", err
 	}

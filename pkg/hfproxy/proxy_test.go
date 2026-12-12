@@ -210,3 +210,75 @@ func TestOfflineTreeHeadAndP2PFailover(t *testing.T) {
 		t.Fatalf("failover body mismatch: got %q", recGet.Body.String())
 	}
 }
+
+func TestSprint1ProxySymlinkTraversalAndCacheInvalidation(t *testing.T) {
+	// 1. NewServer MUST refuse a symlink cache directory.
+	realDir := t.TempDir()
+	linkDir := filepath.Join(t.TempDir(), "symlink-cache")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skip("symlinks unsupported")
+	}
+	if _, err := NewServer("", linkDir, nil); err == nil {
+		t.Fatal("NewServer must refuse symlink cacheDir")
+	}
+
+	// 2. localFilePath MUST reject raw traversal segments BEFORE cleaning (not silently clamp them).
+	srv, err := NewServer("", t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, badPath := range []string{"../etc/passwd", "a/../../etc/passwd", "/abs/path", "a\\b", "dir/./file"} {
+		if _, err := srv.localFilePath("model", "org/demo", "main", badPath); err == nil {
+			t.Fatalf("expected localFilePath to reject %q", badPath)
+		}
+	}
+
+	// 3. Stale/tampered cached file MUST be invalidated and re-fetched when SHA-256 mismatches!
+	goodPayload := []byte(`{"version":"v2"}`)
+	sum := sha256.Sum256(goodPayload)
+	goodSHA := hex.EncodeToString(sum[:])
+
+	store, _ := catalog.NewStore(t.TempDir())
+	_, _ = store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "org/cache-test",
+		RepoType:       "model",
+		Revision:       "main",
+		InfoHashV2:     "3333333333333333333333333333333333333333333333333333333333333333",
+		WebSeeds:       []string{"https://webseed.example/"},
+		TotalSizeBytes: int64(len(goodPayload)),
+		Files:          []manifest.FileEntry{{Path: "config.json", SizeBytes: int64(len(goodPayload)), SHA256: goodSHA}},
+	}, nil)
+	srv.LocalStore = store
+	srv.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.WriteHeader(http.StatusOK)
+			_, _ = rec.Write(goodPayload)
+			return rec.Result(), nil
+		}),
+	}
+
+	// Plant a poisoned file of identical byte length in cache!
+	cacheFile, err := srv.localFilePath("model", "org/cache-test", "main", "config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.MkdirAll(filepath.Dir(cacheFile), 0o700)
+	_ = os.WriteFile(cacheFile, []byte(`{"version":"XX"}`), 0o600)
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/org/cache-test/resolve/main/config.json", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != string(goodPayload) || rec.Header().Get("X-OpenFace-Cache") != "MISS-VERIFIED" {
+		t.Fatalf("expected poisoned cache to be invalidated and re-fetched, got status=%d header=%s body=%q",
+			rec.Code, rec.Header().Get("X-OpenFace-Cache"), rec.Body.String())
+	}
+
+	// 4. isHFTargetHost MUST reject cleartext http://huggingface.co!
+	if isHFTargetHost("http://huggingface.co/api/models/x") {
+		t.Fatal("isHFTargetHost must require https://")
+	}
+	if !isHFTargetHost("https://huggingface.co/api/models/x") {
+		t.Fatal("isHFTargetHost should accept https://huggingface.co")
+	}
+}

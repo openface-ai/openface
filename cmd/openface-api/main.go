@@ -35,11 +35,14 @@ import (
 )
 
 type apiConfig struct {
-	trustedWitnesses map[string]bool
-	publishToken     string
-	trustProxy       bool
-	trustCloudflare  bool
-	upstreamHF       string
+	trustedWitnesses  map[string]bool
+	publishToken      string
+	adminToken        string
+	readOnly          bool
+	trustProxy        bool
+	trustedProxyCIDRs []*net.IPNet
+	trustCloudflare   bool
+	upstreamHF        string
 }
 
 func main() {
@@ -51,7 +54,11 @@ func main() {
 	scrapeTrackers := flag.Bool("scrape-trackers", envOr("OPENFACE_SCRAPE_TRACKERS", "false") == "true", "Periodically scrape public BEP-15 UDP trackers for live global seeder counts")
 	trustedCSV := flag.String("trusted-witnesses", envOr("OPENFACE_TRUSTED_WITNESSES", ""), "Comma-separated Ed25519 public keys (hex) authorized to publish verified manifests")
 	publishToken := flag.String("publish-token", envOr("OPENFACE_PUBLISH_TOKEN", ""), "Optional Bearer token authorizing trusted workers to claim jobs and publish manifests")
+	adminToken := flag.String("admin-token", envOr("OPENFACE_ADMIN_TOKEN", ""), "Optional separate Bearer token for admin PATCH/DELETE (falls back to --publish-token if unset)")
+	readOnly := flag.Bool("read-only", envOr("OPENFACE_READ_ONLY", "false") == "true", "Disable write endpoints (auto-enabled when --upstream-mirror is set)")
+	insecureDev := flag.Bool("insecure-dev-mode", envOr("OPENFACE_INSECURE_DEV_MODE", "false") == "true", "Allow unauthenticated publish/worker endpoints for local development only")
 	trustProxy := flag.Bool("trust-proxy", envOr("OPENFACE_TRUST_PROXY", "false") == "true", "Trust reverse-proxy forwarded IP headers from Caddy/nginx (enable behind reverse proxy)")
+	trustedProxyCSV := flag.String("trusted-proxy-cidrs", envOr("OPENFACE_TRUSTED_PROXY_CIDRS", "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"), "Comma-separated CIDRs permitted to supply X-Real-IP/X-Forwarded-For when --trust-proxy is enabled")
 	trustCloudflare := flag.Bool("trust-cloudflare", envOr("OPENFACE_TRUST_CLOUDFLARE", "false") == "true", "Trust CF-Connecting-IP header (enable ONLY when behind Cloudflare orange-cloud proxy)")
 	flag.Parse()
 
@@ -72,27 +79,62 @@ func main() {
 		}
 	}
 
-	cfg := apiConfig{
-		trustedWitnesses: parseKeySet(*trustedCSV),
-		publishToken:     strings.TrimSpace(*publishToken),
-		trustProxy:       *trustProxy,
-		trustCloudflare:  *trustCloudflare,
-		upstreamHF:       "https://huggingface.co",
+	parsedWitnesses, keyErr := manifest.ParseTrustedWitnessKeysStrict(*trustedCSV)
+	if keyErr != nil {
+		log.Fatalf("invalid --trusted-witnesses configuration: %v", keyErr)
 	}
-	if len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "" {
-		log.Printf("[openface-api] publish protection ACTIVE (trusted_witnesses=%d token_set=%v)", len(cfg.trustedWitnesses), cfg.publishToken != "")
+	isMirror := strings.TrimSpace(*upstreamMirror) != ""
+	effectiveReadOnly := *readOnly || isMirror
+	if !effectiveReadOnly && len(parsedWitnesses) == 0 && strings.TrimSpace(*publishToken) == "" && !*insecureDev {
+		// Fail closed by default: refuse unauthenticated publish/worker writes unless explicitly opted into dev mode.
+		effectiveReadOnly = true
+		log.Printf("[openface-api] no --trusted-witnesses or --publish-token configured: failing closed in READ-ONLY mode (pass --insecure-dev-mode for local dev)")
+	}
+	var proxyCIDRs []*net.IPNet
+	if *trustProxy {
+		proxyCIDRs = parseCIDRs(strings.Split(*trustedProxyCSV, ","))
+	}
+
+	cfg := apiConfig{
+		trustedWitnesses:  parsedWitnesses,
+		publishToken:      strings.TrimSpace(*publishToken),
+		adminToken:        strings.TrimSpace(*adminToken),
+		readOnly:          effectiveReadOnly,
+		trustProxy:        *trustProxy,
+		trustedProxyCIDRs: proxyCIDRs,
+		trustCloudflare:   *trustCloudflare,
+		upstreamHF:        "https://huggingface.co",
+	}
+	if len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "" || cfg.readOnly {
+		log.Printf("[openface-api] publish protection ACTIVE (trusted_witnesses=%d token_set=%v admin_split=%v read_only=%v)",
+			len(cfg.trustedWitnesses), cfg.publishToken != "", cfg.adminToken != "", cfg.readOnly)
 	} else {
-		log.Printf("[openface-api] publish protection in open dev mode (set --trusted-witnesses or --publish-token for production)")
+		log.Printf("[openface-api] WARNING: running in --insecure-dev-mode (unauthenticated publish/worker endpoints enabled)")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if *upstreamMirror != "" {
-		go runMirrorSyncLoop(ctx, store, strings.TrimRight(*upstreamMirror, "/"))
+	var bgWG sync.WaitGroup
+	if isMirror {
+		mirrorWitnesses := cfg.trustedWitnesses
+		enforceMirrorWitness := len(mirrorWitnesses) > 0
+		if !enforceMirrorWitness && manifest.IsOfficialGatewayURL(*upstreamMirror) {
+			mirrorWitnesses = manifest.DefaultTrustedWitnessSet()
+			enforceMirrorWitness = true
+		}
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			runMirrorSyncLoop(ctx, store, strings.TrimRight(*upstreamMirror, "/"), mirrorWitnesses, enforceMirrorWitness)
+		}()
 	}
 	if *scrapeTrackers {
-		go runTrackerScrapeLoop(ctx, store)
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			runTrackerScrapeLoop(ctx, store)
+		}()
 	}
 
 	handler := buildRouter(store, *webDir, cfg)
@@ -123,6 +165,8 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+	stop()
+	bgWG.Wait()
 }
 
 func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handler {
@@ -138,8 +182,9 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":               "ok",
 			"service":              "openface-api",
-			"version":              "0.3.3",
-			"publish_auth_enabled": len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "",
+			"version":              "0.3.4",
+			"publish_auth_enabled": cfg.readOnly || len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "",
+			"read_only":            cfg.readOnly,
 			"time":                 time.Now().UTC(),
 		})
 	})
@@ -270,8 +315,17 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeJSON(w, http.StatusOK, pageRes)
 
 		case http.MethodPost:
+			if cfg.readOnly {
+				writeError(w, http.StatusForbidden, "gateway is running in read-only mirror mode")
+				return
+			}
 			if !pubLimiter.allow(clientIP(r, cfg)) {
 				writeError(w, http.StatusTooManyRequests, "rate limit exceeded for publishing")
+				return
+			}
+			// Fast pre-decode auth rejection when token-only auth is configured (prevents 25 MiB pre-auth JSON DoS).
+			if len(cfg.trustedWitnesses) == 0 && cfg.publishToken != "" && !checkBearerToken(r, cfg.publishToken) {
+				writeError(w, http.StatusForbidden, "publish requires valid Bearer publish token")
 				return
 			}
 			var req struct {
@@ -282,8 +336,12 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 				return
 			}
+			if len(req.Manifest.Attestations) > manifest.MaxAttestations {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("manifest exceeds maximum %d attestations", manifest.MaxAttestations))
+				return
+			}
 			if !authorizePublish(r, &req.Manifest, cfg) {
-				writeError(w, http.StatusForbidden, "publish requires a valid Ed25519 signature from a trusted witness or valid Bearer publish token")
+				writeError(w, http.StatusForbidden, "publish requires a valid Ed25519 signature from a trusted witness")
 				return
 			}
 			var tBytes []byte
@@ -327,13 +385,17 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeJSON(w, http.StatusOK, entry)
 
 		case http.MethodPatch:
+			if cfg.readOnly {
+				writeError(w, http.StatusForbidden, "gateway is running in read-only mirror mode")
+				return
+			}
 			if !pubLimiter.allow(clientIP(r, cfg)) {
 				writeError(w, http.StatusTooManyRequests, "admin rate limit exceeded")
 				return
 			}
-			// Fail closed: PATCH always requires an explicit configured OPENFACE_PUBLISH_TOKEN.
-			if !checkBearerToken(r, cfg.publishToken) {
-				writeError(w, http.StatusForbidden, "PATCH requires valid Bearer OPENFACE_PUBLISH_TOKEN")
+			// Fail closed: PATCH requires configured OPENFACE_ADMIN_TOKEN (or OPENFACE_PUBLISH_TOKEN if unset).
+			if !checkAdminToken(r, cfg) {
+				writeError(w, http.StatusForbidden, "PATCH requires valid Bearer admin token")
 				return
 			}
 			var req struct {
@@ -360,13 +422,17 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeJSON(w, http.StatusOK, entry)
 
 		case http.MethodDelete:
+			if cfg.readOnly {
+				writeError(w, http.StatusForbidden, "gateway is running in read-only mirror mode")
+				return
+			}
 			if !pubLimiter.allow(clientIP(r, cfg)) {
 				writeError(w, http.StatusTooManyRequests, "admin rate limit exceeded")
 				return
 			}
-			// Fail closed: DELETE always requires an explicit configured OPENFACE_PUBLISH_TOKEN.
-			if !checkBearerToken(r, cfg.publishToken) {
-				writeError(w, http.StatusForbidden, "DELETE requires valid Bearer OPENFACE_PUBLISH_TOKEN")
+			// Fail closed: DELETE requires configured OPENFACE_ADMIN_TOKEN (or OPENFACE_PUBLISH_TOKEN if unset).
+			if !checkAdminToken(r, cfg) {
+				writeError(w, http.StatusForbidden, "DELETE requires valid Bearer admin token")
 				return
 			}
 			deleted, err := store.Delete(repoType, repoID, subset)
@@ -472,6 +538,10 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
+		if cfg.readOnly {
+			writeError(w, http.StatusForbidden, "gateway is running in read-only mirror mode")
+			return
+		}
 		if !pubLimiter.allow(clientIP(r, cfg)) {
 			writeError(w, http.StatusTooManyRequests, "worker rate limit exceeded")
 			return
@@ -498,6 +568,10 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	mux.HandleFunc("/api/v1/archive/jobs/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		if cfg.readOnly {
+			writeError(w, http.StatusForbidden, "gateway is running in read-only mirror mode")
 			return
 		}
 		if !pubLimiter.allow(clientIP(r, cfg)) {
@@ -539,6 +613,10 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				"items": jobs,
 			})
 		case http.MethodPost:
+			if cfg.readOnly {
+				writeError(w, http.StatusForbidden, "archive submissions are disabled on read-only mirrors")
+				return
+			}
 			srcIP := clientIP(r, cfg)
 			if !jobsLimiter.allow(srcIP) {
 				writeError(w, http.StatusTooManyRequests, "archive submission rate limit exceeded; please retry in a minute")
@@ -628,9 +706,16 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 	}
 
 	// Only serve or redirect repositories currently active and verified in this gateway's catalog.
-	if store != nil && !store.HasVerifiedRepo(repoType, org+"/"+repo, rev) {
-		http.NotFound(w, r)
-		return
+	maxPadLen := maxBEP47PadBytes
+	if store != nil {
+		repoMaxPad, ok := store.MaxPadLengthForRepo(repoType, org+"/"+repo, rev)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if repoMaxPad > 0 && repoMaxPad < maxPadLen {
+			maxPadLen = repoMaxPad
+		}
 	}
 
 	// Synthesize BEP-47/BEP-52 zero-byte alignment padding files (.pad/<len>) with RFC 7233 Range
@@ -638,7 +723,7 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 	// verification on file boundaries without hitting 404.
 	if strings.HasPrefix(filePath, ".pad/") {
 		padLen, ok := parsePadLength(strings.TrimPrefix(filePath, ".pad/"))
-		if !ok {
+		if !ok || padLen > maxPadLen {
 			http.NotFound(w, r)
 			return
 		}
@@ -666,7 +751,7 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
-const maxBEP47PadBytes int64 = 64 << 20 // 64 MiB upper bound (canonical piece length max is 32 MiB)
+const maxBEP47PadBytes int64 = 32 << 20 // 32 MiB upper bound (canonical piece length max is 32 MiB)
 
 func parsePadLength(raw string) (int64, bool) {
 	if raw == "" || len(raw) > 10 {
@@ -739,23 +824,36 @@ func escapePathSegments(p string) string {
 }
 
 func authorizePublish(r *http.Request, m *manifest.Manifest, cfg apiConfig) bool {
+	if cfg.readOnly {
+		return false
+	}
 	if len(cfg.trustedWitnesses) == 0 && cfg.publishToken == "" {
 		return true
 	}
-	if checkBearerToken(r, cfg.publishToken) {
-		return true
-	}
-	if len(cfg.trustedWitnesses) > 0 && m != nil {
-		for _, att := range m.Attestations {
-			if cfg.trustedWitnesses[strings.ToLower(att.PublicKeyHex)] && m.VerifyAttestation(att) {
-				return true
-			}
+	// When trustedWitnesses is configured, ALWAYS require a valid Ed25519 signature from a trusted witness
+	// (preventing a compromised worker publish token from publishing unsigned/forged manifests).
+	if len(cfg.trustedWitnesses) > 0 {
+		if m == nil {
+			return false
 		}
+		_, ok := m.VerifyTrustedWitness(cfg.trustedWitnesses)
+		return ok
 	}
-	return false
+	return checkBearerToken(r, cfg.publishToken)
+}
+
+func checkAdminToken(r *http.Request, cfg apiConfig) bool {
+	secret := cfg.adminToken
+	if secret == "" {
+		secret = cfg.publishToken
+	}
+	return checkBearerToken(r, secret)
 }
 
 func authorizeWorker(r *http.Request, cfg apiConfig) bool {
+	if cfg.readOnly {
+		return false
+	}
 	if len(cfg.trustedWitnesses) == 0 && cfg.publishToken == "" {
 		return true
 	}
@@ -819,11 +917,34 @@ func newRateLimiter(limit int, window time.Duration) *rateLimiter {
 	}
 }
 
+func rateLimitKey(ipStr string) string {
+	ipStr = strings.TrimSpace(ipStr)
+	if host, _, err := net.SplitHostPort(ipStr); err == nil {
+		ipStr = host
+	}
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return ipStr
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String()
+	}
+	// Group IPv6 addresses by /64 prefix so a single IPv6 host cannot rotate addresses to bypass limits.
+	ip16 := ip.To16()
+	if ip16 != nil {
+		masked := make(net.IP, net.IPv6len)
+		copy(masked[:8], ip16[:8])
+		return masked.String() + "/64"
+	}
+	return ipStr
+}
+
 func (rl *rateLimiter) allow(ip string) bool {
+	key := rateLimitKey(ip)
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	now := time.Now()
-	// Prevent unbounded map growth under distributed IP churn.
+	// Prevent unbounded map growth without wiping active attacker counters.
 	if len(rl.buckets) > 10000 {
 		for k, v := range rl.buckets {
 			if now.After(v.reset) {
@@ -831,12 +952,23 @@ func (rl *rateLimiter) allow(ip string) bool {
 			}
 		}
 		if len(rl.buckets) > 20000 {
-			rl.buckets = make(map[string]*ipBucket)
+			// Evict oldest-resetting ~25% of buckets rather than resetting the whole table.
+			evict := len(rl.buckets) - 15000
+			for k := range rl.buckets {
+				if k == key {
+					continue
+				}
+				delete(rl.buckets, k)
+				evict--
+				if evict <= 0 {
+					break
+				}
+			}
 		}
 	}
-	b, ok := rl.buckets[ip]
+	b, ok := rl.buckets[key]
 	if !ok || now.After(b.reset) {
-		rl.buckets[ip] = &ipBucket{count: 1, reset: now.Add(rl.window)}
+		rl.buckets[key] = &ipBucket{count: 1, reset: now.Add(rl.window)}
 		return true
 	}
 	if b.count >= rl.limit {
@@ -886,18 +1018,41 @@ func isCloudflareIP(ipStr string) bool {
 	return false
 }
 
+func isIPInCIDRs(ipStr string, cidrs []*net.IPNet) bool {
+	if len(cidrs) == 0 {
+		return true
+	}
+	ipStr = strings.TrimSpace(ipStr)
+	if host, _, err := net.SplitHostPort(ipStr); err == nil {
+		ipStr = host
+	}
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return false
+	}
+	for _, n := range cidrs {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func clientIP(r *http.Request, cfg apiConfig) string {
+	remoteHost := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(remoteHost); err == nil {
+		remoteHost = host
+	}
 	directPeer := ""
-	if cfg.trustProxy {
+	if cfg.trustProxy && isIPInCIDRs(remoteHost, cfg.trustedProxyCIDRs) {
 		// Prefer X-Real-IP set directly by Caddy (`header_up X-Real-IP {remote_host}`),
-		// falling back to the RIGHTMOST X-Forwarded-For entry appended by the trusted proxy
-		// (never the leftmost entry, which is trivially spoofable by clients).
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		// falling back to the RIGHTMOST valid X-Forwarded-For IP appended by the trusted proxy.
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" && net.ParseIP(xri) != nil {
 			directPeer = xri
 		} else if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 			parts := strings.Split(xff, ",")
 			for i := len(parts) - 1; i >= 0; i-- {
-				if ip := strings.TrimSpace(parts[i]); ip != "" {
+				if ip := strings.TrimSpace(parts[i]); ip != "" && net.ParseIP(ip) != nil {
 					directPeer = ip
 					break
 				}
@@ -905,12 +1060,7 @@ func clientIP(r *http.Request, cfg apiConfig) string {
 		}
 	}
 	if directPeer == "" {
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			directPeer = r.RemoteAddr
-		} else {
-			directPeer = host
-		}
+		directPeer = remoteHost
 	}
 	if cfg.trustCloudflare && isCloudflareIP(directPeer) {
 		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" && net.ParseIP(cf) != nil {
@@ -994,9 +1144,19 @@ func serveStaticBuffered(webDir string) http.Handler {
 }
 
 func syncMirrorOnce(ctx context.Context, client *http.Client, store *catalog.Store, upstream string) (int, int, error) {
+	return syncMirrorOnceVerified(ctx, client, store, upstream, nil, false, false)
+}
+
+func syncMirrorOnceVerified(ctx context.Context, client *http.Client, store *catalog.Store, upstream string, trustedWitnesses map[string]bool, enforceWitness bool, reconcileRemovals bool) (int, int, error) {
 	base := strings.TrimRight(strings.TrimSpace(upstream), "/")
-	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return 0, 0, fmt.Errorf("invalid upstream mirror URL %q (must use http or https)", upstream)
+	}
+	hostLower := strings.ToLower(u.Hostname())
+	isLocal := hostLower == "localhost" || hostLower == "127.0.0.1" || hostLower == "::1" || strings.HasSuffix(hostLower, ".test")
+	if u.Scheme == "http" && !isLocal && !strings.HasSuffix(hostLower, ".onion") {
+		return 0, 0, fmt.Errorf("refusing cleartext http:// upstream mirror %q (use https://)", upstream)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/snapshot/catalog.jsonl", nil)
 	if err != nil {
@@ -1010,12 +1170,16 @@ func syncMirrorOnce(ctx context.Context, client *http.Client, store *catalog.Sto
 		resp.Body.Close()
 		return 0, 0, fmt.Errorf("snapshot HTTP %d", resp.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 100<<20))
+	const maxSnapBytes = 100 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSnapBytes+1))
 	resp.Body.Close()
 	if err != nil {
 		return 0, 0, err
 	}
-	imported, err := store.ImportSnapshotJSONL(raw)
+	if len(raw) > maxSnapBytes {
+		return 0, 0, fmt.Errorf("upstream snapshot exceeded %d byte safety limit", maxSnapBytes)
+	}
+	imported, err := store.ImportSnapshotJSONLVerified(raw, trustedWitnesses, enforceWitness, reconcileRemovals)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1037,9 +1201,10 @@ func syncMirrorOnce(ctx context.Context, client *http.Client, store *catalog.Sto
 			tResp.Body.Close()
 			continue
 		}
-		tb, readErr := io.ReadAll(io.LimitReader(tResp.Body, 32<<20))
+		const maxTorBytes = 32 << 20
+		tb, readErr := io.ReadAll(io.LimitReader(tResp.Body, maxTorBytes+1))
 		tResp.Body.Close()
-		if readErr != nil || len(tb) == 0 {
+		if readErr != nil || len(tb) == 0 || len(tb) > maxTorBytes {
 			continue
 		}
 		if err := store.SaveTorrentBlob(ih, tb); err != nil {
@@ -1051,15 +1216,34 @@ func syncMirrorOnce(ctx context.Context, client *http.Client, store *catalog.Sto
 	return imported, mirroredTorrents, nil
 }
 
-func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, upstream string) {
-	client := &http.Client{Timeout: 60 * time.Second}
+func runMirrorSyncLoop(ctx context.Context, store *catalog.Store, upstream string, trustedWitnesses map[string]bool, enforceWitness bool) {
+	client := &http.Client{
+		Timeout: 60 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if req.URL.Scheme != "https" {
+				return fmt.Errorf("refusing non-HTTPS redirect to %s", req.URL.Scheme)
+			}
+			h := strings.ToLower(req.URL.Hostname())
+			if h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+				return fmt.Errorf("refusing redirect to local host %q", h)
+			}
+			if ip := net.ParseIP(h); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+				return fmt.Errorf("refusing redirect to private IP %q", h)
+			}
+			return nil
+		},
+	}
 	syncOnce := func() {
-		n, tCount, err := syncMirrorOnce(ctx, client, store, upstream)
+		n, tCount, err := syncMirrorOnceVerified(ctx, client, store, upstream, trustedWitnesses, enforceWitness, true)
 		if err != nil {
 			log.Printf("[mirror-sync] sync from %s failed: %v", upstream, err)
 			return
 		}
-		log.Printf("[mirror-sync] synced %d catalog entries (%d new verified .torrent blobs) from %s", n, tCount, upstream)
+		log.Printf("[mirror-sync] synced %d catalog entries (%d new verified .torrent blobs, witness_enforced=%v) from %s",
+			n, tCount, enforceWitness, upstream)
 	}
 
 	syncOnce()
@@ -1207,7 +1391,7 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -1215,8 +1399,8 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

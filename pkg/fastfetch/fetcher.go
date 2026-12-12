@@ -68,8 +68,21 @@ type probeInfo struct {
 	latency       time.Duration
 }
 
-// SafeCheckRedirect enforces redirect bounds, blocks non-HTTP(S) schemes and cloud metadata/link-local
-// IPs, and strips Authorization headers whenever a redirect leaves huggingface.co.
+// isLocalOrPrivateHost reports whether host is localhost, loopback, private, link-local, or unspecified.
+func isLocalOrPrivateHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+	}
+	return false
+}
+
+// SafeCheckRedirect enforces redirect bounds, blocks non-HTTP(S) schemes, HTTPS->HTTP downgrades,
+// cloud metadata/link-local/private/loopback SSRF targets (when starting from a public origin),
+// and strips Authorization headers whenever a redirect leaves HTTPS huggingface.co.
 func SafeCheckRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("fastfetch: stopped after 10 redirects")
@@ -78,12 +91,19 @@ func SafeCheckRedirect(req *http.Request, via []*http.Request) error {
 	if scheme != "http" && scheme != "https" {
 		return fmt.Errorf("fastfetch: blocked redirect to unsupported scheme %q", req.URL.Scheme)
 	}
-	if ip := net.ParseIP(req.URL.Hostname()); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+	if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && scheme != "https" {
+		return fmt.Errorf("fastfetch: blocked HTTPS-to-HTTP redirect downgrade to %s", req.URL.Host)
+	}
+	host := strings.ToLower(req.URL.Hostname())
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
 		return fmt.Errorf("fastfetch: blocked redirect to link-local/metadata IP %s", ip)
 	}
-	// Never carry HF_TOKEN across redirects to non-HuggingFace hosts.
-	host := strings.ToLower(req.URL.Hostname())
-	if host != "huggingface.co" && !strings.HasSuffix(host, ".huggingface.co") {
+	initialLocal := len(via) > 0 && isLocalOrPrivateHost(via[0].URL.Hostname())
+	if !initialLocal && isLocalOrPrivateHost(host) {
+		return fmt.Errorf("fastfetch: blocked redirect to local/private host %q", host)
+	}
+	// Never carry HF_TOKEN across redirects to non-HuggingFace hosts or cleartext HTTP.
+	if scheme != "https" || (host != "huggingface.co" && !strings.HasSuffix(host, ".huggingface.co")) {
 		req.Header.Del("Authorization")
 	}
 	return nil
@@ -483,10 +503,13 @@ func backoffSleep(ctx context.Context, attempt int) {
 	}
 }
 
-// attachAuthIfHF only attaches a Hugging Face Bearer token to huggingface.co hosts so credentials
-// are never leaked to third-party WebSeeds or presigned object-storage mirrors.
+// attachAuthIfHF only attaches a Hugging Face Bearer token to HTTPS huggingface.co hosts so credentials
+// are never leaked over cleartext HTTP or to third-party WebSeeds / presigned object-storage mirrors.
 func attachAuthIfHF(req *http.Request, token string) {
 	if token == "" || req == nil || req.URL == nil {
+		return
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") {
 		return
 	}
 	host := strings.ToLower(req.URL.Hostname())

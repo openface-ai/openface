@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -119,6 +120,31 @@ func newParallelRangeReader(
 	return r
 }
 
+func isLocalOrPrivateHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+	}
+	return false
+}
+
+func canAttachOrigToken(u *url.URL, origHost string) bool {
+	if u == nil || strings.ToLower(u.Host) != origHost {
+		return false
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return true
+	}
+	// Never transmit tokens over cleartext HTTP to non-loopback hosts.
+	if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return strings.EqualFold(u.Hostname(), "localhost")
+}
+
 // resolveDirectURL follows up to 5 HTTP redirects using a 1-byte GET Range probe so
 // presigned GET CDN URLs (e.g. Xet/LFS S3/CloudFront) are discovered once per file.
 func (r *parallelRangeReader) resolveDirectURL(ctx context.Context) (string, error) {
@@ -129,6 +155,10 @@ func (r *parallelRangeReader) resolveDirectURL(ctx context.Context) (string, err
 			return http.ErrUseLastResponse
 		},
 	}
+
+	origParsed, _ := url.Parse(r.origURL)
+	origHTTPS := origParsed != nil && strings.EqualFold(origParsed.Scheme, "https")
+	origLocal := origParsed != nil && isLocalOrPrivateHost(origParsed.Hostname())
 
 	cur := r.origURL
 	for hop := 0; hop < 5; hop++ {
@@ -144,7 +174,7 @@ func (r *parallelRangeReader) resolveDirectURL(ctx context.Context) (string, err
 			}
 			req.Header.Set("Range", "bytes=0-0")
 			req.Header.Set("User-Agent", "openface-indexer/1.0 (+https://openface.co)")
-			if r.token != "" && strings.ToLower(req.URL.Host) == r.origHost {
+			if r.token != "" && canAttachOrigToken(req.URL, r.origHost) {
 				req.Header.Set("Authorization", "Bearer "+r.token)
 			}
 			resp, err = noRedirectClient.Do(req)
@@ -190,6 +220,12 @@ func (r *parallelRangeReader) resolveDirectURL(ctx context.Context) (string, err
 			}
 			if !strings.EqualFold(nextURL.Scheme, "https") && !strings.EqualFold(nextURL.Scheme, "http") {
 				return "", fmt.Errorf("disallowed redirect scheme %q", nextURL.Scheme)
+			}
+			if origHTTPS && !strings.EqualFold(nextURL.Scheme, "https") {
+				return "", fmt.Errorf("blocked HTTPS-to-HTTP redirect downgrade to %s", nextURL.Host)
+			}
+			if !origLocal && isLocalOrPrivateHost(nextURL.Hostname()) {
+				return "", fmt.Errorf("blocked redirect to local/private host %q", nextURL.Hostname())
 			}
 			cur = nextURL.String()
 			continue
@@ -282,7 +318,7 @@ func (r *parallelRangeReader) fetchRange(start, end int64) ([]byte, error) {
 		}
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 		req.Header.Set("User-Agent", "openface-indexer/1.0 (+https://openface.co)")
-		if r.token != "" && strings.ToLower(req.URL.Host) == r.origHost {
+		if r.token != "" && canAttachOrigToken(req.URL, r.origHost) {
 			req.Header.Set("Authorization", "Bearer "+r.token)
 		}
 		resp, err := r.client.Do(req)

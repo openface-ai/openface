@@ -21,8 +21,9 @@ func isProcessAlive(pid int) bool {
 	if err != nil {
 		return false
 	}
-	err = proc.Signal(syscall.Signal(0))
-	return err == nil || err == syscall.EPERM
+	// Only treat a process owned by the current user as alive (EPERM means a recycled PID owned
+	// by another user and must never be mistaken for our user-level background seeder).
+	return proc.Signal(syscall.Signal(0)) == nil
 }
 
 func terminateProcess(pid int, wait time.Duration) error {

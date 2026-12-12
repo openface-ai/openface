@@ -5,6 +5,8 @@ package hfproxy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -52,12 +54,30 @@ type Server struct {
 
 // NewServer constructs a high-speed drop-in HF_ENDPOINT compatibility proxy.
 func NewServer(catalogAPI, cacheDir string, store *catalog.Store) (*Server, error) {
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+	cleanCache := filepath.Clean(cacheDir)
+	if fi, err := os.Lstat(cleanCache); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("hfproxy: refusing symlink cache directory %q", cleanCache)
+		}
+		if !fi.IsDir() {
+			return nil, fmt.Errorf("hfproxy: cache path %q is not a directory", cleanCache)
+		}
+	} else if !os.IsNotExist(err) {
 		return nil, err
+	}
+	if err := os.MkdirAll(cleanCache, 0o700); err != nil {
+		return nil, err
+	}
+	fi, err := os.Lstat(cleanCache)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return nil, fmt.Errorf("hfproxy: cache directory %q is not a real directory", cleanCache)
 	}
 	return &Server{
 		CatalogAPI:  strings.TrimRight(catalogAPI, "/"),
-		CacheDir:    cacheDir,
+		CacheDir:    cleanCache,
 		UpstreamHF:  "https://huggingface.co",
 		Concurrency: fastfetch.DefaultConcurrency,
 		HTTPClient:  &http.Client{Timeout: 0, CheckRedirect: fastfetch.SafeCheckRedirect},
@@ -187,15 +207,10 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	}
 	rev, filePath := rest[0], rest[1]
 
-	// 1. Strict cache path containment (prevents directory traversal via rev or filePath).
+	// 1. Strict cache path containment (prevents directory traversal and symlink escapes via rev or filePath).
 	cachePath, err := s.localFilePath(repoType, repoID, rev, filePath)
 	if err != nil {
 		http.Error(w, "invalid repository path", http.StatusBadRequest)
-		return
-	}
-	if fi, err := os.Stat(cachePath); err == nil && fi.Mode().IsRegular() {
-		w.Header().Set("X-OpenFace-Cache", "HIT")
-		http.ServeFile(w, r, cachePath)
 		return
 	}
 
@@ -222,6 +237,14 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	}
+
+	// Serve from local verified cache only when it is a real regular file (never a symlink)
+	// and matches any known manifest size + SHA-256 sidecar/digest.
+	if r.Method != http.MethodHead && verifyCachedHit(cachePath, matchedFile, expectedSHA) {
+		w.Header().Set("X-OpenFace-Cache", "HIT")
+		http.ServeFile(w, r, cachePath)
+		return
 	}
 
 	hfURL := fmt.Sprintf("%s/%s/resolve/%s/%s", s.UpstreamHF, repoID, rev, filePath)
@@ -254,7 +277,7 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	p2pTried := false
 	if s.P2P != nil && hasEntry && entry.HasTorrentBlob && entry.SeederCount >= 3 {
 		p2pTried = true
-		if err := s.fetchViaP2P(r.Context(), entry, filePath, cachePath); err == nil {
+		if err := s.fetchViaP2PVerified(r.Context(), entry, filePath, cachePath, expectedSHA); err == nil {
 			w.Header().Set("X-OpenFace-Cache", "MISS-P2P-VERIFIED")
 			http.ServeFile(w, r, cachePath)
 			return
@@ -277,7 +300,7 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		// always attempt P2P swarm recovery even with 1-2 seeders or DHT-only discovery.
 		if !p2pTried && s.P2P != nil && hasEntry && entry.HasTorrentBlob {
 			log.Printf("[hfproxy] WebSeeds unavailable for %s/%s (%v); attempting P2P swarm recovery...", repoID, filePath, err)
-			if p2pErr := s.fetchViaP2P(r.Context(), entry, filePath, cachePath); p2pErr == nil {
+			if p2pErr := s.fetchViaP2PVerified(r.Context(), entry, filePath, cachePath, expectedSHA); p2pErr == nil {
 				w.Header().Set("X-OpenFace-Cache", "MISS-P2P-FAILOVER")
 				http.ServeFile(w, r, cachePath)
 				return
@@ -290,9 +313,86 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if res.SHA256Hex != "" {
+		writeCacheSHASidecar(cachePath, res.SHA256Hex)
+	}
 	w.Header().Set("X-OpenFace-Cache", "MISS-VERIFIED")
 	w.Header().Set("X-OpenFace-Chunks", fmt.Sprintf("%d", res.ParallelChunks))
 	http.ServeFile(w, r, cachePath)
+}
+
+func (s *Server) fetchViaP2PVerified(ctx context.Context, entry *catalog.Entry, filePath, cachePath, expectedSHA string) error {
+	if err := s.fetchViaP2P(ctx, entry, filePath, cachePath); err != nil {
+		return err
+	}
+	if expectedSHA != "" {
+		got, err := sha256File(cachePath)
+		if err != nil {
+			_ = os.Remove(cachePath)
+			return err
+		}
+		if !strings.EqualFold(got, expectedSHA) {
+			_ = os.Remove(cachePath)
+			return fmt.Errorf("P2P SHA-256 mismatch for %s (got=%s want=%s)", filePath, got, expectedSHA)
+		}
+		writeCacheSHASidecar(cachePath, got)
+	}
+	return nil
+}
+
+func verifyCachedHit(cachePath string, matchedFile *manifest.FileEntry, expectedSHA string) bool {
+	fi, err := os.Lstat(cachePath)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	if matchedFile != nil && matchedFile.SizeBytes >= 0 && fi.Size() != matchedFile.SizeBytes {
+		_ = os.Remove(cachePath)
+		_ = os.Remove(cachePath + ".sha256")
+		return false
+	}
+	if expectedSHA != "" {
+		if raw, err := os.ReadFile(cachePath + ".sha256"); err == nil {
+			if strings.EqualFold(strings.TrimSpace(string(raw)), expectedSHA) {
+				return true
+			}
+		}
+		// Sidecar missing or stale (e.g. mutable "main" branch advanced): verify file hash once.
+		got, err := sha256File(cachePath)
+		if err != nil || !strings.EqualFold(got, expectedSHA) {
+			_ = os.Remove(cachePath)
+			_ = os.Remove(cachePath + ".sha256")
+			return false
+		}
+		writeCacheSHASidecar(cachePath, got)
+	}
+	return true
+}
+
+func writeCacheSHASidecar(cachePath, shaHex string) {
+	if shaHex == "" {
+		return
+	}
+	_ = os.WriteFile(cachePath+".sha256", []byte(strings.ToLower(strings.TrimSpace(shaHex))+"\n"), 0o600)
+}
+
+func sha256File(path string) (string, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("not a regular file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (s *Server) fetchViaP2P(ctx context.Context, entry *catalog.Entry, filePath, cachePath string) error {
@@ -315,8 +415,13 @@ func (s *Server) lookupTorrentBytes(ctx context.Context, infoHashV2 string) []by
 		}
 	}
 	tCache := filepath.Join(s.CacheDir, "_torrents", ih+".torrent")
-	if b, err := os.ReadFile(tCache); err == nil && len(b) > 0 {
-		return b
+	if fi, err := os.Lstat(tCache); err == nil && fi.Mode().IsRegular() {
+		if b, err := os.ReadFile(tCache); err == nil && len(b) > 0 {
+			if _, gotV2, verr := torrentpack.VerifyTorrentInfoHashes(b); verr == nil && strings.EqualFold(gotV2, ih) {
+				return b
+			}
+			_ = os.Remove(tCache)
+		}
 	}
 	if s.CatalogAPI == "" {
 		return nil
@@ -342,8 +447,8 @@ func (s *Server) lookupTorrentBytes(ctx context.Context, infoHashV2 string) []by
 	if _, gotV2, err := torrentpack.VerifyTorrentInfoHashes(raw); err != nil || !strings.EqualFold(gotV2, ih) {
 		return nil
 	}
-	_ = os.MkdirAll(filepath.Dir(tCache), 0o755)
-	_ = os.WriteFile(tCache, raw, 0o644)
+	_ = os.MkdirAll(filepath.Dir(tCache), 0o700)
+	_ = os.WriteFile(tCache, raw, 0o600)
 	return raw
 }
 
@@ -409,7 +514,7 @@ func (s *Server) lookupEntry(ctx context.Context, repoType, repoID string) (*cat
 
 func isHFTargetHost(rawURL string) bool {
 	u, err := url.Parse(rawURL)
-	if err != nil {
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
 		return false
 	}
 	h := strings.ToLower(u.Hostname())
@@ -467,28 +572,53 @@ func (s *Server) localFilePath(repoType, repoID, rev, filePath string) (string, 
 	if repoType != "model" && repoType != "dataset" {
 		return "", fmt.Errorf("invalid repo type")
 	}
-	if rev == "" || strings.Contains(rev, "..") || strings.ContainsAny(rev, `/\`) {
+	if rev == "" || rev == "." || rev == ".." || strings.Contains(rev, "..") || strings.ContainsAny(rev, "/\\\x00:") {
 		return "", fmt.Errorf("invalid revision")
 	}
-	if strings.Contains(repoID, "..") || repoID == "" {
+	trimmedRepo := strings.Trim(repoID, "/")
+	if trimmedRepo == "" || strings.ContainsAny(trimmedRepo, "\\\x00:") {
 		return "", fmt.Errorf("invalid repo id")
 	}
-	cleanRepo := strings.ReplaceAll(strings.Trim(repoID, "/"), "/", "--")
-	if strings.ContainsAny(cleanRepo, `/\`) || cleanRepo == "" || cleanRepo == "." {
+	for _, seg := range strings.Split(trimmedRepo, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") {
+			return "", fmt.Errorf("invalid repo id")
+		}
+	}
+	cleanRepo := strings.ReplaceAll(trimmedRepo, "/", "--")
+	if cleanRepo == "" || cleanRepo == "." || cleanRepo == ".." {
 		return "", fmt.Errorf("invalid normalized repo id")
 	}
-	cleanRel := filepath.Clean(filepath.FromSlash("/" + filePath))
-	cleanRel = strings.TrimPrefix(cleanRel, string(filepath.Separator))
-	if cleanRel == "" || cleanRel == "." || strings.HasPrefix(cleanRel, "..") {
+	// Validate every path segment BEFORE cleaning so traversal payloads like "../../etc/passwd"
+	// are rejected outright instead of being silently collapsed.
+	if filePath == "" || strings.HasPrefix(filePath, "/") || strings.ContainsAny(filePath, "\\\x00:") {
 		return "", fmt.Errorf("invalid file path")
+	}
+	segs := strings.Split(filePath, "/")
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid file path segment")
+		}
 	}
 	absRoot, err := filepath.Abs(s.CacheDir)
 	if err != nil {
 		return "", err
 	}
-	target := filepath.Join(absRoot, repoType, cleanRepo, rev, cleanRel)
+	relParts := append([]string{absRoot, repoType, cleanRepo, rev}, segs...)
+	target := filepath.Join(relParts...)
 	if !strings.HasPrefix(target, absRoot+string(filepath.Separator)) {
 		return "", fmt.Errorf("path escapes cache root")
+	}
+	// Reject symlinks anywhere along existing directories or the target file itself.
+	cur := absRoot
+	for _, part := range relParts[1:] {
+		cur = filepath.Join(cur, part)
+		if fi, err := os.Lstat(cur); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("symlink not allowed in cache path")
+			}
+		} else {
+			break
+		}
 	}
 	return target, nil
 }

@@ -13,6 +13,8 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging: *default-logging
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
@@ -32,6 +34,7 @@ services:
       - OPENFACE_TRUST_CLOUDFLARE=${OPENFACE_TRUST_CLOUDFLARE:-false}
       - OPENFACE_TRUSTED_WITNESSES=${OPENFACE_TRUSTED_WITNESSES:-}
       - OPENFACE_PUBLISH_TOKEN=${OPENFACE_PUBLISH_TOKEN:-}
+      - OPENFACE_ADMIN_TOKEN=${OPENFACE_ADMIN_TOKEN:-}
 
   openface-seeder:
     build:

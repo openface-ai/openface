@@ -45,6 +45,27 @@ func NewClient(token string) *Client {
 				IdleConnTimeout:       60 * time.Second,
 			},
 			Timeout: 0, // Streaming multi-GB model files must not hit a short global client timeout.
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return fmt.Errorf("hfclient: stopped after 10 redirects")
+				}
+				scheme := strings.ToLower(req.URL.Scheme)
+				if scheme != "http" && scheme != "https" {
+					return fmt.Errorf("hfclient: blocked redirect to unsupported scheme %q", req.URL.Scheme)
+				}
+				if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && scheme != "https" {
+					return fmt.Errorf("hfclient: blocked HTTPS-to-HTTP redirect downgrade to %s", req.URL.Host)
+				}
+				origLocal := len(via) > 0 && isLocalOrPrivateHost(via[0].URL.Hostname())
+				if !origLocal && isLocalOrPrivateHost(req.URL.Hostname()) {
+					return fmt.Errorf("hfclient: blocked redirect to local/private host %q", req.URL.Hostname())
+				}
+				// Strip Authorization on cross-host redirects or cleartext HTTP.
+				if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[0].URL.Host) || scheme != "https") {
+					req.Header.Del("Authorization")
+				}
+				return nil
+			},
 		},
 	}
 }
@@ -612,8 +633,12 @@ func (c *Client) streamIndexEntries(
 
 func (c *Client) attachHeaders(req *http.Request) {
 	req.Header.Set("User-Agent", "openface-indexer/1.0 (+https://openface.co)")
-	if c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
+	if c.Token != "" && req.URL != nil {
+		if strings.EqualFold(req.URL.Scheme, "https") {
+			req.Header.Set("Authorization", "Bearer "+c.Token)
+		} else if ip := net.ParseIP(req.URL.Hostname()); (ip != nil && ip.IsLoopback()) || strings.EqualFold(req.URL.Hostname(), "localhost") {
+			req.Header.Set("Authorization", "Bearer "+c.Token)
+		}
 	}
 }
 

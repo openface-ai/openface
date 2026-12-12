@@ -1,0 +1,15 @@
+.git
+.gitignore
+*.key
+*.pem
+.env
+.env.*
+data/
+worker-keys/
+indexed-wave1/
+bin/
+dist/
+*.tar.gz
+*.torrent
+*.log
+.DS_Store

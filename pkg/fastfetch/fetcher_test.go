@@ -125,3 +125,49 @@ func TestDownloadRejectsCorruptedSHA256(t *testing.T) {
 		t.Fatal("corrupted file must never be committed to DestPath")
 	}
 }
+
+func TestSprint1SafeCheckRedirectAndHTTPSOnlyAuth(t *testing.T) {
+	// 1. Cleartext HTTP huggingface.co MUST NOT receive HF_TOKEN.
+	reqHTTP, _ := http.NewRequest(http.MethodGet, "http://huggingface.co/model/file", nil)
+	attachAuthIfHF(reqHTTP, "hf_secret_token")
+	if reqHTTP.Header.Get("Authorization") != "" {
+		t.Fatal("HF_TOKEN must never be attached over cleartext http://")
+	}
+
+	// 2. HTTPS huggingface.co DOES receive HF_TOKEN.
+	reqHTTPS, _ := http.NewRequest(http.MethodGet, "https://huggingface.co/model/file", nil)
+	attachAuthIfHF(reqHTTPS, "hf_secret_token")
+	if reqHTTPS.Header.Get("Authorization") != "Bearer hf_secret_token" {
+		t.Fatal("expected HF_TOKEN on https://huggingface.co")
+	}
+
+	// 3. HTTPS -> HTTP redirect downgrade MUST be blocked.
+	viaOrig, _ := http.NewRequest(http.MethodGet, "https://openface.co/ws/test", nil)
+	downgradeReq, _ := http.NewRequest(http.MethodGet, "http://cdn.example/file", nil)
+	if err := SafeCheckRedirect(downgradeReq, []*http.Request{viaOrig}); err == nil {
+		t.Fatal("expected HTTPS->HTTP redirect downgrade to be blocked")
+	}
+
+	// 4. Redirect from public origin to loopback/private/metadata IPs MUST be blocked.
+	for _, bad := range []string{
+		"https://127.0.0.1/admin",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://10.0.0.5/internal",
+		"https://localhost/secret",
+	} {
+		r, _ := http.NewRequest(http.MethodGet, bad, nil)
+		if err := SafeCheckRedirect(r, []*http.Request{viaOrig}); err == nil {
+			t.Fatalf("expected SSRF redirect to %s to be blocked", bad)
+		}
+	}
+
+	// 5. Redirect off huggingface.co MUST strip Authorization.
+	cdnReq, _ := http.NewRequest(http.MethodGet, "https://cdn-lfs.example.net/blob", nil)
+	cdnReq.Header.Set("Authorization", "Bearer hf_secret_token")
+	if err := SafeCheckRedirect(cdnReq, []*http.Request{reqHTTPS}); err != nil {
+		t.Fatalf("valid HTTPS CDN redirect failed: %v", err)
+	}
+	if cdnReq.Header.Get("Authorization") != "" {
+		t.Fatal("Authorization header leaked across redirect to third-party CDN")
+	}
+}
