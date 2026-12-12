@@ -647,6 +647,7 @@ function renderOutlierChips(entry) {
 
 function healthDotClass(entry) {
   if (!entry.has_torrent_blob) return "dot-warn";
+  if ((entry.seeder_count || 0) === 0 && (entry.syncing_count || 0) > 0) return "dot-warn";
   return entry.health === "immortal" ? "dot-safe" : entry.health === "vulnerable" ? "dot-warn" : "dot-danger";
 }
 
@@ -654,13 +655,18 @@ function swarmStatusText(entry) {
   if (!entry.has_torrent_blob) return "awaiting index";
   const dl = entry.tracker_leechers || 0;
   const dlSuffix = dl > 0 ? ` · ${dl} dl` : "";
+  const syncing = entry.syncing_count || 0;
   const sh = entry.slice_health;
   if (sh && sh.total_slices > 1) {
     const effFull = Math.max(sh.full_seeders || 0, entry.seeder_count || 0);
     if (effFull === 0 && sh.covered_slices > 0) return `${sh.covered_slices}/${sh.total_slices} slices${dlSuffix}`;
     if (effFull > 0 && sh.partial_seeders > 0) return `${effFull} full · +${sh.partial_seeders} slice${dlSuffix}`;
   }
-  return seederLabel(entry.seeder_count || 0) + dlSuffix;
+  const seeders = entry.seeder_count || 0;
+  if (seeders === 0 && syncing > 0) {
+    return `0 seeded · ${syncing} syncing${dlSuffix}`;
+  }
+  return seederLabel(seeders) + dlSuffix;
 }
 
 function renderActionButtons(entry, source, idx, includePull = false) {
@@ -1069,6 +1075,7 @@ function renderRepoDetail() {
           <h3>Provenance &amp; Swarm</h3>
           <table class="kv-table">
             <tr><td>Status</td><td><i class="dot ${healthDotClass(e)}"></i> ${escapeHTML(swarmStatusText(e))}</td></tr>
+            ${e.syncing_count > 0 ? `<tr><td>Syncing Nodes</td><td>${e.syncing_count} actively downloading</td></tr>` : ""}
             <tr><td>Archive Size</td><td>${formatBytes(m.total_size_bytes)}</td></tr>
             <tr><td>License</td><td>${escapeHTML(m.license || "unknown")}</td></tr>
             <tr><td>Files</td><td>${fCount} ${fCount === 1 ? "file" : "files"}</td></tr>

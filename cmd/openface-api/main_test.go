@@ -765,6 +765,89 @@ func TestV032SlimSlicesOfficialDedupeAndScopedFacets(t *testing.T) {
 	}
 }
 
+func TestV033SyncingHeartbeatHonestyAndTransition(t *testing.T) {
+	store, err := catalog.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := torrentpack.PackStream([]torrentpack.FileSpec{
+		{
+			RelPath: "model.safetensors",
+			Size:    16,
+			Open:    func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("s"), 16))), nil },
+		},
+	}, torrentpack.PackOptions{Name: "Qwen--SyncDemo@rev1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertManifest(manifest.Manifest{
+		SchemaVersion:  manifest.SchemaVersion,
+		RepoID:         "Qwen/SyncDemo",
+		RepoType:       "model",
+		Revision:       "rev1",
+		Tier:           0,
+		TotalSizeBytes: 50_000_000_000,
+		InfoHashV1:     pack.InfoHashV1,
+		InfoHashV2:     pack.InfoHashV2,
+		MagnetURI:      pack.MagnetURI,
+	}, pack.TorrentBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	h := buildRouter(store, "", apiConfig{upstreamHF: "https://huggingface.co"})
+
+	// 1. Node reports archive in syncing_infohashes (still downloading): seeder_count MUST remain 0,
+	// syncing_count MUST be 1, and active_seed_nodes in /api/v1/stats MUST count the syncing node!
+	hbSync, _ := json.Marshal(map[string]any{
+		"peer_id":            "node-sync-1",
+		"region":             "ap-southeast",
+		"infohashes":         []string{},
+		"syncing_infohashes": []string{pack.InfoHashV2},
+	})
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/api/v1/swarm/heartbeat", bytes.NewReader(hbSync)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("syncing heartbeat failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+
+	got1, ok := store.Get("model", "Qwen/SyncDemo")
+	if !ok || got1.SeederCount != 0 || got1.SyncingCount != 1 {
+		t.Fatalf("expected seeder_count=0 syncing_count=1 while downloading, got seeders=%d syncing=%d", got1.SeederCount, got1.SyncingCount)
+	}
+	st1 := store.Stats()
+	if st1.ActiveSeedNodes != 1 {
+		t.Fatalf("expected syncing node to count in active_seed_nodes=1, got %d", st1.ActiveSeedNodes)
+	}
+
+	// 2. Once download completes & verifies, same node moves hash to infohashes -> seeder_count=1, syncing_count=0 immediately!
+	hbDone, _ := json.Marshal(map[string]any{
+		"peer_id":    "node-sync-1",
+		"region":     "ap-southeast",
+		"infohashes": []string{pack.InfoHashV2},
+	})
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/v1/swarm/heartbeat", bytes.NewReader(hbDone)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("completed heartbeat failed: %d", rec2.Code)
+	}
+	got2, _ := store.Get("model", "Qwen/SyncDemo")
+	if got2.SeederCount != 1 || got2.SyncingCount != 0 {
+		t.Fatalf("expected immediate transition to seeder_count=1 syncing_count=0, got seeders=%d syncing=%d", got2.SeederCount, got2.SyncingCount)
+	}
+
+	// 3. Upgrade cleanup: if same peer later reports the hash in syncing_infohashes (e.g., upgraded watch-dir node),
+	// stale optimistic full-seeder count clears immediately without waiting for TTL decay.
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/api/v1/swarm/heartbeat", bytes.NewReader(hbSync)))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("downgrade-to-syncing heartbeat failed: %d", rec3.Code)
+	}
+	got3, _ := store.Get("model", "Qwen/SyncDemo")
+	if got3.SeederCount != 0 || got3.SyncingCount != 1 {
+		t.Fatalf("expected stale full heartbeat cleared on syncing report, got seeders=%d syncing=%d", got3.SeederCount, got3.SyncingCount)
+	}
+}
+
 type roundTripHandler struct{ h http.Handler }
 
 func (rt roundTripHandler) RoundTrip(r *http.Request) (*http.Response, error) {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/openface-ai/openface/pkg/catalog"
 	"github.com/openface-ai/openface/pkg/manifest"
+	"github.com/openface-ai/openface/pkg/p2p"
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
@@ -438,5 +439,85 @@ func TestSeederSelfHealingRebalanceAndNoRemoteWipe(t *testing.T) {
 	}
 	if d.usedBytes != 8_000_000_000 {
 		t.Fatalf("expected usedBytes=8GB after swap, got %d", d.usedBytes)
+	}
+}
+
+func TestSeederVerifiedVsSyncingHeartbeat(t *testing.T) {
+	packDone := makeTestTorrent(t, "Qwen--VerifiedDone@rev1", []byte("done-weights"))
+	packSync := makeTestTorrent(t, "Qwen--StillDownloading@rev1", []byte("sync-weights"))
+
+	var gotFull, gotSyncing []string
+	mockHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/swarm/heartbeat" {
+			var req struct {
+				InfoHashes        []string `json:"infohashes"`
+				SyncingInfoHashes []string `json:"syncing_infohashes"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			gotFull = req.InfoHashes
+			gotSyncing = req.SyncingInfoHashes
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "recorded"})
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	d, err := NewDaemon(Config{
+		PeerID:        "p2p-honest-node",
+		Region:        "ap-southeast",
+		CatalogAPI:    "https://openface.local",
+		DataDir:       t.TempDir(),
+		StorageBudget: 50_000_000_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			mockHandler.ServeHTTP(rec, r)
+			return rec.Result(), nil
+		}),
+	}
+	d.adopted[packDone.InfoHashV2] = adoptedRepo{
+		RepoID:      "Qwen/VerifiedDone",
+		InfoHashV1:  packDone.InfoHashV1,
+		InfoHashV2:  packDone.InfoHashV2,
+		TorrentName: "Qwen--VerifiedDone@rev1",
+		Full:        true,
+	}
+	d.adopted[packSync.InfoHashV2] = adoptedRepo{
+		RepoID:      "Qwen/StillDownloading",
+		InfoHashV1:  packSync.InfoHashV1,
+		InfoHashV2:  packSync.InfoHashV2,
+		TorrentName: "Qwen--StillDownloading@rev1",
+		Full:        true,
+	}
+
+	// Simulate embedded P2P: packDone is 100% verified (Seeding=true), packSync is at 40% (Seeding=false).
+	d.progressFn = func() []p2p.TorrentProgress {
+		return []p2p.TorrentProgress{
+			{InfoHash: packDone.InfoHashV1, Name: "Qwen--VerifiedDone@rev1", Seeding: true},
+			{InfoHash: packSync.InfoHashV1, Name: "Qwen--StillDownloading@rev1", Seeding: false},
+		}
+	}
+	if err := d.sendHeartbeat(context.Background()); err != nil {
+		t.Fatalf("sendHeartbeat failed: %v", err)
+	}
+	if len(gotFull) != 1 || gotFull[0] != packDone.InfoHashV2 {
+		t.Fatalf("expected only verified packDone in infohashes, got %v", gotFull)
+	}
+	if len(gotSyncing) != 1 || gotSyncing[0] != packSync.InfoHashV2 {
+		t.Fatalf("expected incomplete packSync in syncing_infohashes, got %v", gotSyncing)
+	}
+
+	// Simulate watch-dir handoff mode (progressFn=nil, WatchDir set): full handoffs must report as syncing!
+	d.progressFn = nil
+	d.cfg.WatchDir = t.TempDir()
+	if err := d.sendHeartbeat(context.Background()); err != nil {
+		t.Fatalf("watch-dir sendHeartbeat failed: %v", err)
+	}
+	if len(gotFull) != 0 || len(gotSyncing) != 2 {
+		t.Fatalf("expected watch-dir handoffs in syncing_infohashes only, got full=%v syncing=%v", gotFull, gotSyncing)
 	}
 }

@@ -31,7 +31,10 @@ import (
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
-const defaultSeedListenPort = 6883
+const (
+	defaultSeedListenPort    = 6883
+	defaultPullSeedUploadCap = 5_000_000 // Polite 5 MB/s default upload cap for interactive `openface pull` opt-in
+)
 
 type seedConfig struct {
 	Enabled            bool   `json:"enabled"`
@@ -723,7 +726,7 @@ func maybeRegisterPulledArchive(ctx context.Context, apiBase string, entry *cata
 
 	if !shouldSeed && !cfg.Prompted {
 		if isInteractiveTerminal() {
-			fmt.Printf("\nKeep seeding pulled models in the background (0 extra disk space; stop anytime with `openface seed off`)? [y/N]: ")
+			fmt.Printf("\nKeep seeding pulled models in the background (0 extra disk, polite 5 MB/s upload cap; stop anytime: `openface seed off`)? [y/N]: ")
 			reader := bufio.NewReader(os.Stdin)
 			line, _ := reader.ReadString('\n')
 			ans := strings.ToLower(strings.TrimSpace(line))
@@ -731,16 +734,21 @@ func maybeRegisterPulledArchive(ctx context.Context, apiBase string, entry *cata
 			if ans == "y" || ans == "yes" {
 				cfg.Enabled = true
 				cfg.CatalogAPI = strings.TrimRight(apiBase, "/")
+				if cfg.MaxUploadBytesPerS == 0 {
+					cfg.MaxUploadBytesPerS = defaultPullSeedUploadCap
+				}
 				shouldSeed = true
 			}
 			_ = saveSeedConfig(home, cfg)
 		} else {
-			fmt.Printf("Tip: run `openface seed on` (or pass `--seed`) to automatically seed pulled models in the background with 0 extra disk space.\n")
+			fmt.Printf("Tip: run `openface seed on --max-upload 5MB` (or pass `--seed`) to automatically seed pulled models with 0 extra disk space.\n")
+			printHFCacheSeedHint()
 			return
 		}
 	}
 
 	if !shouldSeed {
+		printHFCacheSeedHint()
 		return
 	}
 
@@ -753,8 +761,44 @@ func maybeRegisterPulledArchive(ctx context.Context, apiBase string, entry *cata
 		fmt.Fprintf(os.Stderr, "[openface] registered for seeding, but could not start background daemon: %v\n", err)
 		return
 	}
-	fmt.Printf("[openface] background seeding active for %s (0 extra disk space, pid=%d; stop anytime: openface seed off)\n",
-		entry.Manifest.RepoID, pid)
+	capNote := "uncapped upload"
+	if cfg.MaxUploadBytesPerS > 0 {
+		capNote = fmt.Sprintf("upload cap %.1f MB/s", float64(cfg.MaxUploadBytesPerS)/1e6)
+	}
+	fmt.Printf("[openface] background seeding active for %s (0 extra disk, %s, pid=%d; stop anytime: openface seed off)\n",
+		entry.Manifest.RepoID, capNote, pid)
+	printHFCacheSeedHint()
+}
+
+func printHFCacheSeedHint() {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+	hubDir := filepath.Join(home, ".cache", "huggingface", "hub")
+	if env := strings.TrimSpace(os.Getenv("HF_HUB_CACHE")); env != "" {
+		hubDir = env
+	} else if env := strings.TrimSpace(os.Getenv("HF_HOME")); env != "" {
+		hubDir = filepath.Join(env, "hub")
+	}
+	entries, err := os.ReadDir(hubDir)
+	if err != nil {
+		return
+	}
+	cached := 0
+	for _, de := range entries {
+		if !de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if strings.HasPrefix(name, "models--") || strings.HasPrefix(name, "datasets--") {
+			cached++
+		}
+	}
+	if cached > 0 {
+		fmt.Printf("Tip: found %d cached Hugging Face %s in %s — run `openface seed-hf-cache --seed` to seed them with 0 extra disk.\n",
+			cached, map[bool]string{true: "repo", false: "repos"}[cached == 1], hubDir)
+	}
 }
 
 func registerPulledRepoForSeeding(ctx context.Context, home, apiBase string, entry *catalog.Entry, downloadDir string) error {

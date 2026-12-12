@@ -138,7 +138,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":               "ok",
 			"service":              "openface-api",
-			"version":              "0.3.2",
+			"version":              "0.3.3",
 			"publish_auth_enabled": len(cfg.trustedWitnesses) > 0 || cfg.publishToken != "",
 			"time":                 time.Now().UTC(),
 		})
@@ -449,16 +449,17 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			return
 		}
 		var req struct {
-			PeerID     string                `json:"peer_id"`
-			Region     string                `json:"region"`
-			InfoHashes []string              `json:"infohashes"`
-			Slices     []catalog.SliceReport `json:"slices,omitempty"`
+			PeerID            string                `json:"peer_id"`
+			Region            string                `json:"region"`
+			InfoHashes        []string              `json:"infohashes"`
+			Slices            []catalog.SliceReport `json:"slices,omitempty"`
+			SyncingInfoHashes []string              `json:"syncing_infohashes,omitempty"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid heartbeat payload")
 			return
 		}
-		updated := store.RecordHeartbeatFromSource(req.PeerID, req.Region, srcIP, req.InfoHashes, req.Slices)
+		updated := store.RecordHeartbeatV3(req.PeerID, req.Region, srcIP, req.InfoHashes, req.Slices, req.SyncingInfoHashes)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":          "recorded",
 			"peer_id":         req.PeerID,

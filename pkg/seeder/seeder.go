@@ -66,6 +66,7 @@ type Daemon struct {
 	cfg              Config
 	httpClient       *http.Client
 	p2pEngine        *p2p.Engine
+	progressFn       func() []p2p.TorrentProgress // optional override for testing; defaults to p2pEngine.Progress
 	trustedWitnesses map[string]bool
 	enforceWitness   bool
 	adopted          map[string]adoptedRepo // infohash_v2 -> adopted repo (full or sliced)
@@ -197,6 +198,7 @@ func NewDaemon(cfg Config) (*Daemon, error) {
 			return nil, err
 		}
 		d.p2pEngine = eng
+		d.progressFn = eng.Progress
 	}
 	d.loadState()
 	return d, nil
@@ -878,13 +880,49 @@ func (d *Daemon) adoptEntry(ctx context.Context, entry catalog.Entry, allowedPat
 	return nil
 }
 
+func (d *Daemon) isRecordVerifiedComplete(ih string, rec adoptedRepo, progress []p2p.TorrentProgress) bool {
+	// Embedded P2P mode: only count an archive/slice as verified once 100% of assigned bytes are verified on disk.
+	if d.progressFn != nil {
+		wantV2 := strings.ToLower(strings.TrimSpace(ih))
+		wantV1 := strings.ToLower(strings.TrimSpace(rec.InfoHashV1))
+		wantName := strings.TrimSpace(rec.TorrentName)
+		for _, tp := range progress {
+			tih := strings.ToLower(strings.TrimSpace(tp.InfoHash))
+			matched := (wantV1 != "" && tih == wantV1) ||
+				(wantV2 != "" && len(tih) == 40 && strings.HasPrefix(wantV2, tih)) ||
+				(wantName != "" && tp.Name == wantName)
+			if matched {
+				return tp.Seeding
+			}
+		}
+		return false
+	}
+	// External watch-dir handoff mode (ENABLE_P2P=false): openface-seeder hands off .torrent files
+	// to qBittorrent/Transmission/aria2c without observing local completion. Report full watch-dir
+	// handoffs as syncing so the external client's real left=0 tracker announce reports verified seeds!
+	if d.cfg.WatchDir != "" && rec.Full {
+		return false
+	}
+	return true
+}
+
 func (d *Daemon) sendHeartbeat(ctx context.Context) error {
 	if len(d.adopted) == 0 {
 		return nil
 	}
+	var progress []p2p.TorrentProgress
+	if d.progressFn != nil {
+		progress = d.progressFn()
+	}
+
 	fullHashes := make([]string, 0, len(d.adopted))
+	syncingHashes := make([]string, 0)
 	var sliceReports []catalog.SliceReport
 	for ih, rec := range d.adopted {
+		if !d.isRecordVerifiedComplete(ih, rec, progress) {
+			syncingHashes = append(syncingHashes, ih)
+			continue
+		}
 		if rec.Full {
 			fullHashes = append(fullHashes, ih)
 		} else if len(rec.Slices) > 0 {
@@ -894,10 +932,11 @@ func (d *Daemon) sendHeartbeat(ctx context.Context) error {
 			})
 		}
 	}
-	if len(fullHashes) == 0 && len(sliceReports) == 0 {
+	if len(fullHashes) == 0 && len(sliceReports) == 0 && len(syncingHashes) == 0 {
 		return nil
 	}
 	sort.Strings(fullHashes)
+	sort.Strings(syncingHashes)
 	sort.Slice(sliceReports, func(i, j int) bool { return sliceReports[i].InfoHash < sliceReports[j].InfoHash })
 
 	payload := map[string]any{
@@ -908,6 +947,9 @@ func (d *Daemon) sendHeartbeat(ctx context.Context) error {
 	if len(sliceReports) > 0 {
 		payload["slices"] = sliceReports
 	}
+	if len(syncingHashes) > 0 {
+		payload["syncing_infohashes"] = syncingHashes
+	}
 	body, _ := json.Marshal(payload)
 	resp, winner, err := mirror.PostJSONWithFailover(ctx, d.httpClient, d.apiCandidates(), "/api/v1/swarm/heartbeat", body)
 	if err != nil {
@@ -917,11 +959,13 @@ func (d *Daemon) sendHeartbeat(ctx context.Context) error {
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("heartbeat HTTP %d", resp.StatusCode)
 	}
-	sig := fmt.Sprintf("full=%d|slices=%d|%s", len(fullHashes), len(sliceReports), strings.Join(fullHashes, ","))
+	sig := fmt.Sprintf("full=%d|slices=%d|sync=%d|%s|%s",
+		len(fullHashes), len(sliceReports), len(syncingHashes),
+		strings.Join(fullHashes, ","), strings.Join(syncingHashes, ","))
 	if sig != d.lastHeartbeatSig {
 		d.lastHeartbeatSig = sig
-		log.Printf("[openface-seeder] heartbeat synced with %s (peer=%s, full=%d, slices=%d)",
-			winner, d.cfg.PeerID, len(fullHashes), len(sliceReports))
+		log.Printf("[openface-seeder] heartbeat synced with %s (peer=%s, full=%d, slices=%d, syncing=%d)",
+			winner, d.cfg.PeerID, len(fullHashes), len(sliceReports), len(syncingHashes))
 	}
 	return nil
 }

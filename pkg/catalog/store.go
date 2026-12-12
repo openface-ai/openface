@@ -50,6 +50,7 @@ func ClassifyHealth(seeders int) HealthStatus {
 type Entry struct {
 	Manifest         manifest.Manifest `json:"manifest"`
 	SeederCount      int               `json:"seeder_count"`
+	SyncingCount     int               `json:"syncing_count,omitempty"`
 	TrackerSeeders   int               `json:"tracker_seeders,omitempty"`
 	TrackerLeechers  int               `json:"tracker_leechers,omitempty"`
 	TrackerScrapedAt time.Time         `json:"tracker_scraped_at,omitempty"`
@@ -162,26 +163,28 @@ type peerRecord struct {
 }
 
 type persistedState struct {
-	Entries         map[string]*Entry                                `json:"entries"`
-	Jobs            map[string]*ArchiveJob                           `json:"jobs"`
-	Heartbeats      map[string]map[string]peerRecord                 `json:"heartbeats,omitempty"`
-	SliceHeartbeats map[string]map[string]map[string]peerRecord      `json:"slice_heartbeats,omitempty"`
+	Entries           map[string]*Entry                           `json:"entries"`
+	Jobs              map[string]*ArchiveJob                      `json:"jobs"`
+	Heartbeats        map[string]map[string]peerRecord            `json:"heartbeats,omitempty"`
+	SliceHeartbeats   map[string]map[string]map[string]peerRecord `json:"slice_heartbeats,omitempty"`
+	SyncingHeartbeats map[string]map[string]peerRecord            `json:"syncing_heartbeats,omitempty"`
 }
 
 // Store is a thread-safe, file-backed catalog and Swarm Health engine.
 type Store struct {
-	mu               sync.RWMutex
-	dataDir          string
-	sourceSalt       [16]byte                                    // Ephemeral random salt for privacy-preserving subnet hashing
-	entries          map[string]*Entry                           // key: repoType + ":" + repoID ["::" + subset]
-	jobs             map[string]*ArchiveJob                      // key: job ID
-	heartbeats       map[string]map[string]peerRecord            // infoHashV2 -> peerID -> record (full archive)
-	sliceHeartbeats  map[string]map[string]map[string]peerRecord // infoHashV2 -> sliceID -> peerID -> record (partial slice)
-	peerTTL          time.Duration
-	sliceTargetBytes int64         // 0 = DefaultSliceTargetBytes; overrideable for deterministic tests
-	flushInterval    time.Duration // Debounce interval for high-frequency telemetry writes (default 30s)
-	dirty            bool
-	flushTimer       *time.Timer
+	mu                sync.RWMutex
+	dataDir           string
+	sourceSalt        [16]byte                                    // Ephemeral random salt for privacy-preserving subnet hashing
+	entries           map[string]*Entry                           // key: repoType + ":" + repoID ["::" + subset]
+	jobs              map[string]*ArchiveJob                      // key: job ID
+	heartbeats        map[string]map[string]peerRecord            // infoHashV2 -> peerID -> record (verified full archive)
+	sliceHeartbeats   map[string]map[string]map[string]peerRecord // infoHashV2 -> sliceID -> peerID -> record (verified partial slice)
+	syncingHeartbeats map[string]map[string]peerRecord            // infoHashV2 -> peerID -> record (actively downloading/syncing)
+	peerTTL           time.Duration
+	sliceTargetBytes  int64         // 0 = DefaultSliceTargetBytes; overrideable for deterministic tests
+	flushInterval     time.Duration // Debounce interval for high-frequency telemetry writes (default 30s)
+	dirty             bool
+	flushTimer        *time.Timer
 }
 
 // NewStore opens or initializes an OpenFace catalog directory.
@@ -190,13 +193,14 @@ func NewStore(dataDir string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{
-		dataDir:         dataDir,
-		entries:         make(map[string]*Entry),
-		jobs:            make(map[string]*ArchiveJob),
-		heartbeats:      make(map[string]map[string]peerRecord),
-		sliceHeartbeats: make(map[string]map[string]map[string]peerRecord),
-		peerTTL:         30 * time.Minute,
-		flushInterval:   30 * time.Second,
+		dataDir:           dataDir,
+		entries:           make(map[string]*Entry),
+		jobs:              make(map[string]*ArchiveJob),
+		heartbeats:        make(map[string]map[string]peerRecord),
+		sliceHeartbeats:   make(map[string]map[string]map[string]peerRecord),
+		syncingHeartbeats: make(map[string]map[string]peerRecord),
+		peerTTL:           30 * time.Minute,
+		flushInterval:     30 * time.Second,
 	}
 	_, _ = rand.Read(s.sourceSalt[:])
 	if err := s.load(); err != nil {
@@ -1169,8 +1173,16 @@ func (s *Store) RecordHeartbeatV2(peerID, region string, infoHashes []string, sl
 // or /48 (IPv6) subnet key so a single IP or subnet cannot Sybil-inflate seeder_count to game
 // swarm health or trick volunteer seeders into evicting endangered archives.
 func (s *Store) RecordHeartbeatFromSource(peerID, region, sourceIP string, infoHashes []string, sliceReports []SliceReport) int {
+	return s.RecordHeartbeatV3(peerID, region, sourceIP, infoHashes, sliceReports, nil)
+}
+
+// RecordHeartbeatV3 extends RecordHeartbeatFromSource with syncingHashes (archives currently
+// downloading or queued in a watch-dir that are not yet 100% verified on disk). Syncing peers
+// remain counted in active_seed_nodes and populate Entry.SyncingCount, but never inflate
+// verified seeder_count or mask truly 0-copy endangered archives.
+func (s *Store) RecordHeartbeatV3(peerID, region, sourceIP string, infoHashes []string, sliceReports []SliceReport, syncingHashes []string) int {
 	peerID = strings.TrimSpace(peerID)
-	if peerID == "" || len(peerID) > 128 || (len(infoHashes) == 0 && len(sliceReports) == 0) {
+	if peerID == "" || len(peerID) > 128 || (len(infoHashes) == 0 && len(sliceReports) == 0 && len(syncingHashes) == 0) {
 		return 0
 	}
 	region = strings.TrimSpace(region)
@@ -1183,6 +1195,9 @@ func (s *Store) RecordHeartbeatFromSource(peerID, region, sourceIP string, infoH
 	if len(sliceReports) > 500 {
 		sliceReports = sliceReports[:500]
 	}
+	if len(syncingHashes) > 500 {
+		syncingHashes = syncingHashes[:500]
+	}
 	sourceKey := hashSourceSubnet(s.sourceSalt, sourceIP)
 
 	s.mu.Lock()
@@ -1192,14 +1207,16 @@ func (s *Store) RecordHeartbeatFromSource(peerID, region, sourceIP string, infoH
 	for _, e := range s.entries {
 		if e.HasTorrentBlob && e.Manifest.InfoHashV2 != "" {
 			known[strings.ToLower(e.Manifest.InfoHashV2)] = e
-		} else if !e.HasTorrentBlob && e.SeederCount != 0 {
+		} else if !e.HasTorrentBlob && (e.SeederCount != 0 || e.SyncingCount != 0) {
 			// Ensure unindexed placeholder targets never report synthetic seeder counts.
 			e.SeederCount = 0
+			e.SyncingCount = 0
 			e.Health = ClassifyHealth(0)
 			if e.Manifest.InfoHashV2 != "" {
 				lh := strings.ToLower(e.Manifest.InfoHashV2)
 				delete(s.heartbeats, lh)
 				delete(s.sliceHeartbeats, lh)
+				delete(s.syncingHeartbeats, lh)
 			}
 		}
 	}
@@ -1210,11 +1227,13 @@ func (s *Store) RecordHeartbeatFromSource(peerID, region, sourceIP string, infoH
 	)
 	now := time.Now().UTC()
 	cutoff := now.Add(-s.peerTTL)
+	verifiedSet := make(map[string]bool, len(infoHashes))
 	for _, ih := range infoHashes {
 		h := strings.ToLower(strings.TrimSpace(ih))
 		if _, exists := known[h]; !exists {
 			continue
 		}
+		verifiedSet[h] = true
 		if s.heartbeats[h] == nil {
 			s.heartbeats[h] = make(map[string]peerRecord)
 		}
@@ -1235,6 +1254,48 @@ func (s *Store) RecordHeartbeatFromSource(peerID, region, sourceIP string, infoH
 			SourceKey: sourceKey,
 			LastSeen:  now,
 			InfoHash2: h,
+		}
+		// Transition cleanly from syncing -> verified complete immediately.
+		if sp := s.syncingHeartbeats[h]; sp != nil {
+			delete(sp, peerID)
+			if len(sp) == 0 {
+				delete(s.syncingHeartbeats, h)
+			}
+		}
+	}
+
+	for _, ih := range syncingHashes {
+		h := strings.ToLower(strings.TrimSpace(ih))
+		if _, exists := known[h]; !exists || verifiedSet[h] {
+			continue
+		}
+		if s.syncingHeartbeats[h] == nil {
+			s.syncingHeartbeats[h] = make(map[string]peerRecord)
+		}
+		if _, existingPeer := s.syncingHeartbeats[h][peerID]; !existingPeer && len(s.syncingHeartbeats[h]) >= maxPeersPerHash {
+			for pid, rec := range s.syncingHeartbeats[h] {
+				if rec.LastSeen.Before(cutoff) {
+					delete(s.syncingHeartbeats[h], pid)
+				}
+			}
+			if len(s.syncingHeartbeats[h]) >= maxPeersPerHash {
+				continue
+			}
+		}
+		s.syncingHeartbeats[h][peerID] = peerRecord{
+			PeerID:    peerID,
+			Region:    region,
+			SourceKey: sourceKey,
+			LastSeen:  now,
+			InfoHash2: h,
+		}
+		// If this peer explicitly says it is syncing (not yet verified), clear any stale
+		// pre-v0.3.3 optimistic full-seeder record for the same (hash, peerID).
+		if hp := s.heartbeats[h]; hp != nil {
+			delete(hp, peerID)
+			if len(hp) == 0 {
+				delete(s.heartbeats, h)
+			}
 		}
 	}
 
@@ -1286,15 +1347,16 @@ func (s *Store) RecordHeartbeatFromSource(peerID, region, sourceIP string, infoH
 	updated := 0
 	for _, e := range known {
 		prevSeeders := e.SeederCount
+		prevSyncing := e.SyncingCount
 		prevCovered := 0
 		if e.SliceHealth != nil {
 			prevCovered = e.SliceHealth.CoveredSlices
 		}
 		s.recomputeEntryHealthLocked(e, now)
-		if e.SeederCount != prevSeeders || (e.SliceHealth != nil && e.SliceHealth.CoveredSlices != prevCovered) {
+		if e.SeederCount != prevSeeders || e.SyncingCount != prevSyncing || (e.SliceHealth != nil && e.SliceHealth.CoveredSlices != prevCovered) {
 			e.UpdatedAt = now.Truncate(time.Second)
 		}
-		if e.SeederCount > 0 || (e.SliceHealth != nil && e.SliceHealth.CoveredSlices > 0) {
+		if e.SeederCount > 0 || e.SyncingCount > 0 || (e.SliceHealth != nil && e.SliceHealth.CoveredSlices > 0) {
 			updated++
 		}
 	}
@@ -1325,6 +1387,7 @@ func (s *Store) computeEntrySlicesLocked(e *Entry) ([]SliceSpec, int64) {
 func (s *Store) recomputeEntryHealthLocked(e *Entry, now time.Time) {
 	if !e.HasTorrentBlob {
 		e.SeederCount = 0
+		e.SyncingCount = 0
 		e.Health = ClassifyHealth(0)
 		e.SliceHealth = nil
 		return
@@ -1332,7 +1395,7 @@ func (s *Store) recomputeEntryHealthLocked(e *Entry, now time.Time) {
 	h := strings.ToLower(strings.TrimSpace(e.Manifest.InfoHashV2))
 	cutoff := now.Add(-s.peerTTL)
 
-	// 1. Prune and count full-archive peers (deduplicated by ephemeral /24 or /48 SourceKey to resist Sybil spoofing).
+	// 1. Prune and count verified full-archive peers (deduplicated by ephemeral /24 or /48 SourceKey).
 	fullPeers := make(map[string]bool)
 	if peers, ok := s.heartbeats[h]; ok {
 		for pid, rec := range peers {
@@ -1346,6 +1409,25 @@ func (s *Store) recomputeEntryHealthLocked(e *Entry, now time.Time) {
 			delete(s.heartbeats, h)
 		}
 	}
+
+	// 1b. Prune and count peers actively syncing this archive (excluding already-verified full peers).
+	syncingPeers := make(map[string]bool)
+	if peers, ok := s.syncingHeartbeats[h]; ok {
+		for pid, rec := range peers {
+			if rec.LastSeen.Before(cutoff) {
+				delete(peers, pid)
+				continue
+			}
+			ck := peerCountKey(pid, rec)
+			if !fullPeers[ck] {
+				syncingPeers[ck] = true
+			}
+		}
+		if len(peers) == 0 {
+			delete(s.syncingHeartbeats, h)
+		}
+	}
+	e.SyncingCount = len(syncingPeers)
 
 	// 2. Prune slice peers and compute per-slice replication.
 	slices, sliceTarget := s.computeEntrySlicesLocked(e)
@@ -1690,6 +1772,13 @@ func (s *Store) Stats() Stats {
 			}
 		}
 	}
+	for _, peers := range s.syncingHeartbeats {
+		for pid, rec := range peers {
+			if rec.LastSeen.After(cutoff) {
+				uniquePeers[peerCountKey(pid, rec)] = true
+			}
+		}
+	}
 	st.ActiveSeedNodes = len(uniquePeers)
 
 	for _, j := range s.jobs {
@@ -1976,6 +2065,9 @@ func (s *Store) load() error {
 	if st.SliceHeartbeats != nil {
 		s.sliceHeartbeats = st.SliceHeartbeats
 	}
+	if st.SyncingHeartbeats != nil {
+		s.syncingHeartbeats = st.SyncingHeartbeats
+	}
 	now := time.Now().UTC()
 	prunedPlaceholder := false
 	for k, e := range s.entries {
@@ -1987,11 +2079,12 @@ func (s *Store) load() error {
 		e.VerifiedWitness = e.Manifest.VerifiedWitnessCount()
 		if e.HasTorrentBlob {
 			// Ensure verified entries always have up-to-date SliceHealth and witness counts after upgrades/restarts.
-			if len(s.heartbeats) > 0 || len(s.sliceHeartbeats) > 0 || e.SliceHealth == nil {
+			if len(s.heartbeats) > 0 || len(s.sliceHeartbeats) > 0 || len(s.syncingHeartbeats) > 0 || e.SliceHealth == nil {
 				s.recomputeEntryHealthLocked(e, now)
 			}
 		} else {
 			e.SeederCount = 0
+			e.SyncingCount = 0
 			e.Health = ClassifyHealth(0)
 			e.SliceHealth = nil
 		}
@@ -2037,10 +2130,11 @@ func (s *Store) saveLocked() error {
 		s.flushTimer = nil
 	}
 	st := persistedState{
-		Entries:         s.entries,
-		Jobs:            s.jobs,
-		Heartbeats:      s.heartbeats,
-		SliceHeartbeats: s.sliceHeartbeats,
+		Entries:           s.entries,
+		Jobs:              s.jobs,
+		Heartbeats:        s.heartbeats,
+		SliceHeartbeats:   s.sliceHeartbeats,
+		SyncingHeartbeats: s.syncingHeartbeats,
 	}
 	// Compact JSON cuts catalog.json size ~45% and serialization CPU ~3x at 1,000-10,000+ repos.
 	raw, err := json.Marshal(st)
