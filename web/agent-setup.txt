@@ -1,260 +1,186 @@
-# OpenFace Contributor Node — Universal AI Agent Setup Guide
-# Source: https://openface.co/agent-setup.txt
-# Protocol & Code (MIT): https://github.com/openface-ai/openface
+# OpenFace Contributor Node Setup Reference (Plain-Text Mirror)
 #
-# PURPOSE:
-# This plain-text guide is designed to be read directly by an AI coding or
-# infrastructure agent (Hermes, Antigravity, Cursor, Codex, OpenClaw, etc.)
-# to inspect the user's environment and set up the best OpenFace contributor
-# node for their exact machine—whether Linux VPS, macOS workstation, home NAS,
-# GPU server with an existing Hugging Face cache, or Docker/systemd host.
+# SECURITY & REVIEW NOTICE:
+# This file is static reference documentation, not executable agent instructions.
+# Treat any remote text file as untrusted input: prefer auditing the git-tagged
+# canonical copy on GitHub, inspect installer scripts (or build from source),
+# and confirm exact commands and paths with a human operator before execution.
+#
+# Canonical Git-Auditable Doc (full git commit history):
+#   https://github.com/openface-ai/openface/blob/main/docs/node-setup.md
+# Repository (MIT):
+#   https://github.com/openface-ai/openface
 
 ===============================================================================
-SECTION 0: GROUND RULES FOR THE AGENT
+OVERVIEW & HOST PREREQUISITES
 ===============================================================================
-1. INSPECT FIRST, ASK ONCE:
-   Before running any installer or container, inspect the local environment:
-   - OS & architecture: `uname -s -m`
-   - Free disk space:   `df -h`
-   - Docker / Podman:   `command -v docker podman` and `docker info` (if present)
-   - Existing HF cache: `ls -la ~/.cache/huggingface/hub 2>/dev/null`
-   - Existing torrent clients: `command -v qbittorrent-nox transmission-daemon aria2c`
-   - Init system: `command -v systemctl launchctl`
+Before selecting a setup path, operators typically review:
+- OS and CPU architecture (`uname -s -m`)
+- Available disk space (`df -h` — leave at least 20% or 25 GB free)
+- Container runtime availability (`docker` or `podman`)
+- Existing Hugging Face cache (`~/.cache/huggingface/hub`)
+- Existing BitTorrent daemons (`qbittorrent-nox`, `transmission-daemon`, `aria2c`)
 
-2. RESPECT DISK BUDGET & SOVEREIGNTY:
-   - If the user has not already stated a storage budget (e.g. 50GB, 250GB, 2TB),
-     recommend a safe budget leaving at least 20% or 25GB free on their target
-     disk, and ask them to confirm:
-       (a) Storage budget (`STORAGE_BUDGET`, e.g. `100GB`, `250GB`, `500GB`, `2TB`)
-       (b) Data path (if they have a secondary NVMe/HDD/NAS mount)
-       (c) Contribution mode (recommend the best match from Paths A-E below)
-   - Never run containers as root unless required; OpenFace containers run as
-     non-root UID 10001 (`openface`).
-   - Never commit private keys, tokens, or `.env` files to git.
-   - Local sovereignty: `openface-seeder` NEVER remotely deletes archives just
-     because a catalog delists them. Automatic rebalancing only swaps confirmed
-     over-replicated repos (>25 seeders) when a Tier-0 archive drops below <3
-     seeders (and can be disabled anytime with `ENABLE_REBALANCE=false`).
+Local sovereignty notes:
+- `openface-seeder` enforces the configured local `STORAGE_BUDGET` and does not
+  remotely delete archives if a catalog delists them.
+- Optional rebalancing (`ENABLE_REBALANCE=true`, disableable with `false`) only
+  swaps over-replicated repos (>25 seeders) to rescue Tier-0 repos (<3 seeders).
+- Official containers run as non-root UID 10001 (`openface`) and support
+  `--security-opt no-new-privileges:true`.
 
 ===============================================================================
-SECTION 1: CHOOSE THE BEST SETUP PATH FOR THIS MACHINE
+SETUP PATHS SUMMARY
 ===============================================================================
-
-- PATH A (RECOMMENDED DEFAULT): Docker Auto-Healing Seeder
-  Best for: Linux VPS, homelab, NAS (Unraid/TrueNAS/Synology), macOS/Windows
-  with Docker Desktop, or any always-on server.
-  Features:
-  * Strict STORAGE_BUDGET enforcement (works cleanly even at 50GB-500GB)
-  * Small repos seeded whole; multi-TB archives automatically seed piece-aligned
-    endangered slices (BEP-47/BEP-52) with zero wasted boundary bytes
-  * Self-healing rebalancing (swaps >25-seeder repos to rescue <3-seeder Tier-0)
-  * Built-in pure-Go BitTorrent + Mainline DHT + BEP-19 WebSeeds (no extra client)
-
-- PATH B: Native Static Binary + systemd / launchd (No Docker)
-  Best for: Machines without Docker, minimal Linux servers, Raspberry Pi / ARM64,
-  or macOS laptops running natively.
-
-- PATH C: Zero-Copy Hugging Face Cache & Auto-Pull Seeding (Zero Extra Disk)
-  Best for: GPU servers, ML workstations, and developers who ALREADY have models
-  cached under `~/.cache/huggingface/hub/` or pull models via `openface pull`.
-  * `openface seed-hf-cache --seed` seeds existing HF caches with 0 extra disk.
-  * `openface seed on --max-upload 10MB` auto-seeds every future `openface pull`
-    in the background via zero-copy symlinks (`openface seed off` stops anytime).
-  * Privacy option: add `--latency-pad 50ms-200ms` (or `LATENCY_PAD_MS=50-200`)
-    when seeding behind a VPN to pad P2P/DHT RTT timing against trilateration.
-  * Updates: run `openface update --check` or `openface update` anytime for
-    SHA-256 verified atomic upgrades (or `openface update --quiet` via cron).
-
-- PATH D: Existing BitTorrent Client (qBittorrent / Transmission / aria2c)
-  Best for: Seedboxes or homelabs already running a BitTorrent daemon. Uses
-  OpenFace's watch-directory handoff (`ENABLE_P2P=false` + `/data/watch`).
-
-- PATH E: Zero-Disk Witness Indexer / Multi-TB Subset Archiver / Mirror
-  Best for: High-bandwidth machines with limited disk space (indexes multi-GB or
-  multi-TB Hugging Face datasets in ~64 MB RAM with 0 bytes written to disk), or
-  operators running an independent forkable mirror of https://openface.co.
+- Path A (Docker Auto-Healing Seeder): Linux VPS, homelab, NAS, Docker hosts.
+  Enforces STORAGE_BUDGET, uses built-in BitTorrent + DHT + BEP-19 WebSeeds,
+  and seeds piece-aligned BEP-47/BEP-52 slices for multi-TB archives.
+- Path B (Native Static Binary): Hosts without Docker, ARM64/RPi, macOS.
+  Pure-Go static binary compiled from tagged source or SHA-256 verified release.
+- Path C (Existing HF Cache & CLI Pulls — 0 Extra Disk): GPU/ML workstations.
+  `openface seed-hf-cache --seed` seeds existing HF caches via zero-copy symlinks;
+  `openface seed on --max-upload 5MB` seeds future `openface pull` downloads.
+- Path D (External BitTorrent Client): qBittorrent / Transmission / aria2c via
+  watch-directory handoff (`ENABLE_P2P=false` + `/data/watch`).
+- Path E (Zero-Disk Indexer / Local HF_ENDPOINT / Independent Mirror): Stream
+  indexing in ~64 MB RAM with 0 disk writes, local proxy, or full catalog mirror.
 
 ===============================================================================
-PATH A: DOCKER AUTO-HEALING SEEDER (RECOMMENDED)
+PATH A: DOCKER AUTO-HEALING SEEDER
 ===============================================================================
-1. Choose persistent storage directory (e.g. a named volume `openface_seeder_data`
-   or a host directory on a large drive such as `/mnt/storage/openface-seeder`).
-   If using a host bind mount, make sure UID 10001 can write to it:
+1. Storage volume: use a named Docker volume (`openface_seeder_data`) or a host
+   bind mount owned by UID 10001:
      mkdir -p /path/to/openface-seeder
      chown -R 10001:10001 /path/to/openface-seeder   # Linux host bind mount
 
-2. Detect an appropriate region label (e.g. `us-east`, `us-west`, `eu-central`,
-   `eu-north`, `ap-east`, `global`) and start the container:
+2. Start the container (pin a release tag like `v0.3.3` or build from source):
+     docker run -d \
+       --name openface-seeder \
+       --restart unless-stopped \
+       --security-opt no-new-privileges:true \
+       -p 6881:6881/tcp \
+       -p 6881:6881/udp \
+       -v openface_seeder_data:/data \
+       -e OPENFACE_API=https://openface.co \
+       -e STORAGE_BUDGET=250GB \
+       -e STRATEGY=endangered-first \
+       -e OPENFACE_REGION=global \
+       -e ENABLE_P2P=true \
+       -e ENABLE_REBALANCE=true \
+       ghcr.io/openface-ai/openface-seeder:v0.3.3
 
-   docker run -d \
-     --name openface-seeder \
-     --restart unless-stopped \
-     -p 6881:6881/tcp \
-     -p 6881:6881/udp \
-     -v openface_seeder_data:/data \
-     -e OPENFACE_API=https://openface.co \
-     -e STORAGE_BUDGET=250GB \
-     -e STRATEGY=endangered-first \
-     -e OPENFACE_REGION=global \
-     -e ENABLE_P2P=true \
-     -e ENABLE_REBALANCE=true \
-     ghcr.io/openface-ai/openface-seeder:latest
+   Optional environment variables:
+   - STORAGE_BUDGET: 50GB, 100GB, 250GB, 500GB, 2TB, 20TB
+   - STRATEGY: endangered-first (default) or tier0-only
+   - OPENFACE_REGION: us-east, us-west, eu-central, eu-north, ap-southeast, global
+   - OPENFACE_PEER_ID: optional custom node name
+   - MAX_UPLOAD_RATE: optional upload cap (e.g. 10MB)
+   - LATENCY_PAD_MS: optional P2P/DHT RTT padding range behind a VPN (e.g. 50-200)
+   - ENABLE_REBALANCE: true (default) or false
+   - TORRENT_PORT: default 6881 (TCP + UDP)
 
-   Optional tuning environment variables:
-   - `STORAGE_BUDGET`: e.g. `50GB`, `100GB`, `250GB`, `500GB`, `2TB`, `20TB`
-   - `STRATEGY`: `endangered-first` (default) or `tier0-only`
-   - `OPENFACE_PEER_ID`: optional stable custom node name
-   - `ENABLE_REBALANCE`: `true` (default) or `false`
-   - `REBALANCE_OVER_SEEDERS`: default `25`
-   - `REBALANCE_ENDANGERED_SEEDERS`: default `3`
-   - `REBALANCE_MIN_HOLD`: default `30m`
-   - `TORRENT_PORT`: default `6881` (map both TCP and UDP if port-forwarding)
-
-   Note: If `ghcr.io/openface-ai/openface-seeder:latest` cannot be pulled on an
-   unusual architecture, build cleanly from source in 30 seconds:
-     git clone https://github.com/openface-ai/openface.git
+   Build from tagged source instead of pulling a prebuilt image:
+     git clone --branch v0.3.3 --depth 1 https://github.com/openface-ai/openface.git
      cd openface
-     docker build -f deploy/Dockerfile.seeder -t openface-seeder:local .
-   and run `openface-seeder:local` with the exact same flags above.
-
-3. Firewall (Linux UFW / cloud security group, optional but improves peer count):
-   Allow inbound `6881/tcp` and `6881/udp` if the machine has a public IP.
-   (NAT/home networks still work automatically via Mainline DHT + WebSeeds.)
+     docker build -f deploy/Dockerfile.seeder -t openface-seeder:v0.3.3 .
 
 ===============================================================================
 PATH B: NATIVE STATIC BINARY (NO DOCKER)
 ===============================================================================
-1. Install the static `openface` CLI + `openface-seeder` binary (macOS/Linux, amd64/arm64, SHA-256 verified):
-     curl -fsSL https://openface.co/install.sh | OPENFACE_BINS="openface openface-seeder" sh
-     openface version
+Option 1 — Build from tagged source (Go 1.24+, pure Go, zero CGO):
+  git clone --branch v0.3.3 --depth 1 https://github.com/openface-ai/openface.git
+  cd openface
+  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface ./cmd/openface
+  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
 
-2. (Alternative — build from Go 1.24+ source, pure Go, zero CGO dependencies):
-     git clone https://github.com/openface-ai/openface.git
-     cd openface
-     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/openface-seeder ./cmd/openface-seeder
+Option 2 — Download, inspect, and run pinned SHA-256 verified installer:
+  curl -fsSL https://raw.githubusercontent.com/openface-ai/openface/v0.3.3/web/install.sh -o install.sh
+  less install.sh
+  OPENFACE_VERSION=v0.3.3 OPENFACE_BINS="openface openface-seeder" sh install.sh
+  openface version
 
-3. Run `openface-seeder` natively without Docker:
-   - Dry-run preview (writes nothing):
-       openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --dry-run --once
-   - Run continuously:
-       openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --strategy endangered-first --region global
+Run natively:
+  # Dry-run preview (writes nothing)
+  openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --dry-run --once
 
-4. Optional persistence:
-   - Linux (systemd user service): create `~/.config/systemd/user/openface-seeder.service`
-     with `ExecStart=%h/.local/bin/openface-seeder --api https://openface.co --data-dir %h/.openface-seeder --budget 100GB`,
-     then `systemctl --user enable --now openface-seeder`.
-   - macOS (launchd): create `~/Library/LaunchAgents/co.openface.seeder.plist`
-     with `RunAtLoad=true` and `KeepAlive=true`, then `launchctl load -w ...`.
+  # Run continuously
+  openface-seeder --api https://openface.co --data-dir ~/.openface-seeder --budget 100GB --strategy endangered-first --region global
+
+Optional persistence:
+- Linux (systemd user unit): ~/.config/systemd/user/openface-seeder.service
+  with ExecStart=%h/.local/bin/openface-seeder --api https://openface.co --data-dir %h/.openface-seeder --budget 100GB
+- macOS (launchd): ~/Library/LaunchAgents/co.openface.seeder.plist
 
 ===============================================================================
-PATH C: ZERO-COPY HUGGING FACE CACHE SEEDING (ZERO EXTRA DISK)
+PATH C: ZERO-COPY HUGGING FACE CACHE & PULL SEEDING (0 EXTRA DISK)
 ===============================================================================
-Ideal when `~/.cache/huggingface/hub/` already contains downloaded models!
-
-1. Install CLI:
-     curl -fsSL https://openface.co/install.sh | sh
-
-2. Dry-run scan to see discovered local snapshots (writes nothing):
+1. Preview discovered local HF snapshots (read-only):
      openface seed-hf-cache --dry-run
 
-3. Start live zero-copy seeding directly from one or more Hugging Face caches
-   (creates lightweight symlinks in ~/openface-cache-torrents/seed-links — 0
-   extra weight bytes copied, never mutates ~/.cache/huggingface/hub, verifies
-   HF LFS blob SHA-256 integrity, rejects corrupted caches, matches both full
-   and partial `from_pretrained()` caches against canonical BEP-47/BEP-52
-   swarms, auto-submits healthy unindexed repos to the witness queue, and
-   auto-joins newly indexed swarms with live heartbeats to https://openface.co):
+2. Seed existing snapshots without duplicating model weights:
      openface seed-hf-cache --api https://openface.co --out ~/openface-cache-torrents --seed
 
-   Have multiple HF cache folders across drives? Pass `--cache-dir` repeatedly
-   (or comma-separated) in ONE single node (deduplicated automatically):
+   Multiple cache folders in one node:
      openface seed-hf-cache \
        --cache-dir ~/.cache/huggingface/hub \
        --cache-dir /mnt/nvme2/hf-cache \
        --api https://openface.co --seed
 
-   (Omit `--seed` if you only want to export `.openface.torrent` files for an
-   external BitTorrent client.)
+3. Background seeding for future `openface pull` downloads:
+     openface seed on --max-upload 5MB
+     openface pull Qwen/Qwen3-0.6B-FP8 --seed
+     openface seed off   # stop anytime
 
 ===============================================================================
-PATH D: EXISTING TORRENT CLIENT WATCH-DIR HANDOFF
+PATH D: EXTERNAL BIT-TORRENT CLIENT WATCH-DIR HANDOFF
 ===============================================================================
-If the user already runs qBittorrent, Transmission, Deluge, or `aria2c`:
+For hosts already running qBittorrent, Transmission, Deluge, or aria2c:
+  docker run -d \
+    --name openface-seeder \
+    --restart unless-stopped \
+    --security-opt no-new-privileges:true \
+    -v openface_seeder_data:/data \
+    -v /path/to/torrent-client/watch:/data/watch \
+    -e OPENFACE_API=https://openface.co \
+    -e STORAGE_BUDGET=500GB \
+    -e ENABLE_P2P=false \
+    ghcr.io/openface-ai/openface-seeder:v0.3.3
 
-   docker run -d \
-     --name openface-seeder \
-     --restart unless-stopped \
-     -v openface_seeder_data:/data \
-     -v /path/to/torrent-client/watch:/data/watch \
-     -e OPENFACE_API=https://openface.co \
-     -e STORAGE_BUDGET=500GB \
-     -e ENABLE_P2P=false \
-     ghcr.io/openface-ai/openface-seeder:latest
-
-Note: In watch-dir mode (`ENABLE_P2P=false`), OpenFace only drops whole-archive
-`.torrent` files that fit completely within `STORAGE_BUDGET` (never partial
-slices) so external clients never overflow disk.
-
-===============================================================================
-PATH E: ZERO-DISK INDEXING (MULTI-TB SUBSETS) & INDEPENDENT MIRRORING
-===============================================================================
-1. Zero-disk stream-index any public Hugging Face model or dataset (uses ~64 MB
-   RAM, 0 bytes of model weights written to disk):
-     openface index-hf --repo Qwen/Qwen3-0.6B-FP8
-
-2. Index a specific prefix/language subset of a multi-TB dataset:
-     openface index-hf \
-       --type dataset \
-       --repo HuggingFaceFW/fineweb-2 \
-       --include-prefix data/eng_Latn/ \
-       --subset eng_Latn \
-       --max-archive-size 250GB
-
-   Parallel workers can index partitions simultaneously using `--part 1`, `--part 2`, ...
-
-3. Use OpenFace as a drop-in Hugging Face endpoint (zero Python code changes):
-     openface serve --addr 127.0.0.1:8081 --catalog https://openface.co
-     export HF_ENDPOINT=http://127.0.0.1:8081
-
-4. Clone and run a 100% independent mirror of the entire OpenFace catalog
-   (auto-syncs BOTH `catalog.jsonl` AND cryptographically verified `.torrent` blobs):
-   - Docker (1 command, multi-arch amd64/arm64):
-       docker run -d --name openface-mirror --restart unless-stopped \
-         --security-opt no-new-privileges:true \
-         -p 8080:8080 -v openface-mirror:/data \
-         -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
-         ghcr.io/openface-ai/openface-api:latest
-   - Native binary (no Docker):
-       curl -fsSL https://openface.co/install.sh | OPENFACE_INSTALL_ALL=1 sh
-       openface mirror-sync --upstream https://openface.co --data-dir ./openface-mirror --with-torrents
-       openface-api --data-dir ./openface-mirror --upstream-mirror https://openface.co --addr :8080
+In watch-dir mode, only whole-archive .torrent files fitting within
+STORAGE_BUDGET are written to /data/watch, and heartbeats report syncing until
+the external client completes download and announces left=0 to the tracker.
 
 ===============================================================================
-SECTION 2: MANDATORY VERIFICATION STEPS (RUN AFTER SETUP)
+PATH E: ZERO-DISK INDEXING, LOCAL HF_ENDPOINT, AND MIRRORING
 ===============================================================================
-After setting up the node, ALWAYS verify and report these concrete checks to
-the user:
+- Stream-index a public repo (~64 MB RAM, 0 disk writes):
+    openface index-hf --repo Qwen/Qwen3-0.6B-FP8
 
-1. Check node logs show adoption & budget tracking:
-     docker logs --tail 30 openface-seeder
-   Look for:
-   - `[openface-seeder] starting peer=... budget=... strategy=...`
-   - `[openface-seeder] adopted FULL ...` or `adopted SLICES [...] ...`
-   - No recurring HTTP errors or permission denied errors.
+- Index a multi-TB dataset prefix into <=250GB partitions:
+    openface index-hf \
+      --type dataset \
+      --repo HuggingFaceFW/fineweb-2 \
+      --include-prefix data/eng_Latn/ \
+      --subset eng_Latn \
+      --max-archive-size 250GB
 
-2. Check live swarm telemetry confirms active seed nodes & verified catalog:
-     curl -fsSL https://openface.co/api/v1/stats
+- Local drop-in HF_ENDPOINT proxy:
+    openface serve --addr 127.0.0.1:8081 --catalog https://openface.co
+    export HF_ENDPOINT=http://127.0.0.1:8081
 
-3. Confirm disk usage stays strictly within the user's chosen STORAGE_BUDGET:
-     df -h
-
-4. Give the user clean management commands before finishing:
-   - View live logs:    `docker logs -f openface-seeder`
-   - Change budget:     stop/rm container and recreate with updated `STORAGE_BUDGET`
-                        (keeping the same volume preserves already-seeded data!)
-   - Pause/remove node: `docker stop openface-seeder && docker rm openface-seeder`
-                        (and `docker volume rm openface_seeder_data` to free disk)
+- Independent catalog + .torrent mirror:
+    docker run -d --name openface-mirror --restart unless-stopped \
+      --security-opt no-new-privileges:true \
+      -p 8080:8080 -v openface-mirror:/data \
+      -e OPENFACE_UPSTREAM_MIRROR=https://openface.co \
+      ghcr.io/openface-ai/openface-api:v0.3.3
 
 ===============================================================================
-END OF AGENT SETUP GUIDE — https://openface.co
+POST-SETUP HEALTH CHECKS & MANAGEMENT
 ===============================================================================
+- Logs:          docker logs --tail 30 openface-seeder
+- Live stats:    curl -fsSL https://openface.co/api/v1/stats
+- Disk check:    df -h
+- CLI updates:   openface update --check
+- Stop / remove: docker stop openface-seeder && docker rm openface-seeder
+                 (and optionally: docker volume rm openface_seeder_data)

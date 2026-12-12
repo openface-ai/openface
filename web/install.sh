@@ -4,7 +4,7 @@
 # Optional env vars:
 #   OPENFACE_INSTALL_ALL=1          Install openface, openface-seeder, and openface-api
 #   OPENFACE_BINS="openface ..."    Explicit space-separated binary list to install
-#   OPENFACE_VERSION=v0.2.2         Pin a specific release tag (default: latest)
+#   OPENFACE_VERSION=v0.3.3         Pin a specific release tag (default: latest)
 #   OPENFACE_INSTALL_DIR=~/.local/bin
 set -eu
 
