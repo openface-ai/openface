@@ -100,9 +100,33 @@ func CollectDirectoryFiles(dir string) ([]FileSpec, error) {
 		return nil, err
 	}
 	sort.Slice(specs, func(i, j int) bool {
-		return specs[i].RelPath < specs[j].RelPath
+		return compareRelPath(specs[i].RelPath, specs[j].RelPath) < 0
 	})
 	return specs, nil
+}
+
+// compareRelPath orders slash-separated relative paths component by component,
+// matching a depth-first traversal of the BEP-52 v2 file tree (whose keys are
+// sorted per directory level). Comparing the joined strings instead would
+// order e.g. "20231101.be-x-old/f" before "20231101.be/f" ('-' < '/'), while
+// the file tree puts "20231101.be" before "20231101.be-x-old" — and BEP-52
+// requires the v1 "files" list to follow the file tree order.
+func compareRelPath(a, b string) int {
+	aParts := strings.Split(a, "/")
+	bParts := strings.Split(b, "/")
+	for i := 0; i < len(aParts) && i < len(bParts); i++ {
+		if c := strings.Compare(aParts[i], bParts[i]); c != 0 {
+			return c
+		}
+	}
+	switch {
+	case len(aParts) < len(bParts):
+		return -1
+	case len(aParts) > len(bParts):
+		return 1
+	default:
+		return 0
+	}
 }
 
 func collectDirectoryFilesVisited(dir string, visited map[string]bool) ([]FileSpec, error) {
@@ -195,8 +219,12 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 	for i := range sorted {
 		sorted[i].RelPath = strings.TrimPrefix(filepath.ToSlash(sorted[i].RelPath), "/")
 	}
+	// Component-wise order, not joined-string order, so the v1 "files" list
+	// below matches the v2 file tree traversal as BEP-52 requires. Padding
+	// files are inserted during the same iteration, right after the file they
+	// align, so piece alignment is unaffected by the ordering change.
 	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].RelPath < sorted[j].RelPath
+		return compareRelPath(sorted[i].RelPath, sorted[j].RelPath) < 0
 	})
 
 	var totalBytes int64
