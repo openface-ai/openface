@@ -30,6 +30,7 @@ var DefaultTrackers = []string{
 	"udp://open.stealth.si:80/announce",
 	"udp://tracker.torrent.eu.org:451/announce",
 	"udp://exodus.desync.com:6969/announce",
+	"udp://tracker.evergarden.uk:1914/announce",
 }
 
 const (
