@@ -35,26 +35,30 @@ func dashboardSystem() map[string]float64 {
 		if err != nil {
 			continue
 		}
-		for _, line := range strings.Split(string(b), "\n") {
-			v := strings.Fields(line)
-			if len(v) < 2 {
-				continue
+		addDashboardCounters(m, string(b))
+	}
+	return m
+}
+
+func addDashboardCounters(m map[string]float64, rawCounters string) {
+	for _, line := range strings.Split(rawCounters, "\n") {
+		v := strings.Fields(line)
+		if len(v) < 2 {
+			continue
+		}
+		if v[0] == "usage_usec" {
+			if n, e := strconv.ParseFloat(v[1], 64); e == nil {
+				m["cpu_usec"] = n
 			}
-			if v[0] == "usage_usec" {
-				if n, e := strconv.ParseFloat(v[1], 64); e == nil {
-					m["cpu_usec"] = n
-				}
-				continue
-			}
-			for _, field := range v[1:] {
-				key, raw, ok := strings.Cut(field, "=")
-				if ok && (key == "rios" || key == "wios") {
-					if n, e := strconv.ParseFloat(raw, 64); e == nil {
-						m[key] += n
-					}
+			continue
+		}
+		for _, field := range v[1:] {
+			key, raw, ok := strings.Cut(field, "=")
+			if ok && (key == "rios" || key == "wios" || key == "rbytes" || key == "wbytes") {
+				if n, e := strconv.ParseUint(raw, 10, 64); e == nil {
+					m[key] += float64(n)
 				}
 			}
 		}
 	}
-	return m
 }

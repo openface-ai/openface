@@ -37,18 +37,27 @@ function bytes(n) {
 const percent = (v, total) =>
   total > 0 ? number((v * 100) / total) + "%" : "—";
 const ratio = (a, b) => (b > 0 ? number(a / b) + "×" : "—");
-const rate = (v) =>
-  number((v * (prefs.units === "Mbps" ? 8 : 1)) / 1e6) + " " + prefs.units;
+function precise(value) {
+  if (!Number.isFinite(value)) return "—";
+  return value > 0 && value < 0.1
+    ? value.toLocaleString("en-US", { maximumSignificantDigits: 3 })
+    : number(value);
+}
+const bytesPerRateUnit = () => (prefs.units === "Mbps" ? 125000 : 1000000);
+function rate(v) {
+  const value = v / bytesPerRateUnit();
+  return precise(value) + " " + prefs.units;
+}
 const pair = (k, v) =>
-  `<div class="row rule wide"><small>${esc(k)}</small><b>${esc(v)}</b></div>`;
+  `<div class="row rule wide"><small>${esc(k)}${hint(k)}</small><b>${esc(v)}</b></div>`;
 const panel = (name, html) =>
-  `<section class="panel space"><h2>${esc(name)}</h2>${html}</section>`;
+  `<section class="panel space"><h2>${esc(name)}${hint(name)}</h2>${html}</section>`;
 const cards = (items) =>
   '<div class="cards">' +
   items
     .map(
       ([k, v, d], i) =>
-        `<div class="panel"><span style="color:${colors[i]}">${esc(k)}</span><div class="big">${esc(v)}</div><small>${esc(d)}</small></div>`,
+        `<div class="panel"><span style="color:${colors[i]}">${esc(k)}${hint(k)}</span><div class="big">${esc(v)}</div><small>${esc(d)}</small></div>`,
     )
     .join("") +
   "</div>";
@@ -72,8 +81,11 @@ let prefs = defaultPrefs();
 try {
   let p = JSON.parse(localStorage.openfaceDashboard);
   if (
-    [...p.order].sort().join() === prefs.order.slice().sort().join() &&
-    Array.isArray(p.hidden)
+    Array.isArray(p.order) &&
+    p.order.length === prefs.order.length &&
+    prefs.order.every((k) => p.order.includes(k)) &&
+    Array.isArray(p.hidden) &&
+    p.hidden.every((k) => prefs.order.includes(k))
   )
     prefs = p;
 } catch {}
@@ -134,6 +146,8 @@ function controls() {
         "CPU %",
         "Read IOPS",
         "Write IOPS",
+        "Read speed",
+        "Write speed",
       ]) +
       select("chart", "Chart", [
         "Area",
@@ -194,20 +208,33 @@ function navigate() {
   render();
   window.scrollTo(0, 0);
 }
-function chart(lines, labels, type = "Area") {
-  if (!labels.length) return "<p>Waiting for samples…</p>";
-  let max = Math.max(1, ...lines.flatMap((l) => l.values)),
-    n = labels.length;
+function chart(lines, labels, type = "Area", colorStart = 0) {
+  if (
+    !labels.length ||
+    lines.some((l) => l.values.some((v) => !Number.isFinite(v)))
+  )
+    return "<p>Waiting for samples…</p>";
+  const peak = Math.max(...lines.flatMap((l) => l.values));
+  const { name, fmt } = lines[0];
+  // Choose rounded steps in the displayed units, then plot raw values.
+  const unit = fmt === rate ? bytesPerRateUnit() : 1;
+  const scaleValues = chartScale(
+    peak / unit,
+    fmt === bytes || ["Connections", "Goroutines", "Samples"].includes(name),
+  );
+  const max = scaleValues.max * unit;
+  const ticks = scaleValues.ticks.map((v) => v * unit);
+  const n = labels.length;
   let legend =
     '<div class="legend">' +
     lines
       .map(
         (l, i) =>
-          `<span style="color:${colors[i]}">● ${esc(l.name)} &nbsp; ${esc(l.fmt(l.values.at(-1)))}</span>`,
+          `<span style="color:${colors[i + colorStart]}">● ${esc(l.name)}${hint(l.name)} &nbsp; ${esc(l.fmt(l.values.at(-1)))}</span>`,
       )
       .join("") +
     "</div>";
-  let axis = `<div class="row muted"><span>${esc(labels[0])}</span><span>Peak ${esc(lines[0].fmt(Math.max(...lines.flatMap((l) => l.values))))}</span><span>${esc(labels.at(-1))}</span></div>`;
+  let axis = `<div class="row muted"><span>${esc(labels[0])}</span><span>Peak${hint("Peak")} ${esc(fmt(peak))}</span><span>${esc(labels.at(-1))}</span></div>`;
   let tooltip = (i) =>
     esc(
       labels[i] +
@@ -217,6 +244,7 @@ function chart(lines, labels, type = "Area") {
   if (type === "Heatmap")
     return (
       legend +
+      `<div class="color-key">${esc(fmt(0))}<span></span>${esc(fmt(max))}</div>` +
       '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(24px,1fr));gap:4px;margin:16px 0">' +
       lines[0].values
         .map(
@@ -229,13 +257,19 @@ function chart(lines, labels, type = "Area") {
     );
   let x = (i) => (n === 1 ? 500 : (i * 1000) / (n - 1)),
     y = (v) => 202 - (198 * v) / max;
-  let svg = [4, 54, 104, 154, 202]
+  const scale = ticks
+    .map(
+      (v) => `<span style="top:${(100 * y(v)) / 210}%">${esc(fmt(v))}</span>`,
+    )
+    .join("");
+  let svg = ticks
+    .map(y)
     .map(
       (h) => `<path d="M0 ${h}h1000" stroke="#303038" stroke-dasharray="4 5"/>`,
     )
     .join("");
   lines.forEach(({ values }, j) => {
-    const c = colors[j],
+    const c = colors[j + colorStart],
       path = values
         .map((v, i) => (i ? "L" : "M") + x(i) + " " + y(v))
         .join(" ");
@@ -247,28 +281,26 @@ function chart(lines, labels, type = "Area") {
         )
         .join("");
     else
-      svg += `<defs><linearGradient id="gradient${j}" x2="0" y2="1"><stop stop-color="${c}" stop-opacity=".35"/><stop offset="1" stop-color="${c}" stop-opacity=".01"/></linearGradient></defs>${type === "Area" ? `<path d="${path}L1000 202H0Z" fill="url(#gradient${j})"/>` : ""}<path d="${path}" stroke="${c}" stroke-width="2" fill="none" vector-effect="non-scaling-stroke"/><circle cx="${x(n - 1)}" cy="${y(values.at(-1))}" r="4" fill="${c}"/>`;
+      svg += `<defs><linearGradient id="gradient${j + colorStart}" x2="0" y2="1"><stop stop-color="${c}" stop-opacity=".35"/><stop offset="1" stop-color="${c}" stop-opacity=".01"/></linearGradient></defs>${type === "Area" ? `<path d="${path}L1000 202H0Z" fill="url(#gradient${j + colorStart})"/>` : ""}<path d="${path}" stroke="${c}" stroke-width="2" fill="none" vector-effect="non-scaling-stroke"/><circle cx="${x(n - 1)}" cy="${y(values.at(-1))}" r="4" fill="${c}"/>`;
   });
   return (
     legend +
-    `<div class="plot"><svg viewBox="0 0 1000 210" preserveAspectRatio="none">${svg}${labels.map((_, i) => `<rect x="${(i * 1000) / n}" width="${1000 / n}" height="210" fill="transparent" class="hit"><title>${tooltip(i)}</title></rect>`).join("")}</svg></div>` +
+    `<div class="plot"><div class="scale">${scale}</div><svg viewBox="0 0 1000 210" preserveAspectRatio="none">${svg}${labels.map((_, i) => `<rect x="${(i * 1000) / n}" width="${1000 / n}" height="210" fill="transparent" class="hit"><title>${tooltip(i)}</title></rect>`).join("")}</svg></div>` +
     axis
   );
 }
 function table(key, headers, rows, formats = {}, limit = 0) {
   let [col, dir] = sorts[key] || [0, 1];
   if (col >= headers.length) col = 0;
-  let data = rows
-    .slice()
-    .sort(
-      (a, b) =>
-        dir *
-        (typeof a[col] === "number" && typeof b[col] === "number"
-          ? a[col] - b[col]
-          : String(a[col]).localeCompare(String(b[col]), undefined, {
-              numeric: true,
-            })),
-    );
+  let data = rows.slice().sort(
+    (a, b) =>
+      dir *
+      (typeof a[col] === "number" && typeof b[col] === "number"
+        ? a[col] - b[col]
+        : String(a[col]).localeCompare(String(b[col]), undefined, {
+            numeric: true,
+          })),
+  );
   exportsByName[key] = [headers, ...data];
   let numeric = headers.map((_, i) => typeof data[0]?.[i] === "number");
   if (!data.length) return "<p>No matching records.</p>";
@@ -279,7 +311,7 @@ function table(key, headers, rows, formats = {}, limit = 0) {
     data = data.slice(offset, offset + limit);
   }
   return (
-    `<div class="scroll"><table><thead><tr>${headers.map((h, i) => `<th class="${numeric[i] ? "num" : ""}"><button class="sort" data-action="sort" data-value="${key}:${i}">${esc(h)} ${col === i ? (dir === 1 ? "↑" : "↓") : "↕"}</button></th>`).join("")}</tr></thead><tbody>${data
+    `<div class="scroll"><table><thead><tr>${headers.map((h, i) => `<th class="${numeric[i] ? "num" : ""}"><button class="sort" data-action="sort" data-value="${key}:${i}">${esc(h)} ${col === i ? (dir === 1 ? "↑" : "↓") : "↕"}</button>${hint(key === "pivot" && i > 0 && i < headers.length - 1 ? f.value : h)}</th>`).join("")}</tr></thead><tbody>${data
       .map(
         (r) =>
           "<tr>" +
@@ -327,14 +359,24 @@ function bandwidth() {
       .map((n) => button("range", (minute === n ? "✓ " : "") + n + "m", n))
       .join("") +
     "</div>" +
-    chart(
-      ["Upload", "Download"].map((name) => ({
-        name,
-        fmt: rate,
-        values: a.map((r) => r[name.toLowerCase() + "_rate_bps"]),
-      })),
-      a.map((x) => clock(x.timestamp)),
-    ) +
+    (() => {
+      const lines = ["Upload", "Download"].map((name) => ({
+          name,
+          fmt: rate,
+          values: a.map((r) => r[name.toLowerCase() + "_rate_bps"]),
+        })),
+        labels = a.map((x) => clock(x.timestamp));
+      return (
+        (prefs.split
+          ? '<div class="split">' +
+            lines.map((l, i) => chart([l], labels, "Area", i)).join("") +
+            "</div>"
+          : chart(lines, labels)) +
+        '<div class="group tools">' +
+        button("split", prefs.split ? "Overlay charts" : "Split charts") +
+        "</div>"
+      );
+    })() +
     pair(
       "Upload limit",
       snapshot.max_upload_bps ? rate(snapshot.max_upload_bps) : "Unlimited",
@@ -352,7 +394,8 @@ function storage() {
     pair(
       "Volume used",
       percent(snapshot.disk_used_bytes, snapshot.disk_total_bytes),
-    )
+    ) +
+    diskPanel()
   );
 }
 function awards(full) {
@@ -417,7 +460,7 @@ function overview() {
     visible
       .map(
         (k, i) =>
-          `<section class="panel ${i === visible.length - 1 && i % 2 === 0 ? "full" : ""}" draggable="${editing}" data-module="${k}">${editing ? `<div class="group move">⠿ ${button("up", "Earlier", k) + button("down", "Later", k) + button("hide", "Hide", k)}</div>` : ""}<h2>${k}</h2>${blocks[k]()}</section>`,
+          `<section class="panel ${i === visible.length - 1 && i % 2 === 0 ? "full" : ""}" draggable="${editing}" data-module="${k}">${editing ? `<div class="group move">⠿ ${button("up", "Earlier", k) + button("down", "Later", k) + button("hide", "Hide", k)}</div>` : ""}<h2>${esc(k)}${hint(k)}</h2>${blocks[k]()}</section>`,
       )
       .join("") +
     "</div>"
@@ -444,7 +487,7 @@ function series(labels, values, name, fmt, mode) {
     values = values.map((v) => (total += v));
   }
   if (mode === "Histogram" && values.length) {
-    let max = Math.max(1, ...values),
+    let max = Math.max(...values) || 1,
       bins = Array(12).fill(0);
     values.forEach((x) => bins[Math.min(11, Math.floor((x / max) * 12))]++);
     labels = bins.map(
@@ -492,14 +535,22 @@ function historyView() {
       a.map((x) => clock(x.time)),
       a.map((x) => x[f.metric]),
       f.metric,
-      ["RSS", "Go heap"].includes(f.metric) ? bytes : number,
+      f.metric === "CPU %"
+        ? (v) => precise(v) + "%"
+        : f.metric.endsWith("IOPS")
+          ? (v) => precise(v) + " IOPS"
+          : f.metric.endsWith("speed")
+            ? (v) => (v < 1 ? precise(v) + " B" : bytes(v)) + "/s"
+            : ["RSS", "Go heap"].includes(f.metric)
+              ? bytes
+              : number,
       f.chart,
     );
     note =
-      "Browser session · UTC · CPU and IOPS cover the visible cgroup, potentially including other workloads. Missing counters are omitted.";
+      "Browser session · UTC · CPU and disk rates cover the visible cgroup, potentially including other workloads. Missing counters are omitted.";
     if (!a.length)
       html =
-        "<p>No samples available yet. CPU and IOPS need two readings and visible Linux cgroup v2 counters.</p>";
+        "<p>No samples available yet. CPU and disk rates need two readings and visible Linux cgroup v2 counters.</p>";
   }
   const latest = system.at(-1) || {};
   return (
@@ -775,6 +826,7 @@ function render() {
     e.scrollLeft,
     e.scrollTop,
   ]);
+  hideTip();
   el.innerHTML = views[page]();
   el.querySelectorAll(".scroll").forEach((e, i) => {
     if (scroll[i]) e.scrollTo(...scroll[i]);
@@ -784,16 +836,7 @@ function download(name) {
   let rows = exportsByName[name];
   if (!rows) return;
   let text = rows
-    .map((r) =>
-      r
-        .slice(0, rows[0].length)
-        .map((x) => {
-          let v = String(x ?? "");
-          if (typeof x === "string" && /^\s*[=+@-]/.test(v)) v = "'" + v;
-          return '"' + v.replaceAll('"', '""') + '"';
-        })
-        .join(","),
-    )
+    .map((r) => r.slice(0, rows[0].length).map(csvCell).join(","))
     .join("\r\n");
   let a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
@@ -808,7 +851,9 @@ function sample() {
   if (elapsed === 0) return;
   function diff(k) {
     let delta = current[k] - previous?.raw[k];
-    return elapsed > 0 && delta >= 0 ? delta / elapsed : null;
+    return elapsed > 0 && Number.isFinite(delta) && delta >= 0
+      ? delta / elapsed
+      : null;
   }
   let cpu = diff("cpu_usec");
   system.push({
@@ -821,6 +866,8 @@ function sample() {
     "CPU %": cpu == null ? null : cpu / 10000,
     "Read IOPS": diff("rios"),
     "Write IOPS": diff("wios"),
+    "Read speed": diff("rbytes"),
+    "Write speed": diff("wbytes"),
   });
   if (system.length > 720) system.shift();
 }
@@ -905,7 +952,7 @@ async function poll() {
       controls();
     if (
       !editing &&
-      !$("content").contains(document.activeElement) &&
+      !contentBusy($("content"), document.activeElement) &&
       !$("content").querySelector(".plot:hover") &&
       !drag
     )
@@ -930,14 +977,16 @@ function move(k, target) {
   render();
 }
 $("content").ondragstart = (e) => {
-  if (editing) drag = e.target.closest("[data-module]")?.dataset.module;
+  if (editing && e.target instanceof Element)
+    drag = e.target.closest("[data-module]")?.dataset.module;
 };
 $("content").ondragover = (e) => {
   if (drag) e.preventDefault();
 };
 $("content").ondrop = (e) => {
   e.preventDefault();
-  move(drag, e.target.closest("[data-module]")?.dataset.module);
+  if (e.target instanceof Element)
+    move(drag, e.target.closest("[data-module]")?.dataset.module);
   drag = null;
 };
 $("content").ondragend = () => (drag = null);
@@ -949,12 +998,17 @@ $("controls").oninput = (e) => {
   }
 };
 document.addEventListener("click", (e) => {
+  if (!(e.target instanceof Element)) return;
   let b = e.target.closest("[data-action]");
   if (!b) return;
   let { action, value: v } = b.dataset;
   switch (action) {
     case "export":
       return download(v);
+    case "split":
+      prefs.split = !prefs.split;
+      save();
+      break;
     case "range":
       minute = Number(v);
       break;

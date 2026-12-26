@@ -473,7 +473,7 @@ func TestLocalMilestonesPersistenceAndDashboardChart(t *testing.T) {
 	rec := httptest.NewRecorder()
 	d.MetricsHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/", nil))
 	body := rec.Body.String()
-	for _, want := range []string{"Daily Upload Delivery", "Local Milestones", "Terabyte Club", "helped deliver"} {
+	for _, want := range []string{"Daily Upload Delivery", `class="daily-scale"`, `<span>0 B</span>`, "Local Milestones", "Terabyte Club", "helped deliver"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("local dashboard missing %q", want)
 		}

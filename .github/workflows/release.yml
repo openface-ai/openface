@@ -91,6 +91,8 @@ jobs:
           node --check web/guides.js
           node --check pkg/localui/app.js
           node --check pkg/seeder/dashboard/app.js
+          node --check pkg/seeder/dashboard/insights.js
+          node --test scripts/test-seeder-dashboard.cjs
           node scripts/check-i18n.js
           python3 -m py_compile deploy/windows/render_manifests.py deploy/homebrew/render_formula.py python/scripts/build_wheels.py
           python3 -c "import xml.etree.ElementTree as ET, json; ET.parse('deploy/nas/unraid-openface-seeder.xml'); json.load(open('spec/test_vectors.json')); json.load(open('spec/manifest.v1.schema.json'))"

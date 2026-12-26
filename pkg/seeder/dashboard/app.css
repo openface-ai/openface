@@ -507,10 +507,31 @@ nav button {
   margin: 23px 0 12px;
 }
 .scale {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
+  display: grid;
+  flex: none;
+  color: var(--dim);
+  font-size: 11px;
+  white-space: nowrap;
   text-align: right;
+}
+.scale span {
+  grid-area: 1/1;
+  position: relative;
+  height: fit-content;
+  transform: translateY(-50%);
+}
+.color-key {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--dim);
+}
+.color-key span {
+  width: min(40%, 180px);
+  height: 8px;
+  border-radius: 4px;
+  background: linear-gradient(to right, rgba(56, 189, 248, 0.08), var(--blue));
 }
 .plot svg {
   min-width: 0;
@@ -605,7 +626,7 @@ table th.num {
 table .sort {
   display: inline-block;
   text-align: inherit;
-  width: 100%;
+  width: auto;
   font-size: 12px;
   padding: 4px 0;
 }
@@ -749,6 +770,100 @@ td button.link {
     height: 170px;
   }
 }
-[hidden]{display:none!important}
-#content .legend{overflow-wrap:anywhere}
-#controls select{max-width:min(100%,340px)}
+[hidden] {
+  display: none !important;
+}
+#content .legend {
+  overflow-wrap: anywhere;
+}
+#controls select {
+  max-width: min(100%, 340px);
+}
+
+.info {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  margin-left: 6px;
+  vertical-align: middle;
+  font: 600 11px Georgia;
+  color: #a6b1be;
+  background: none;
+  border: 1px solid #636b78;
+  border-radius: 50%;
+  cursor: help;
+}
+.info:hover,
+.info:focus-visible {
+  border-color: var(--blue);
+  color: var(--blue);
+}
+#explain {
+  position: fixed;
+  z-index: 10;
+  max-width: min(315px, 94vw);
+  border: 1px solid #434d5e;
+  border-radius: 10px;
+  padding: 14px;
+  background: #202631;
+  box-shadow: 0 12px 45px #0009;
+  color: #d7dce4;
+  pointer-events: none;
+  font-size: 13px;
+}
+#explain p {
+  margin: 7px 0;
+  color: #fff;
+}
+#explain strong {
+  color: var(--blue);
+}
+th {
+  white-space: nowrap;
+}
+.disk-io {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 10px;
+}
+.disk-io div {
+  background: #1a1b21;
+  border-radius: 8px;
+  padding: 9px 12px;
+}
+.disk-io b {
+  display: block;
+  margin: 3px 0;
+  font-size: 18px;
+}
+.split .plot svg {
+  height: 104px;
+}
+#modules .ring {
+  height: 134px;
+  width: 134px;
+}
+#modules .ring svg {
+  width: 100%;
+  height: 100%;
+}
+#modules .ring b {
+  font-size: 18px;
+}
+#modules .ring small {
+  display: inline-block;
+  max-width: 100px;
+}
+@media (max-width: 780px) {
+  .info {
+    height: 19px;
+    width: 19px;
+  }
+  .disk-io div {
+    padding: 8px;
+  }
+}

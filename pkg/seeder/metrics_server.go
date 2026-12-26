@@ -442,16 +442,12 @@ func (d *Daemon) MetricsHandler() http.Handler {
 			}
 		}
 		var chartBars strings.Builder
+		dayCeiling := max(maxDayUp, 2)
+		if dayCeiling < 2000 {
+			dayCeiling += dayCeiling % 2 // Keep the midpoint at a whole byte.
+		}
 		for _, pt := range st.RecentDaily {
-			hPct := 4.0
-			if maxDayUp > 0 && pt.Uploaded > 0 {
-				hPct = float64(pt.Uploaded) * 100 / float64(maxDayUp)
-				if hPct < 8 {
-					hPct = 8
-				}
-			} else if pt.Uploaded == 0 {
-				hPct = 3
-			}
+			hPct := float64(pt.Uploaded) * 100 / float64(dayCeiling)
 			cls := "cfill"
 			if pt.Uploaded == 0 {
 				cls = "cfill empty"
@@ -708,7 +704,11 @@ main{padding:28px 0 48px}
 .panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:14px}
 .panel-head h2{margin:0;font-size:.95rem;font-weight:650;letter-spacing:-.015em}
 .panel-head-right{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.chart{display:flex;align-items:stretch;gap:6px;height:132px;padding-top:6px}
+.daily-frame{display:flex;gap:8px}
+.daily-scale{height:100px;margin-top:6px;display:flex;flex-direction:column;justify-content:space-between;align-items:flex-end;white-space:nowrap;font: .66rem/1 var(--mono);color:var(--text-muted)}
+.daily-scale span:first-child{transform:translateY(-50%%)}
+.daily-scale span:last-child{transform:translateY(50%%)}
+.chart{flex:1;min-width:0;display:flex;align-items:stretch;gap:6px;height:132px;padding-top:6px}
 .ccol{flex:1;display:flex;flex-direction:column;align-items:center;gap:7px;min-width:0}
 .ctrack{width:100%%;height:100px;display:flex;align-items:flex-end;background:var(--surface);border:1px solid var(--border);border-radius:6px;overflow:hidden;padding:1px}
 .cfill{width:100%%;background:linear-gradient(180deg,var(--safe),rgba(34,197,94,.72));border-radius:4px 4px 2px 2px;transition:opacity .12s ease}
@@ -845,7 +845,7 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
         <h2>Daily Upload Delivery (Last 14 Days · UTC)</h2>
         <span class="mono-sm muted">%s</span>
       </div>
-      <div class="chart">%s</div>
+      <div class="daily-frame"><div class="daily-scale"><span>%s</span><span>%s</span><span>0 B</span></div><div class="chart">%s</div></div>
     </section>
 
     <section class="panel">
@@ -910,6 +910,8 @@ footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--border);font-
 			diskPanelHTML,
 			bwChartHTML,
 			html.EscapeString(chartMeta),
+			html.EscapeString(formatHumanBytes(dayCeiling)),
+			html.EscapeString(formatHumanBytes(dayCeiling / 2)),
 			chartBars.String(),
 			earnedCount,
 			len(snap.Milestones),

@@ -26,7 +26,7 @@ func TestInteractiveDashboard(t *testing.T) {
 		h.ServeHTTP(w, r)
 		return w
 	}
-	for _, p := range []string{"/dashboard", "/dashboard/app.css", "/dashboard/app.js", "/api/dashboard"} {
+	for _, p := range []string{"/dashboard", "/dashboard/app.css", "/dashboard/app.js", "/dashboard/insights.js", "/api/dashboard"} {
 		w := get("GET", p, "")
 		if w.Code != 200 || w.Body.Len() == 0 || w.Header().Get("Cache-Control") != "no-store" {
 			t.Fatalf("bad response %s: %d", p, w.Code)
@@ -101,7 +101,7 @@ func TestDashboardRequestBoundaries(t *testing.T) {
 	}
 	defer d.Close()
 	h := d.MetricsHandler()
-	for _, path := range []string{"/dashboard", "/dashboard/app.js", "/dashboard/app.css", "/api/dashboard"} {
+	for _, path := range []string{"/dashboard", "/dashboard/app.js", "/dashboard/insights.js", "/dashboard/app.css", "/api/dashboard"} {
 		for _, tc := range []struct {
 			name, method, host, origin, site string
 			status                           int
@@ -124,5 +124,13 @@ func TestDashboardRequestBoundaries(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDashboardDiskCounters(t *testing.T) {
+	m := map[string]float64{}
+	addDashboardCounters(m, "8:0 rbytes=10 wbytes=20 rios=3 wios=5 discard=1\n8:1 wios=1 rios=7 wbytes=2 rbytes=11\n8:2 rios=-4 wbytes=bad rbytes=NaN")
+	if len(m) != 4 || m["rbytes"] != 21 || m["wbytes"] != 22 || m["rios"] != 10 || m["wios"] != 6 {
+		t.Fatalf("unexpected counters %v", m)
 	}
 }

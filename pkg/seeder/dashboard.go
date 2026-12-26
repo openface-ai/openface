@@ -46,7 +46,7 @@ func (d *Daemon) registerDashboard(mux *http.ServeMux) {
 	// One bounded inventory scan per interval across all browser tabs.
 	var mu sync.Mutex
 	var snapshot dashboardData
-	for route, asset := range map[string]string{"/dashboard": "index.html", "/dashboard/app.js": "app.js", "/dashboard/app.css": "app.css", "/api/dashboard": ""} {
+	for route, asset := range map[string]string{"/dashboard": "index.html", "/dashboard/app.js": "app.js", "/dashboard/insights.js": "insights.js", "/dashboard/app.css": "app.css", "/api/dashboard": ""} {
 		mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				http.Error(w, "method not allowed", 405)
@@ -57,7 +57,7 @@ func (d *Daemon) registerDashboard(mux *http.ServeMux) {
 			h.Set("X-Content-Type-Options", "nosniff")
 			h.Set("Referrer-Policy", "no-referrer")
 			h.Set("Content-Security-Policy", "default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-			h.Set("Content-Type", map[string]string{"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "app.css": "text/css; charset=utf-8", "": "application/json"}[asset])
+			h.Set("Content-Type", map[string]string{"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "insights.js": "text/javascript; charset=utf-8", "app.css": "text/css; charset=utf-8", "": "application/json"}[asset])
 			if r.Method == http.MethodHead {
 				return
 			}

@@ -44,9 +44,10 @@ If the page does not open, check the listener in the startup log. Empty `OPENFAC
 
 The **Overview** above shows the current payload rate, today’s transfers in UTC, peer connections summed across torrents and lifetime upload divided by download. A dash indicates a missing denominator or unavailable measurement. A peer connected to several torrents can appear several times.
 
-- Choose **1m**, **5m** or **15m** and hover over the graph for paired samples.
+- Choose **1m**, **5m** or **15m** and hover over the graph for paired samples. **Split charts** gives upload and download independent Y-axis scales. **Overlay charts** puts them back on a shared scale.
+- Hover over, focus or tap an **ⓘ** for a definition and example. Press Escape to dismiss it.
 - **Pause feed** freezes the display. Seeding continues. Resume to request fresh data.
-- **Storage** compares committed bytes with the pledge. Volume free space and the minimum reserve describe the underlying filesystem.
+- **Storage** compares committed bytes with the pledge. Volume free space and the minimum reserve describe the underlying filesystem. Disk activity shows read and write operations per second (IOPS) and bytes per second after two Linux cgroup v2 readings. Dashes indicate unavailable counters.
 - The header shows the last successful update. Failed requests leave the last good view available and trigger a retry.
 
 ### Arrange your overview
@@ -67,7 +68,7 @@ Choose **Heatmap** to spot busy intervals. Read left to right in chronological o
 | Live upload and download | Up to 15 minutes from daemon memory. Restarting clears the window. |
 | Connections, Go heap and goroutines | Up to 720 successful samples per open dashboard tab. |
 | Resident memory | Linux process RSS when available. |
-| CPU and IOPS | Deltas between Linux cgroup v2 readings. CPU uses 100% per core. IOPS sum operations across reported devices. The visible cgroup may include other workloads. |
+| CPU, IOPS and disk throughput | Deltas between Linux cgroup v2 readings. CPU uses 100% per core. IOPS sum operations across reported devices. The visible cgroup may include other workloads. |
 | File comparison | Up to 720 in-memory samples per selected file. Shared times only. Closing or reloading the tab clears them. |
 
 System rates need two readings. Pausing, hiding the tab or losing connectivity can leave gaps. Device counters, torrent payload and logical file size measure different things.
