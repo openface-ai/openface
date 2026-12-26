@@ -40,8 +40,8 @@ import (
 // Config configures the embedded OpenFace BitTorrent P2P swarm client.
 type Config struct {
 	DataDir                string
-	ListenPort             int           // 0 = ephemeral port
-	Seed                   bool          // Continue seeding pieces back to the swarm
+	ListenPort             int  // 0 = ephemeral port
+	Seed                   bool // Continue seeding pieces back to the swarm
 	DisableDHT             bool
 	DisableWebSeeds        bool          // Disable BEP-19 HTTP WebSeeds (e.g. untrusted raw magnet pulls)
 	DisableUPnP            bool          // Disable automatic UPnP port forwarding
@@ -126,6 +126,10 @@ type Engine struct {
 
 	// webSeedTracker counts HTTP response body bytes streamed through safeWebSeedRoundTripper.
 	webSeedTracker *webSeedByteTracker
+	// webSeedCancel aborts any shared in-flight WebSeed range coalescing fetches on Engine.Close.
+	webSeedCancel        context.CancelFunc
+	webSeedRedirectCache *webSeedRedirectCache
+	webSeedRangeCache    *webSeedRangeCache
 	// incomingPeers tracks accepted inbound BitTorrent peer handshakes (NAT reachability proof).
 	incomingPeers *atomic.Int64
 
@@ -331,7 +335,16 @@ func NewEngine(cfg Config) (*Engine, error) {
 	tc.HTTPUserAgent = "openface-p2p/1.0 (+https://openface.co)"
 
 	wsTracker := newWebSeedByteTracker()
-	webRT := safeWebSeedRoundTripper{inner: baseWebTransport, tracker: wsTracker, hfMirrors: hfMirrors}
+	wsCtx, wsCancel := context.WithCancel(context.Background())
+	wsRedirectCache := newWebSeedRedirectCache()
+	wsRangeCache := newWebSeedRangeCache(wsCtx)
+	webRT := safeWebSeedRoundTripper{
+		inner:         baseWebTransport,
+		tracker:       wsTracker,
+		hfMirrors:     hfMirrors,
+		redirectCache: wsRedirectCache,
+		rangeCache:    wsRangeCache,
+	}
 	tc.WebTransport = webRT
 	// Guard HTTP/HTTPS and UDP tracker resolution/dialing against DNS-rebinding & private IP SSRF.
 	if trackerHTTPTransport != nil {
@@ -449,6 +462,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 
 	cl, err := torrent.NewClient(tc)
 	if err != nil {
+		wsCancel()
 		if defaultStorage != nil {
 			_ = defaultStorage.Close()
 		}
@@ -456,33 +470,42 @@ func NewEngine(cfg Config) (*Engine, error) {
 	}
 
 	eng := &Engine{
-		client:          cl,
-		dataDir:         cfg.DataDir,
-		upnpEnabled:     !cfg.DisableUPnP,
-		uploadLimiter:   upLimiter,
-		downloadLimiter: downLimiter,
-		maxUpBps:        initUp,
-		maxDownBps:      initDown,
-		webSeedTracker:  wsTracker,
-		incomingPeers:   incomingPeers,
-		fsProbe:         fsProbe,
-		noSeekData:      !fsProbe.SupportsSeekData,
-		defaultStorage:  defaultStorage,
-		ownedStorages:   make(map[string]storage.ClientImplCloser),
-		replaceTrackers: replaceTrackers,
-		extraTrackers:   extraTrackers,
-		hfMirrors:       hfMirrors,
-		disableWebSeeds: cfg.DisableWebSeeds,
-		webTransport:    webRT,
-		directP2PDial:       tc.DialForPeerConns,
-		socks5P2PActive:     socks5P2P,
-		p2pProxyURL:         p2pProxyRaw,
-		p2pProxyScheme:      p2pProxyScheme,
-		trackerProxyURL:     effectiveTrackerProxyRaw,
-		trackerProxyScheme:  trackerProxyScheme,
-		udpProxyUnsupported: udpProxyUnsupported,
-		trackerListenPacket: tc.TrackerListenPacket,
-		trackerProbes:       make(map[string]cachedTrackerProbe),
+		client:               cl,
+		dataDir:              cfg.DataDir,
+		upnpEnabled:          !cfg.DisableUPnP,
+		uploadLimiter:        upLimiter,
+		downloadLimiter:      downLimiter,
+		maxUpBps:             initUp,
+		maxDownBps:           initDown,
+		webSeedTracker:       wsTracker,
+		webSeedCancel:        wsCancel,
+		webSeedRedirectCache: wsRedirectCache,
+		webSeedRangeCache:    wsRangeCache,
+		incomingPeers:        incomingPeers,
+		fsProbe:              fsProbe,
+		noSeekData:           !fsProbe.SupportsSeekData,
+		defaultStorage:       defaultStorage,
+		ownedStorages:        make(map[string]storage.ClientImplCloser),
+		replaceTrackers:      replaceTrackers,
+		extraTrackers:        extraTrackers,
+		hfMirrors:            hfMirrors,
+		disableWebSeeds:      cfg.DisableWebSeeds,
+		webTransport:         webRT,
+		directP2PDial:        tc.DialForPeerConns,
+		socks5P2PActive:      socks5P2P,
+		p2pProxyURL:          p2pProxyRaw,
+		p2pProxyScheme:       p2pProxyScheme,
+		trackerProxyURL:      effectiveTrackerProxyRaw,
+		trackerProxyScheme:   trackerProxyScheme,
+		udpProxyUnsupported:  udpProxyUnsupported,
+		trackerListenPacket:  tc.TrackerListenPacket,
+		trackerProbes:        make(map[string]cachedTrackerProbe),
+	}
+	wsRangeCache.downLimitBps = func() int64 {
+		eng.rateMu.Lock()
+		bps := eng.maxDownBps
+		eng.rateMu.Unlock()
+		return bps
 	}
 	if socks5P2P && p2pSOCKSDial != nil {
 		cl.AddDialer(&socks5PeerDialer{
@@ -621,11 +644,22 @@ func (e *Engine) Close() {
 	if e == nil {
 		return
 	}
+	if e.webSeedCancel != nil {
+		e.webSeedCancel()
+	}
 	for _, l := range e.extraLnrs {
 		_ = l.Close()
 	}
 	if e.client != nil {
 		e.client.Close()
+	}
+	// Clear WebSeed caches AFTER client.Close() so active WebSeed workers cannot repopulate
+	// entries during shutdown.
+	if e.webSeedRangeCache != nil {
+		e.webSeedRangeCache.Clear()
+	}
+	if e.webSeedRedirectCache != nil {
+		e.webSeedRedirectCache.Clear()
 	}
 	e.storageMu.Lock()
 	defStorage := e.defaultStorage
@@ -960,9 +994,11 @@ func (c *countingReadCloser) Close() error {
 }
 
 type safeWebSeedRoundTripper struct {
-	inner     http.RoundTripper
-	tracker   *webSeedByteTracker
-	hfMirrors []string
+	inner         http.RoundTripper
+	tracker       *webSeedByteTracker
+	hfMirrors     []string
+	redirectCache *webSeedRedirectCache
+	rangeCache    *webSeedRangeCache
 }
 
 func (rt safeWebSeedRoundTripper) wrapCountingBody(resp *http.Response, urls ...*url.URL) *http.Response {
@@ -996,6 +1032,185 @@ func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 			return ""
 		}())
 	}
+	// Backwards-compatible single-hop mode when neither cache is enabled (e.g. direct unit tests).
+	if rt.redirectCache == nil && rt.rangeCache == nil {
+		resp, sentURL, err := rt.roundTripSingleHop(req)
+		if err != nil {
+			return resp, err
+		}
+		return rt.wrapCountingBody(resp, req.URL, sentURL), nil
+	}
+
+	// Issue #55: coalesce tiny Range requests (< 1 MiB) via bounded aligned read-ahead buffer.
+	if resp, handled, err := rt.roundTripCoalescedRange(req); handled {
+		return resp, err
+	}
+
+	// Issue #56: resolve/reuse cached redirect target in memory with TTL + transparent refresh.
+	resp, sentURL, err := rt.roundTripResolvedRaw(req)
+	if err != nil {
+		return resp, err
+	}
+	return rt.wrapCountingBody(resp, req.URL, sentURL), nil
+}
+
+// roundTripResolvedRaw executes a WebSeed request with in-memory redirect target reuse
+// (Issue #56), following up to maxWebSeedRedirects hops on cache miss and automatically
+// invalidating + retrying via the original WebSeed URL if a cached target expires or fails.
+func (rt safeWebSeedRoundTripper) roundTripResolvedRaw(req *http.Request) (*http.Response, *url.URL, error) {
+	// Delegate non-GET/HEAD or body-bearing requests to single-hop mode so http.Client.Do
+	// preserves full RFC 9110 method rewriting, GetBody replay, and CheckRedirect semantics.
+	if (req.Method != http.MethodGet && req.Method != http.MethodHead) || hasRequestBody(req) {
+		return rt.roundTripSingleHop(req)
+	}
+
+	originKey := req.URL.String()
+	cacheEligible := rt.redirectCache != nil &&
+		req.Method == http.MethodGet &&
+		req.Response == nil &&
+		req.Header.Get("Authorization") == "" &&
+		req.Header.Get("Proxy-Authorization") == "" &&
+		req.Header.Get("Cookie") == ""
+
+	// Fast path: reuse cached final CDN URL directly (0 redirect RTTs).
+	if cacheEligible {
+		if target, ok := rt.redirectCache.Get(originKey); ok {
+			targetStr := target.String()
+			if isSafePublicWebSeed(targetStr) {
+				clone := req.Clone(req.Context())
+				clone.URL = target
+				clone.Host = target.Host
+				clone.Header.Del("Authorization")
+				clone.Header.Del("Proxy-Authorization")
+				clone.Header.Del("Referer")
+				clone.Header.Del("Cookie")
+				resp, err := rt.inner.RoundTrip(clone)
+				if err == nil && resp != nil {
+					if isCacheableWebSeedSuccess(req, resp) {
+						if resp.Request == nil {
+							resp.Request = clone
+						}
+						return resp, target, nil
+					}
+					// On transient rate-limit/overload (429/503) or Range-specific 416, preserve
+					// the healthy cached redirect target and return directly without amplifying
+					// load against origin/mirror redirectors.
+					if resp.StatusCode == http.StatusTooManyRequests ||
+						resp.StatusCode == http.StatusServiceUnavailable ||
+						resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+						if resp.Request == nil {
+							resp.Request = clone
+						}
+						return resp, target, nil
+					}
+				}
+				closeWebSeedResponseBody(resp, false)
+				// Do not evict a healthy cached CDN target on routine caller context cancellation
+				// (anacrolix/torrent routinely cancels active WebSeed requests on priority shifts),
+				// whereas DeadlineExceeded against a hung CDN SHOULD evict before returning.
+				if errors.Is(req.Context().Err(), context.Canceled) {
+					return nil, nil, req.Context().Err()
+				}
+				rt.redirectCache.DeleteIfMatches(originKey, targetStr)
+				if req.Context().Err() != nil {
+					return nil, nil, req.Context().Err()
+				}
+			} else {
+				rt.redirectCache.DeleteIfMatches(originKey, targetStr)
+			}
+		}
+	}
+
+	// Hop-by-hop redirect resolution preserving full SSRF, --hf-mirrors, and Referer guards.
+	curReq := req
+	for hop := 0; hop <= maxWebSeedRedirects; hop++ {
+		resp, sentURL, err := rt.roundTripSingleHop(curReq)
+		if err != nil || resp == nil {
+			return resp, sentURL, err
+		}
+		if isWebSeedRedirectStatus(resp.StatusCode) {
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if loc != "" {
+				if hop == maxWebSeedRedirects {
+					closeWebSeedResponseBody(resp, false)
+					return nil, nil, fmt.Errorf("p2p: stopped after %d WebSeed redirects", maxWebSeedRedirects)
+				}
+				baseURL := sentURL
+				if resp.Request != nil && resp.Request.URL != nil {
+					baseURL = resp.Request.URL
+				}
+				if baseURL == nil {
+					baseURL = curReq.URL
+				}
+				nextURL, perr := baseURL.Parse(loc)
+				if perr == nil {
+					nextURL.Fragment = ""
+				}
+				if perr != nil || !isSafePublicWebSeed(nextURL.String()) {
+					closeWebSeedResponseBody(resp, false)
+					return nil, nil, fmt.Errorf("p2p: blocked unsafe WebSeed redirect target %q", fastfetch.RedactURLForLog(loc))
+				}
+				closeWebSeedResponseBody(resp, true)
+				nextReq := curReq.Clone(curReq.Context())
+				nextReq.URL = nextURL
+				nextReq.Host = nextURL.Host
+				nextReq.Response = resp
+				nextReq.Header.Del("Referer")
+				// Strip credentials whenever the redirect leaves curReq's host OR baseURL's host
+				// OR when roundTripSingleHop rewrote curReq onto a different host (e.g. an HF
+				// origin rewritten to --hf-mirrors returning a same-host relative redirect).
+				if !strings.EqualFold(curReq.URL.Host, nextURL.Host) ||
+					!strings.EqualFold(baseURL.Host, nextURL.Host) ||
+					(sentURL != nil && !strings.EqualFold(curReq.URL.Host, sentURL.Host)) {
+					nextReq.Header.Del("Authorization")
+					nextReq.Header.Del("Proxy-Authorization")
+					nextReq.Header.Del("Cookie")
+				}
+				curReq = nextReq
+				continue
+			}
+		}
+
+		// Final non-redirect response: cache resolved target when we followed >= 1 redirect
+		// using the exact same acceptance predicate as the fast path (prevents cache thrashing
+		// on Range-ignoring or chunked 200 OK targets).
+		if cacheEligible && hop > 0 &&
+			isCacheableWebSeedSuccess(req, resp) &&
+			sentURL != nil && sentURL.String() != originKey && isSafePublicWebSeed(sentURL.String()) {
+			if ttl := computeWebSeedRedirectTTL(sentURL, rt.redirectCache.now()); ttl > 0 {
+				rt.redirectCache.Put(originKey, sentURL, ttl)
+			}
+		}
+		return resp, sentURL, nil
+	}
+	return nil, nil, fmt.Errorf("p2p: stopped after %d WebSeed redirects", maxWebSeedRedirects)
+}
+
+func isCacheableWebSeedSuccess(req *http.Request, resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	if resp.StatusCode == http.StatusPartialContent {
+		return true
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	if req == nil || req.Header.Get("Range") == "" {
+		return true
+	}
+	return resp.ContentLength >= 0 && resp.ContentLength <= maxWebSeedRangeOK200Bytes
+}
+
+func (rt safeWebSeedRoundTripper) roundTripSingleHop(req *http.Request) (*http.Response, *url.URL, error) {
+	if req == nil || req.URL == nil || !isSafePublicWebSeed(req.URL.String()) {
+		return nil, nil, fmt.Errorf("p2p: blocked unsafe WebSeed URL %q", func() string {
+			if req != nil && req.URL != nil {
+				return fastfetch.RedactURLForLog(req.URL.String())
+			}
+			return ""
+		}())
+	}
 	// When --hf-mirrors is configured, rewrite any direct huggingface.co / hf.co WebSeed
 	// request (including 302 redirects from openface.co/ws/...) straight to the configured
 	// mirror(s) without dialing the unreachable/DNS-poisoned origin (Issue #49). Every byte
@@ -1005,6 +1220,7 @@ func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 	if len(rt.hfMirrors) > 0 && fastfetch.IsHFOriginURL(req.URL) && !rt.redirectedToOriginByMirror(req) {
 		mirrorURLs := fastfetch.RewriteHFOriginURLToMirrors(req.URL, rt.hfMirrors)
 		var lastResp *http.Response
+		var lastSent *url.URL
 		var lastErr error
 		triedAny := false
 		allUnauthorized := true
@@ -1031,22 +1247,28 @@ func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 			clone.Header.Del("Cookie")
 			resp, err := rt.inner.RoundTrip(clone)
 			if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 400 {
-				return rt.wrapCountingBody(resp, req.URL, mURL), nil
+				if resp.Request == nil {
+					resp.Request = clone
+				}
+				return resp, mURL, nil
 			}
 			if err != nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
 				allUnauthorized = false
 			}
-			lastResp, lastErr = resp, err
+			if resp != nil && resp.Request == nil {
+				resp.Request = clone
+			}
+			lastResp, lastSent, lastErr = resp, mURL, err
 		}
 		if triedAny {
 			if lastErr != nil {
 				if lastResp != nil && lastResp.Body != nil {
 					_ = lastResp.Body.Close()
 				}
-				return nil, lastErr
+				return nil, nil, lastErr
 			}
 			normalizeAnonymousWebSeedUnauthorized(lastResp, allUnauthorized)
-			return rt.wrapCountingBody(lastResp, req.URL), nil
+			return lastResp, lastSent, nil
 		}
 	}
 	// Strip Referer on all WebSeed requests (and Authorization / Proxy-Authorization / Cookie
@@ -1067,10 +1289,13 @@ func (rt safeWebSeedRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 	}
 	resp, err := rt.inner.RoundTrip(outReq)
 	if err != nil {
-		return resp, err
+		return resp, outReq.URL, err
+	}
+	if resp != nil && resp.Request == nil {
+		resp.Request = outReq
 	}
 	normalizeAnonymousWebSeedUnauthorized(resp, outReq.Header.Get("Authorization") == "")
-	return rt.wrapCountingBody(resp, req.URL), nil
+	return resp, outReq.URL, nil
 }
 
 // normalizeAnonymousWebSeedUnauthorized maps HTTP 401 Unauthorized on unauthenticated
@@ -1088,7 +1313,7 @@ func normalizeAnonymousWebSeedUnauthorized(resp *http.Response, anonymous bool) 
 func (rt safeWebSeedRoundTripper) redirectedToOriginByMirror(req *http.Request) bool {
 	toOrigin := false
 	for r := req; r.Response != nil && r.Response.Request != nil; r = r.Response.Request {
-		loc, err := url.Parse(r.Response.Header.Get("Location"))
+		loc, err := url.Parse(strings.TrimSpace(r.Response.Header.Get("Location")))
 		if err == nil && loc.Host != "" && fastfetch.IsHFOriginURL(r.URL) {
 			toOrigin = true
 		}
