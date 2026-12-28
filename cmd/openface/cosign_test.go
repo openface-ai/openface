@@ -63,7 +63,7 @@ func TestRepackAndVerifyCoSignRefusesTamperedBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("repackManifestFromDir intact: %v", err)
 	}
-	att, err := verifyAndCoSignManifest(m, repacked, "independent-lab-witness", priv)
+	att, err := verifyAndCoSignManifest(m, repacked, "independent-lab-witness", localSigner(priv))
 	if err != nil {
 		t.Fatalf("verifyAndCoSignManifest intact: %v", err)
 	}
@@ -82,7 +82,11 @@ func TestRepackAndVerifyCoSignRefusesTamperedBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("repackManifestFromDir tampered: %v", err)
 	}
-	if _, err := verifyAndCoSignManifest(m, repackedBad, "independent-lab-witness", priv); err == nil {
+	unexpectedSign := func(manifest.Manifest, string) (manifest.Attestation, error) {
+		t.Fatal("called signer before checking model bytes")
+		return manifest.Attestation{}, nil
+	}
+	if _, err := verifyAndCoSignManifest(m, repackedBad, "independent-lab-witness", unexpectedSign); err == nil {
 		t.Fatal("expected verifyAndCoSignManifest to refuse signing 1-byte tampered directory")
 	}
 
@@ -101,19 +105,19 @@ func TestRepackAndVerifyCoSignRefusesTamperedBytes(t *testing.T) {
 	// 4. Forged Security.Status="safe" on a manifest with .py file -> MUST fail verifyAndCoSignManifest!
 	mForgedSec := m
 	mForgedSec.Security = manifest.SecurityAudit{Status: "caution_python_code", HasPythonCode: true}
-	if _, err := verifyAndCoSignManifest(mForgedSec, repacked, "independent-lab-witness", priv); err == nil {
+	if _, err := verifyAndCoSignManifest(mForgedSec, repacked, "independent-lab-witness", localSigner(priv)); err == nil {
 		t.Fatal("expected verifyAndCoSignManifest to reject mismatched SecurityAudit")
 	}
 
 	// 5. Forged TotalSizeBytes -> MUST fail!
 	mBadTotal := m
 	mBadTotal.TotalSizeBytes = packRes.TotalBytes + 123
-	if _, err := verifyAndCoSignManifest(mBadTotal, repacked, "independent-lab-witness", priv); err == nil {
+	if _, err := verifyAndCoSignManifest(mBadTotal, repacked, "independent-lab-witness", localSigner(priv)); err == nil {
 		t.Fatal("expected verifyAndCoSignManifest to reject mismatched TotalSizeBytes")
 	}
 
 	// 6. Invalid witness ID with control chars -> MUST fail!
-	if _, err := verifyAndCoSignManifest(m, repacked, "bad\nwitness", priv); err == nil {
+	if _, err := verifyAndCoSignManifest(m, repacked, "bad\nwitness", localSigner(priv)); err == nil {
 		t.Fatal("expected verifyAndCoSignManifest to reject newline in witnessID")
 	}
 }
@@ -227,7 +231,7 @@ func TestCoSignDualProfileV1_0AndV1_1FromDirAndHF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("repackManifestFromDir v1.1: %v", err)
 	}
-	attDirV11, err := verifyAndCoSignManifest(mV11, repackedDirV11, "witness-v11-dir", priv)
+	attDirV11, err := verifyAndCoSignManifest(mV11, repackedDirV11, "witness-v11-dir", localSigner(priv))
 	if err != nil {
 		t.Fatalf("verifyAndCoSignManifest v1.1 dir: %v", err)
 	}
@@ -240,7 +244,7 @@ func TestCoSignDualProfileV1_0AndV1_1FromDirAndHF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("repackManifestFromHF v1.1: %v", err)
 	}
-	attHFV11, err := verifyAndCoSignManifest(mV11, repackedHFV11, "witness-v11-hf", priv)
+	attHFV11, err := verifyAndCoSignManifest(mV11, repackedHFV11, "witness-v11-hf", localSigner(priv))
 	if err != nil {
 		t.Fatalf("verifyAndCoSignManifest v1.1 hf: %v", err)
 	}
@@ -265,7 +269,7 @@ func TestCoSignDualProfileV1_0AndV1_1FromDirAndHF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("repackManifestFromDir v1.0: %v", err)
 	}
-	attDirV10, err := verifyAndCoSignManifest(mV10, repackedDirV10, "witness-v10-dir", priv)
+	attDirV10, err := verifyAndCoSignManifest(mV10, repackedDirV10, "witness-v10-dir", localSigner(priv))
 	if err != nil {
 		t.Fatalf("verifyAndCoSignManifest v1.0 dir: %v", err)
 	}
@@ -278,7 +282,7 @@ func TestCoSignDualProfileV1_0AndV1_1FromDirAndHF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("repackManifestFromHF v1.0: %v", err)
 	}
-	attHFV10, err := verifyAndCoSignManifest(mV10, repackedHFV10, "witness-v10-hf", priv)
+	attHFV10, err := verifyAndCoSignManifest(mV10, repackedHFV10, "witness-v10-hf", localSigner(priv))
 	if err != nil {
 		t.Fatalf("verifyAndCoSignManifest v1.0 hf: %v", err)
 	}
@@ -292,7 +296,7 @@ func TestCoSignDualProfileV1_0AndV1_1FromDirAndHF(t *testing.T) {
 	if _, err := repackManifestFromDir(dir, mWrongProfile); err == nil {
 		t.Fatal("expected repackManifestFromDir to fail when v1.1 manifest claims v1.0 profile")
 	}
-	if _, err := verifyAndCoSignManifest(mWrongProfile, repackedDirV10, "witness-bad", priv); err == nil {
+	if _, err := verifyAndCoSignManifest(mWrongProfile, repackedDirV10, "witness-bad", localSigner(priv)); err == nil {
 		t.Fatal("expected verifyAndCoSignManifest to refuse cross-profile mismatch")
 	}
 
@@ -306,7 +310,7 @@ func TestCoSignDualProfileV1_0AndV1_1FromDirAndHF(t *testing.T) {
 		if _, err := repackManifestFromHF(context.Background(), hfMock, mBadPV); err == nil {
 			t.Fatalf("expected repackManifestFromHF to reject non-canonical packing_version %q", badPV)
 		}
-		if _, err := verifyAndCoSignManifest(mBadPV, repackedDirV11, "witness-bad", priv); err == nil {
+		if _, err := verifyAndCoSignManifest(mBadPV, repackedDirV11, "witness-bad", localSigner(priv)); err == nil {
 			t.Fatalf("expected verifyAndCoSignManifest to reject non-canonical packing_version %q", badPV)
 		}
 	}
@@ -315,7 +319,7 @@ func TestCoSignDualProfileV1_0AndV1_1FromDirAndHF(t *testing.T) {
 	for _, badPL := range []int64{0, -1, -262144, 16384, 1 << 20, 512 << 20} {
 		mBadPL := mV11
 		mBadPL.PieceLength = badPL
-		if _, err := verifyAndCoSignManifest(mBadPL, repackedDirV11, "witness-bad", priv); err == nil {
+		if _, err := verifyAndCoSignManifest(mBadPL, repackedDirV11, "witness-bad", localSigner(priv)); err == nil {
 			t.Fatalf("SECURITY: verifyAndCoSignManifest allowed invalid/non-canonical piece_length=%d", badPL)
 		}
 		if badPL <= 0 || !torrentpack.IsValidPieceLength(badPL) {
