@@ -91,7 +91,7 @@ func (o *signerOutput) Write(p []byte) (int, error) {
 }
 
 func runWitnessSigner(parent context.Context, command string, req signingRequest) (manifest.Attestation, error) {
-	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
 	defer cancel()
 	input, err := json.Marshal(req)
 	if err != nil {

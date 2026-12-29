@@ -61,7 +61,7 @@ openface co-sign Qwen/Qwen3-0.6B-FP8 --from-hf --dry-run \
   --witness-id my-lab --sign-pubkey "$PUBLIC_KEY" --sign-cmd /opt/witness/sign
 ```
 
-For example, with a [NoOops](https://nooops.dev) CLI that supports OpenFace, run `nooops connect --openface-key KEY_ID` once and approve the key. Save the following as an executable script at the path above, replacing the CLI path and Key ID. The hosted service is invite-only during development. Self-hosting is also available.
+For example, with a [NoOops](https://nooops.dev) CLI that supports OpenFace, enable **OpenFace compatibility** on a dedicated key when you create it. The catalog requires both v1 and v2 signatures. Run `nooops connect --openface-key KEY_ID` once and approve the key. Save the following as an executable script at the path above, replacing the CLI path and Key ID. The hosted service is invite-only during development. Self-hosting is also available.
 
 ```sh
 #!/bin/sh
@@ -73,7 +73,7 @@ Use a dedicated account with noninteractive credential storage. A compromised ch
 #### Signer interface
 
 * Set `--sign-cmd` and `--sign-pubkey` (or `OPENFACE_SIGN_CMD` and `OPENFACE_SIGN_PUBKEY`). Unset `OPENFACE_SIGN_KEY` and omit `--sign-key`.
-* OpenFace runs the absolute executable path directly, with no arguments, a limited environment and a 30 second timeout. Use a wrapper for arguments. Keep credentials out of the wrapper.
+* OpenFace runs the absolute executable path directly, with no arguments, a limited environment and a 90 second timeout. Use a wrapper for arguments. Keep credentials out of the wrapper.
 * Read one JSON object from stdin. It contains `version` (1), `purpose` (`openface-witness-attestation`), `repo_type`, `repo_id`, `revision`, `infohash_v2`, `witness_id` and `canonical_digest_hex`.
 * Return one JSON object on stdout (8 KiB maximum) with `witness_id`, `public_key_hex`, `signed_at` (UTC RFC 3339 to seconds), `signature_hex` and `signature_v2_hex`. The signer chooses the time. Sign the 32 digest bytes for v1 and the UTF-8 string `openface-witness-v2\n<witness_id>\n<signed_at>\n<canonical_digest_hex>` for v2, using actual line breaks.
 * Exit zero on success. OpenFace checks the pinned key, witness ID and both signatures before printing or submitting the result.
