@@ -1,5 +1,5 @@
 {
-  "spec_version": "openface.packing.v1.1",
+  "spec_version": "openface.packing.v1.2",
   "vectors": [
     {
       "id": "prefix-collision-directories",
@@ -251,6 +251,106 @@
             "size_bytes": 42,
             "sha256": "0f8a5ee367f67be69b7b40fd5591e4316e0835ab29da05149ee9f8b3767e756f",
             "pieces_root": "0f8a5ee367f67be69b7b40fd5591e4316e0835ab29da05149ee9f8b3767e756f"
+          }
+        ]
+      }
+    },
+    {
+      "id": "packing-standard-v1.2-pad-counter",
+      "profile": "1.2",
+      "description": "Packing Standard v1.2 pad counter (pirateface_cli docs/PACKING_SPEC.md section 6): a piece-aligned file and a 0-byte file precede the only padded file, whose pad is .pad/1-262139 (pads are counted, not numbered by real-file index). 480-byte info dict.",
+      "name": "unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0",
+      "files": [
+        {
+          "path": "a.bin",
+          "repeat": {
+            "utf8": "x",
+            "count": 262144
+          }
+        },
+        {
+          "path": "b.txt",
+          "content_utf8": ""
+        },
+        {
+          "path": "c.txt",
+          "content_utf8": "hello"
+        }
+      ],
+      "expected": {
+        "piece_length": 262144,
+        "info_dict_len": 480,
+        "infohash_v1": "bfcf7fc58a7ca0990bb5dc9c6df7385d97604158",
+        "infohash_v2": "bd44994903a99ee8b5dbbe2b28eb005279ddac7ecbed4d83da00325ff6da2531",
+        "piece_layers_sha256": "959a45d44e6fcf58361ed004681556fe50129f2109e817dec098c00c9e5d2578",
+        "files": [
+          {
+            "path": "a.bin",
+            "size_bytes": 262144,
+            "sha256": "d509bff642a353f88582e8a846ecae041c333b79c57a7a24ff310fbdb7e914e9",
+            "pieces_root": "4f663eeec104d7af532a0e578b229bd1a65d120d4a50d34309a853d313c2767c"
+          },
+          {
+            "path": "b.txt",
+            "size_bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "pieces_root": ""
+          },
+          {
+            "path": "c.txt",
+            "size_bytes": 5,
+            "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            "pieces_root": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+          }
+        ]
+      }
+    },
+    {
+      "id": "packing-standard-v1.1-pad-counter-frozen",
+      "profile": "1.1",
+      "description": "The same files under frozen Packing Standard v1.1: the pad keeps the real-file index, .pad/3-262139, and a different infohash. Kept so existing v1.1 swarms and attestations still verify.",
+      "name": "unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0",
+      "files": [
+        {
+          "path": "a.bin",
+          "repeat": {
+            "utf8": "x",
+            "count": 262144
+          }
+        },
+        {
+          "path": "b.txt",
+          "content_utf8": ""
+        },
+        {
+          "path": "c.txt",
+          "content_utf8": "hello"
+        }
+      ],
+      "expected": {
+        "piece_length": 262144,
+        "info_dict_len": 480,
+        "infohash_v1": "ff2634b786b3f9642512c422f3b57fa2e001d153",
+        "infohash_v2": "80db1af28c33807a0e809c9f69a793e011b08f841f3b0eaf69cedf65c5fd2e09",
+        "piece_layers_sha256": "959a45d44e6fcf58361ed004681556fe50129f2109e817dec098c00c9e5d2578",
+        "files": [
+          {
+            "path": "a.bin",
+            "size_bytes": 262144,
+            "sha256": "d509bff642a353f88582e8a846ecae041c333b79c57a7a24ff310fbdb7e914e9",
+            "pieces_root": "4f663eeec104d7af532a0e578b229bd1a65d120d4a50d34309a853d313c2767c"
+          },
+          {
+            "path": "b.txt",
+            "size_bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "pieces_root": ""
+          },
+          {
+            "path": "c.txt",
+            "size_bytes": 5,
+            "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            "pieces_root": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
           }
         ]
       }

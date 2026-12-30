@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Zero-dependency reference verifier for OpenFace Canonical Packing Spec v1.0 & Packing Standard v1.1.
+"""Zero-dependency reference verifier for OpenFace Canonical Packing Spec v1.0 & Packing Standard v1.1/v1.2.
 
-Implements both OpenFace Spec v1.0 (legacy) and Packing Standard v1.1 (Hybrid BEP-52
+Implements OpenFace Spec v1.0 (legacy) and Packing Standard v1.1 and v1.2 (Hybrid BEP-52
 v1+v2 packing, per-component UTF-8 sorting, BEP-47 .pad alignment, 16 KiB SHA-256
 Merkle trees, piece-length curve up to 256 MiB, and strict canonical bencoding) using
 only the Python 3 standard library.
@@ -47,6 +47,8 @@ def normalize_profile(raw: str | None) -> str:
         return "1.0"
     if val in ("1.1", "v1.1"):
         return "1.1"
+    if val in ("1.2", "v1.2"):
+        return "1.2"
     raise ValueError(f"unsupported packing profile: {raw!r}")
 
 
@@ -71,8 +73,24 @@ def canonical_piece_length_v1_1(total_bytes: int) -> int:
     return 1 << exp
 
 
+def is_packing_standard(profile: str) -> bool:
+    """Packing Standard v1.1 or later: v1.1 piece-length curve and padding of every file."""
+    return profile in ("1.1", "1.2")
+
+
+def pad_file_name(profile: str, real_file_num: int, pad_num: int, pad_len: int) -> str:
+    """Name of a BEP-47 pad under .pad/: v1.0 "<len>"; v1.1 "<real file index>-<len>";
+    v1.2 "<pad count>-<len>" (1-based count of emitted pads, so 0-byte and piece-aligned
+    files do not advance it)."""
+    if profile == "1.1":
+        return f"{real_file_num}-{pad_len}"
+    if profile == "1.2":
+        return f"{pad_num}-{pad_len}"
+    return str(pad_len)
+
+
 def canonical_piece_length_for_profile(profile: str, total_bytes: int) -> int:
-    if normalize_profile(profile) == "1.1":
+    if is_packing_standard(normalize_profile(profile)):
         return canonical_piece_length_v1_1(total_bytes)
     return canonical_piece_length(total_bytes)
 
@@ -320,9 +338,10 @@ def pack_vector(vec: dict[str, Any]) -> dict[str, Any]:
     v1_files: list[dict[bytes, Any]] = []
     v1_pieces = bytearray()
     packed_files = []
+    pad_count = 0
 
     for i, (rel, data) in enumerate(files):
-        pad_this = (len(files) > 1) if profile == "1.1" else (i < last_non_empty)
+        pad_this = (len(files) > 1) if is_packing_standard(profile) else (i < last_non_empty)
         parts = rel.split("/")
         pieces_root, piece_layer = merkle_file(data, piece_length)
 
@@ -342,7 +361,8 @@ def pack_vector(vec: dict[str, Any]) -> dict[str, Any]:
 
         if len(data) > 0 and pad_this and (len(data) % piece_length != 0):
             pad_len = piece_length - (len(data) % piece_length)
-            pad_name = f"{i + 1}-{pad_len}" if profile == "1.1" else str(pad_len)
+            pad_count += 1
+            pad_name = pad_file_name(profile, i + 1, pad_count, pad_len)
             v1_files.append(
                 {
                     b"attr": b"p",
@@ -491,57 +511,75 @@ def verify_torrent_bytes(raw: bytes, label: str = "<bytes>", profile: str = "aut
         if v1_files[idx][b"length"] > 0:
             last_non_empty_real = idx
 
-    v1_real: list[tuple[str, int]] = []
-    total_real_bytes = 0
-    total_v1_stream_bytes = 0
-    expected_pad_next: tuple[int, bytes] | None = None
-    real_file_num = 0
+    def walk_v1_files(pad_rule: str) -> tuple[list[tuple[str, int]], int, int]:
+        v1_real: list[tuple[str, int]] = []
+        total_real_bytes = 0
+        total_v1_stream_bytes = 0
+        expected_pad_next: tuple[int, bytes] | None = None
+        real_file_num = 0
+        pad_num = 0
 
-    for idx, entry in enumerate(v1_files):
-        length = entry[b"length"]
-        path_parts = entry[b"path"]
-        is_pad = entry.get(b"attr") == b"p"
-        if is_pad:
-            if expected_pad_next is None:
-                raise ValueError(f"spurious BEP-47 pad entry at info.files[{idx}]")
-            want_len, want_name = expected_pad_next
-            if length != want_len:
-                raise ValueError(f"BEP-47 pad length mismatch at info.files[{idx}]: got={length} want={want_len}")
-            want_path = [b".pad", want_name]
-            if path_parts != want_path:
-                raise ValueError(f"BEP-47 pad path mismatch at info.files[{idx}]: got={path_parts!r} want={want_path!r}")
+        for idx, entry in enumerate(v1_files):
+            length = entry[b"length"]
+            path_parts = entry[b"path"]
+            is_pad = entry.get(b"attr") == b"p"
+            if is_pad:
+                if expected_pad_next is None:
+                    raise ValueError(f"spurious BEP-47 pad entry at info.files[{idx}]")
+                want_len, want_name = expected_pad_next
+                if length != want_len:
+                    raise ValueError(f"BEP-47 pad length mismatch at info.files[{idx}]: got={length} want={want_len}")
+                want_path = [b".pad", want_name]
+                if path_parts != want_path:
+                    raise ValueError(f"BEP-47 pad path mismatch at info.files[{idx}]: got={path_parts!r} want={want_path!r}")
+                total_v1_stream_bytes += length
+                expected_pad_next = None
+                continue
+
+            if expected_pad_next is not None:
+                raise ValueError(f"missing required BEP-47 pad ({expected_pad_next[0]} bytes) before info.files[{idx}]")
+
+            real_file_num += 1
+            segs = [p.decode("utf-8") for p in path_parts]
+            for seg in segs:
+                if seg in ("", ".", "..") or "/" in seg or "\\" in seg or "\x00" in seg:
+                    raise ValueError(f"invalid v1 path segment: {seg!r}")
+            if segs[0] == ".pad":
+                raise ValueError(f"reserved BEP-47 '.pad' path is not allowed for real file: {'/'.join(segs)!r}")
+            rel = "/".join(segs)
+            v1_real.append((rel, length))
+            total_real_bytes += length
             total_v1_stream_bytes += length
-            expected_pad_next = None
-            continue
+
+            if is_packing_standard(pad_rule):
+                needs_pad = len(real_indices) > 1 and length > 0 and (length % piece_length != 0)
+                if needs_pad:
+                    pad_len = piece_length - (length % piece_length)
+                    pad_num += 1
+                    expected_pad_next = (pad_len, pad_file_name(pad_rule, real_file_num, pad_num, pad_len).encode("ascii"))
+            else:
+                has_later_non_empty = idx < last_non_empty_real
+                if length > 0 and has_later_non_empty and (length % piece_length != 0):
+                    pad_len = piece_length - (length % piece_length)
+                    expected_pad_next = (pad_len, str(pad_len).encode("ascii"))
 
         if expected_pad_next is not None:
-            raise ValueError(f"missing required BEP-47 pad ({expected_pad_next[0]} bytes) before info.files[{idx}]")
+            raise ValueError("missing required BEP-47 pad entry at end of info.files")
+        return v1_real, total_real_bytes, total_v1_stream_bytes
 
-        real_file_num += 1
-        segs = [p.decode("utf-8") for p in path_parts]
-        for seg in segs:
-            if seg in ("", ".", "..") or "/" in seg or "\\" in seg or "\x00" in seg:
-                raise ValueError(f"invalid v1 path segment: {seg!r}")
-        if segs[0] == ".pad":
-            raise ValueError(f"reserved BEP-47 '.pad' path is not allowed for real file: {'/'.join(segs)!r}")
-        rel = "/".join(segs)
-        v1_real.append((rel, length))
-        total_real_bytes += length
-        total_v1_stream_bytes += length
+    if strict_profile is None and detected_profile == "1.1":
+        # Indexed .pad/<n>-<len> names: v1.2 counts pads, frozen v1.1 swarms number them by
+        # real-file index. The two agree unless a 0-byte or piece-aligned file precedes a pad.
+        try:
+            v1_real, total_real_bytes, total_v1_stream_bytes = walk_v1_files("1.2")
+        except ValueError as err_v12:
+            try:
+                v1_real, total_real_bytes, total_v1_stream_bytes = walk_v1_files("1.1")
+            except ValueError:
+                raise err_v12 from None
+    else:
+        v1_real, total_real_bytes, total_v1_stream_bytes = walk_v1_files(detected_profile)
 
-        if detected_profile == "1.1":
-            needs_pad = len(real_indices) > 1 and length > 0 and (length % piece_length != 0)
-            if needs_pad:
-                pad_len = piece_length - (length % piece_length)
-                expected_pad_next = (pad_len, f"{real_file_num}-{pad_len}".encode("ascii"))
-        else:
-            has_later_non_empty = idx < last_non_empty_real
-            if length > 0 and has_later_non_empty and (length % piece_length != 0):
-                pad_len = piece_length - (length % piece_length)
-                expected_pad_next = (pad_len, str(pad_len).encode("ascii"))
-
-    if expected_pad_next is not None:
-        raise ValueError("missing required BEP-47 pad entry at end of info.files")
 
     v2_order = [(p, sz) for p, sz, _ in v2_entries]
     if v1_real != v2_order:
@@ -653,9 +691,9 @@ def main() -> int:
     parser.add_argument("--torrent", type=pathlib.Path, help="Optional .torrent file to verify")
     parser.add_argument(
         "--profile",
-        choices=("auto", "1.0", "1.1"),
+        choices=("auto", "1.0", "1.1", "1.2"),
         default="auto",
-        help="Packing profile to enforce for --torrent verification (auto, 1.0, or 1.1)",
+        help="Packing profile to enforce for --torrent verification (auto, 1.0, 1.1, or 1.2)",
     )
     args = parser.parse_args()
 

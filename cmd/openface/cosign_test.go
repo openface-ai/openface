@@ -327,16 +327,17 @@ func TestCoSignDualProfileV1_0AndV1_1FromDirAndHF(t *testing.T) {
 	// Explicit canonical "1.0" PackingVersion is valid in IsCanonicalManifestPackingVersion.
 	if !torrentpack.IsCanonicalManifestPackingVersion("") ||
 		!torrentpack.IsCanonicalManifestPackingVersion("1.0") ||
-		!torrentpack.IsCanonicalManifestPackingVersion("1.1") {
-		t.Fatal("IsCanonicalManifestPackingVersion must accept \"\", \"1.0\", and \"1.1\"")
+		!torrentpack.IsCanonicalManifestPackingVersion("1.1") ||
+		!torrentpack.IsCanonicalManifestPackingVersion("1.2") {
+		t.Fatal("IsCanonicalManifestPackingVersion must accept \"\", \"1.0\", \"1.1\", and \"1.2\"")
 	}
-	for _, nonCanon := range []string{"v1.1", "v1.0", "1", " 1.1", "1.1 ", "2.0"} {
+	for _, nonCanon := range []string{"v1.1", "v1.2", "v1.0", "1", " 1.1", "1.1 ", "1.3", "2.0"} {
 		if torrentpack.IsCanonicalManifestPackingVersion(nonCanon) {
 			t.Fatalf("IsCanonicalManifestPackingVersion must reject %q", nonCanon)
 		}
 	}
 
-	// 5. CLI cmdPack defaults to Packing Standard v1.1 and supports --packing-version 1.0 override.
+	// 5. CLI cmdPack defaults to Packing Standard v1.2 and supports --packing-version 1.0 override.
 	outV11 := t.TempDir()
 	if err := cmdPack([]string{"--dir", dir, "--repo", repoID, "--rev", rev, "--out", outV11}); err != nil {
 		t.Fatalf("cmdPack default v1.1 failed: %v", err)
@@ -349,8 +350,8 @@ func TestCoSignDualProfileV1_0AndV1_1FromDirAndHF(t *testing.T) {
 	if err := json.Unmarshal(rawM11, &parsedM11); err != nil {
 		t.Fatal(err)
 	}
-	if parsedM11.PackingVersion != "1.1" || parsedM11.InfoHashV2 != "d0ec013e7d72f63c5e181f81e1d0defffdb2a0343fb1d72621c678af412d0815" {
-		t.Fatalf("cmdPack default v1.1 mismatch: packing_version=%q ih2=%s", parsedM11.PackingVersion, parsedM11.InfoHashV2)
+	if parsedM11.PackingVersion != "1.2" || parsedM11.InfoHashV2 != "d0ec013e7d72f63c5e181f81e1d0defffdb2a0343fb1d72621c678af412d0815" {
+		t.Fatalf("cmdPack default v1.2 mismatch: packing_version=%q ih2=%s", parsedM11.PackingVersion, parsedM11.InfoHashV2)
 	}
 
 	outV10 := t.TempDir()

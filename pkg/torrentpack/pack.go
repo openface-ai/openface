@@ -41,17 +41,45 @@ const (
 	// PackProfileV1 is the legacy OpenFace Spec v1.0 packing profile (preserved bit-for-bit).
 	PackProfileV1 = "1.0"
 	// PackProfileV1_1 is the cross-ecosystem Packing Standard v1.1 profile (Issue #12).
+	// Its pads are named .pad/<n>-<len> with n = the 1-based index of the real file; it is
+	// kept bit-for-bit for existing v1.1 swarms and witness attestations.
 	PackProfileV1_1 = "1.1"
+	// PackProfileV1_2 is Packing Standard v1.2: the same as v1.1 except that n in
+	// .pad/<n>-<len> counts emitted pad files (1, 2, 3, ... with no gaps), so 0-byte and
+	// piece-aligned files do not advance it (pirateface_cli docs/PACKING_SPEC.md section 5).
+	PackProfileV1_2 = "1.2"
 	// DefaultPackProfile is the default packing profile used by CLI and indexer commands.
 	// Inside PackOptions, zero-value Profile == "" continues to default to PackProfileV1 so
 	// existing library callers and v1 swarms remain 100% unchanged.
-	DefaultPackProfile = PackProfileV1_1
+	DefaultPackProfile = PackProfileV1_2
 )
 
 // IsCanonicalManifestPackingVersion reports whether raw is an exact canonical manifest
-// packing_version value ("", "1.0", or "1.1"), rejecting whitespace and CLI aliases ("v1.1", "1").
+// packing_version value ("", "1.0", "1.1", or "1.2"), rejecting whitespace and CLI aliases ("v1.1", "1").
 func IsCanonicalManifestPackingVersion(raw string) bool {
-	return raw == "" || raw == PackProfileV1 || raw == PackProfileV1_1
+	return raw == "" || raw == PackProfileV1 || raw == PackProfileV1_1 || raw == PackProfileV1_2
+}
+
+// IsPackingStandardProfile reports whether a normalized profile follows Packing Standard
+// v1.1 or later (v1.1 piece-length curve, file exclusions and padding of every file).
+// The only difference between v1.1 and v1.2 is the pad counter (see PadFileName).
+func IsPackingStandardProfile(profile string) bool {
+	return profile == PackProfileV1_1 || profile == PackProfileV1_2
+}
+
+// PadFileName returns the name of the BEP-47 pad entry under .pad/ for a normalized profile:
+// "<padLen>" for v1.0, "<realFileNum>-<padLen>" for v1.1 (1-based index of the real file in
+// canonical order), and "<padNum>-<padLen>" for v1.2 (1-based count of pad entries emitted
+// so far, including this one).
+func PadFileName(profile string, realFileNum, padNum int, padLen int64) string {
+	switch profile {
+	case PackProfileV1_1:
+		return fmt.Sprintf("%d-%d", realFileNum, padLen)
+	case PackProfileV1_2:
+		return fmt.Sprintf("%d-%d", padNum, padLen)
+	default:
+		return fmt.Sprintf("%d", padLen)
+	}
 }
 
 // IsValidPieceLength reports whether n is a power of two within [BlockSize, MaxPieceLength].
@@ -60,15 +88,18 @@ func IsValidPieceLength(n int64) bool {
 }
 
 // NormalizePackProfile normalizes a user- or manifest-supplied packing profile string.
-// Empty, "1", "1.0", "v1", and "v1.0" map to PackProfileV1; "1.1" and "v1.1" map to PackProfileV1_1.
+// Empty, "1", "1.0", "v1", and "v1.0" map to PackProfileV1; "1.1" and "v1.1" map to PackProfileV1_1;
+// "1.2" and "v1.2" map to PackProfileV1_2.
 func NormalizePackProfile(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "1", "1.0", "v1", "v1.0":
 		return PackProfileV1, nil
 	case "1.1", "v1.1":
 		return PackProfileV1_1, nil
+	case "1.2", "v1.2":
+		return PackProfileV1_2, nil
 	default:
-		return "", fmt.Errorf("torrentpack: unsupported packing profile %q (expected %q or %q)", raw, PackProfileV1, PackProfileV1_1)
+		return "", fmt.Errorf("torrentpack: unsupported packing profile %q (expected %q, %q or %q)", raw, PackProfileV1, PackProfileV1_1, PackProfileV1_2)
 	}
 }
 
@@ -95,7 +126,7 @@ func CanonicalPieceLengthV1_1(totalBytes int64) int64 {
 
 // CanonicalPieceLengthForProfile returns the canonical piece length for the given packing profile.
 func CanonicalPieceLengthForProfile(profile string, totalBytes int64) int64 {
-	if p, err := NormalizePackProfile(profile); err == nil && p == PackProfileV1_1 {
+	if p, err := NormalizePackProfile(profile); err == nil && IsPackingStandardProfile(p) {
 		return CanonicalPieceLengthV1_1(totalBytes)
 	}
 	return CanonicalPieceLength(totalBytes)
@@ -127,7 +158,7 @@ type PackedFile struct {
 // sit outside the `info` dictionary and therefore never alter InfoHashV1 or InfoHashV2.
 type PackOptions struct {
 	Name        string
-	Profile     string // "" or "1.0" = OpenFace v1 legacy; "1.1" = Packing Standard v1.1
+	Profile     string // "" or "1.0" = OpenFace v1 legacy; "1.1" / "1.2" = Packing Standard v1.1 / v1.2
 	PieceLength int64  // 0 = auto-select via CanonicalPieceLengthForProfile(Profile, totalBytes)
 	Trackers    []string
 	WebSeeds    []string
@@ -186,7 +217,7 @@ func CollectDirectoryFiles(dir string) ([]FileSpec, error) {
 }
 
 // CollectDirectoryFilesWithProfile gathers all canonical files inside dir using the exclusion rules
-// of the specified packing profile (""/"1.0" or "1.1"), dereferencing symlinks safely with cycle detection.
+// of the specified packing profile (""/"1.0", "1.1" or "1.2"), dereferencing symlinks safely with cycle detection.
 func CollectDirectoryFilesWithProfile(dir, profile string) ([]FileSpec, error) {
 	normProfile, err := NormalizePackProfile(profile)
 	if err != nil {
@@ -503,7 +534,7 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 	}
 
 	shouldPadFile := func(idx int) bool {
-		if profile == PackProfileV1_1 {
+		if IsPackingStandardProfile(profile) {
 			return len(sorted) > 1
 		}
 		return idx < lastNonEmptyIdx
@@ -583,6 +614,7 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 	var actualTotal int64
 	var reusedFiles int
 	var reusedBytes int64
+	padCount := 0
 
 	for i, s := range sorted {
 		padFinal := shouldPadFile(i)
@@ -611,13 +643,12 @@ func PackStream(specs []FileSpec, opts PackOptions) (*PackResult, error) {
 		// - v1.0: emit .pad/<padLen> for every non-empty file followed by another non-empty file.
 		// - v1.1: when len(sorted) > 1, emit .pad/<1-based-index>-<padLen> for EVERY non-empty file
 		//   (including the final file); single-file torrents emit no pad entries.
+		// - v1.2: as v1.1, but the number is the 1-based count of pad entries emitted so far.
 		if res.SizeBytes > 0 && padFinal {
 			if rem := res.SizeBytes % pieceLen; rem != 0 {
 				padLen := pieceLen - rem
-				padName := fmt.Sprintf("%d", padLen)
-				if profile == PackProfileV1_1 {
-					padName = fmt.Sprintf("%d-%d", i+1, padLen)
-				}
+				padCount++
+				padName := PadFileName(profile, i+1, padCount, padLen)
 				v1Files = append(v1Files, map[string]any{
 					"attr":   "p",
 					"length": padLen,
@@ -935,7 +966,7 @@ func ShouldExcludePathV1_1(normPath string) bool {
 
 // ShouldExcludePathForProfile evaluates path exclusions for the specified packing profile.
 func ShouldExcludePathForProfile(profile, normPath string) bool {
-	if p, err := NormalizePackProfile(profile); err == nil && p == PackProfileV1_1 {
+	if p, err := NormalizePackProfile(profile); err == nil && IsPackingStandardProfile(p) {
 		return ShouldExcludePathV1_1(normPath)
 	}
 	return shouldExcludePath(normPath)

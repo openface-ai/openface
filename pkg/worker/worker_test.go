@@ -160,10 +160,10 @@ func TestWorkerRunOnceReportsStatusWithDetachedContextOnShutdown(t *testing.T) {
 	}
 }
 
-func TestWorkerDefaultsToPackingV1_1AndForwardsOverride(t *testing.T) {
+func TestWorkerDefaultsToPackingV1_2AndForwardsOverride(t *testing.T) {
 	wDefault := New(Config{CatalogAPI: "https://api.openface.test"})
-	if wDefault.cfg.PackingVersion != torrentpack.PackProfileV1_1 {
-		t.Fatalf("expected worker default PackingVersion=%q, got %q", torrentpack.PackProfileV1_1, wDefault.cfg.PackingVersion)
+	if wDefault.cfg.PackingVersion != torrentpack.PackProfileV1_2 {
+		t.Fatalf("expected worker default PackingVersion=%q, got %q", torrentpack.PackProfileV1_2, wDefault.cfg.PackingVersion)
 	}
 	wLegacy := New(Config{CatalogAPI: "https://api.openface.test", PackingVersion: "v1.0"})
 	if wLegacy.cfg.PackingVersion != torrentpack.PackProfileV1 {

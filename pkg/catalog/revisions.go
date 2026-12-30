@@ -655,7 +655,7 @@ func ClassifyUpstreamDiff(
 	var invalidOrTraversalPaths []string
 	var caseOrDupConflictPaths []string
 	caseOrDupConflict := false
-	isV11 := archived.PackingVersion == torrentpack.PackProfileV1_1
+	isV11 := torrentpack.IsPackingStandardProfile(archived.PackingVersion)
 
 	for _, u := range upstreamFiles {
 		rawTrimmed := strings.TrimSpace(u.Path)

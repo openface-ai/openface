@@ -44,7 +44,7 @@ type Config struct {
 	PollInterval   time.Duration
 	MaxRepoBytes   int64         // Safety cap per queued repo (0 defaults to DefaultMaxWorkerRepoBytes; <0 = unlimited)
 	MaxJobDuration time.Duration // Per-job deadline (0 defaults to DefaultMaxJobDuration)
-	PackingVersion string        // Canonical packing standard profile ("1.1" default; "1.0" legacy override)
+	PackingVersion string        // Canonical packing standard profile ("1.2" default; "1.1" / "1.0" overrides for existing swarms)
 	HashingThreads int           // Concurrent multi-file streaming/hashing workers (<=1 sequential)
 	CheckpointDir  string        // Optional directory for resumable per-file hash checkpoints
 }
