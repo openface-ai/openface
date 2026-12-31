@@ -170,7 +170,7 @@ func cmdCoSign(args []string) error {
 
 	att, err := verifyAndCoSignManifest(m, packRes, cleanWitnessID, signer)
 	if err != nil {
-		return fmt.Errorf("cryptographic mismatch (refusing to sign): %w", err)
+		return fmt.Errorf("co-sign failed: %w", err)
 	}
 
 	payload := coSignPayload{
@@ -182,7 +182,10 @@ func cmdCoSign(args []string) error {
 	}
 
 	if *dryRun {
-		raw, _ := json.MarshalIndent(payload, "", "  ")
+		raw, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			return fmt.Errorf("encode dry-run result: %w", err)
+		}
 		fmt.Println(string(raw))
 		return nil
 	}
