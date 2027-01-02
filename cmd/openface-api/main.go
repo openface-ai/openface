@@ -60,6 +60,8 @@ type apiConfig struct {
 	upstreamHF         string
 	previewOfflineOnly bool
 	previewHTTPClient  *http.Client // optional override for unit tests; nil uses fastfetch.NewSafeTransport + SafeCheckRedirect
+	wsProbeClient      *http.Client // optional HF HEAD probe client for /ws/ non-LFS /raw/ redirects; always nil in onionMode
+	wsRawProbe         *wsRawProbeCache
 	nostrPubKey               string
 	nostrRelays               []string
 	nostrStore                *nostrEventStore
@@ -89,6 +91,8 @@ func applyOnionIsolation(cfg apiConfig) apiConfig {
 	if resolveEffectiveOnion(cfg.onionMode, cfg.publicURL, cfg.apDomain) {
 		cfg.onionMode = true
 		cfg.previewOfflineOnly = true
+		cfg.wsProbeClient = nil
+		cfg.wsRawProbe = nil
 	}
 	return cfg
 }
@@ -372,6 +376,11 @@ func main() {
 		}
 	}
 
+	var wsProbeClient *http.Client
+	if !effectiveOnion {
+		wsProbeClient = newDefaultWSProbeClient()
+	}
+
 	cfg := applyOnionIsolation(apiConfig{
 		dataDir:                 *dataDir,
 		trustedWitnesses:        parsedWitnesses,
@@ -384,6 +393,7 @@ func main() {
 		trustCloudflare:         *trustCloudflare,
 		upstreamHF:              "https://huggingface.co",
 		previewOfflineOnly:      *previewOfflineOnly || effectiveOnion,
+		wsProbeClient:           wsProbeClient,
 		nostrPubKey:             parsedNostrPubKey,
 		nostrRelays:             parsedNostrRelays,
 		nostrStore:              nostrStore,
@@ -544,6 +554,9 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 	torrentLimiter := newRateLimiter(180, time.Minute)
 	padLimiter := newRateLimiter(240, time.Minute)
 	padByteLimiter := newRateLimiter(512*1024, time.Minute) // 512 MiB/min per IP byte budget (KiB units; >= 256 MiB burst for v1.1)
+	if !cfg.onionMode && cfg.wsRawProbe == nil && cfg.wsProbeClient != nil {
+		cfg.wsRawProbe = newWSRawProbeCache(cfg.wsProbeClient)
+	}
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -968,20 +981,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 				writeError(w, http.StatusNotFound, "torrent blob not yet uploaded for this infohash")
 				return
 			}
-			etag := fmt.Sprintf(`"%s"`, hash)
-			w.Header().Set("Content-Type", "application/x-bittorrent")
-			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.torrent"`, hash))
-			w.Header().Set("Cache-Control", "public, max-age=86400")
-			w.Header().Set("ETag", etag)
-			if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && etagMatches(inm, etag) {
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-			w.WriteHeader(http.StatusOK)
-			if r.Method != http.MethodHead {
-				_, _ = w.Write(data)
-			}
+			serveTorrentBytes(w, r, hash, data, "public, max-age=86400", cfg)
 			return
 		}
 
@@ -1398,20 +1398,7 @@ func buildRouter(store *catalog.Store, webDir string, cfg apiConfig) http.Handle
 			writeError(w, http.StatusNotFound, "torrent blob not yet uploaded for this infohash")
 			return
 		}
-		etag := fmt.Sprintf(`"%s"`, hash)
-		w.Header().Set("Content-Type", "application/x-bittorrent")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.torrent"`, hash))
-		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
-		w.Header().Set("ETag", etag)
-		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && etagMatches(inm, etag) {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		w.WriteHeader(http.StatusOK)
-		if r.Method != http.MethodHead {
-			_, _ = w.Write(data)
-		}
+		serveTorrentBytes(w, r, hash, data, "public, max-age=86400, immutable", cfg)
 	})
 
 	endangeredSvc := newEndangeredService(store, endangeredLimiter, cfg)
@@ -1699,15 +1686,26 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 		return
 	}
 
+	onionReq := isOnionRequest(r)
+	effectiveOnion := cfg.onionMode || isOnionURLOrHost(cfg.publicURL) || isOnionURLOrHost(cfg.apDomain) || onionReq
+
 	parts6 := strings.SplitN(trimmed, "/", 6)
 	var (
-		repoID    string
-		rev       string
-		filePath  string
-		maxPadLen = maxBEP47PadBytes
-		matched   bool
-		validForm bool
+		repoID      string
+		rev         string
+		filePath    string
+		maxPadLen   = maxBEP47PadBytes
+		fileSize    int64
+		matched     bool
+		matchedFile bool
+		validForm   bool
 	)
+	wantLookupFile := func(candFile string) string {
+		if effectiveOnion || cfg.wsRawProbe == nil || strings.HasPrefix(candFile, ".pad/") || len(candFile) > maxWSFilePathLen {
+			return ""
+		}
+		return candFile
+	}
 	// Try 2-segment /ws/{type}/{org}/{repo}/{rev}/{root}/{file...} first.
 	if len(parts6) == 6 && isStrictRepoSegment(parts6[1]) && isStrictRepoSegment(parts6[2]) && isSafeSegment(parts6[3]) && parts6[4] != "" {
 		validForm = true
@@ -1716,10 +1714,18 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 		candFile := parts6[5]
 		if store == nil {
 			repoID, rev, filePath, matched = candRepo, candRev, candFile, true
-		} else if repoMaxPad, ok := store.MaxPadLengthForRepo(repoType, candRepo, candRev); ok {
-			repoID, rev, filePath, matched = candRepo, candRev, candFile, true
-			if repoMaxPad > 0 && repoMaxPad < maxPadLen {
-				maxPadLen = repoMaxPad
+		} else if res, ok := store.LookupWebSeedFile(repoType, candRepo, candRev, wantLookupFile(candFile)); ok {
+			repoID = res.CanonRepoID
+			if repoID == "" {
+				repoID = candRepo
+			}
+			rev = res.CanonRev
+			if rev == "" {
+				rev = candRev
+			}
+			filePath, fileSize, matched, matchedFile = candFile, res.FileSize, true, res.MatchedFile
+			if res.MaxPadLen > 0 && res.MaxPadLen < maxPadLen {
+				maxPadLen = res.MaxPadLen
 			}
 		}
 	}
@@ -1731,10 +1737,18 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 		candFile := parts5[4]
 		if store == nil {
 			repoID, rev, filePath, matched = candRepo, candRev, candFile, true
-		} else if repoMaxPad, ok := store.MaxPadLengthForRepo(repoType, candRepo, candRev); ok {
-			repoID, rev, filePath, matched = candRepo, candRev, candFile, true
-			if repoMaxPad > 0 && repoMaxPad < maxPadLen {
-				maxPadLen = repoMaxPad
+		} else if res, ok := store.LookupWebSeedFile(repoType, candRepo, candRev, wantLookupFile(candFile)); ok {
+			repoID = res.CanonRepoID
+			if repoID == "" {
+				repoID = candRepo
+			}
+			rev = res.CanonRev
+			if rev == "" {
+				rev = candRev
+			}
+			filePath, fileSize, matched, matchedFile = candFile, res.FileSize, true, res.MatchedFile
+			if res.MaxPadLen > 0 && res.MaxPadLen < maxPadLen {
+				maxPadLen = res.MaxPadLen
 			}
 		}
 	}
@@ -1750,7 +1764,7 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 		http.NotFound(w, r)
 		return
 	}
-	if strings.Contains(filePath, "..") || strings.ContainsAny(filePath, "\\\r\n?#") || filePath == "" {
+	if strings.Contains(filePath, "..") || strings.ContainsAny(filePath, "\\\r\n?#") || filePath == "" || len(filePath) > maxWSFilePathLen {
 		http.Error(w, "invalid file path", http.StatusBadRequest)
 		return
 	}
@@ -1796,16 +1810,37 @@ func handleWebSeedRedirect(w http.ResponseWriter, r *http.Request, store *catalo
 
 	base := strings.TrimRight(cfg.upstreamHF, "/")
 	escapedRepo := escapeRepoPath(repoID)
-	var target string
+	escapedRev := url.PathEscape(rev)
+	escapedFile := escapePathSegments(filePath)
+	var resolveTarget, rawTarget string
 	if repoType == "dataset" {
-		target = fmt.Sprintf("%s/datasets/%s/resolve/%s/%s", base, escapedRepo, url.PathEscape(rev), escapePathSegments(filePath))
+		resolveTarget = fmt.Sprintf("%s/datasets/%s/resolve/%s/%s", base, escapedRepo, escapedRev, escapedFile)
+		rawTarget = fmt.Sprintf("%s/datasets/%s/raw/%s/%s", base, escapedRepo, escapedRev, escapedFile)
 	} else {
-		target = fmt.Sprintf("%s/%s/resolve/%s/%s", base, escapedRepo, url.PathEscape(rev), escapePathSegments(filePath))
+		resolveTarget = fmt.Sprintf("%s/%s/resolve/%s/%s", base, escapedRepo, escapedRev, escapedFile)
+		rawTarget = fmt.Sprintf("%s/%s/raw/%s/%s", base, escapedRepo, escapedRev, escapedFile)
 	}
 
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	target := resolveTarget
+	wsHeader := "bep19-redirect"
+	cacheControl := "public, max-age=86400"
+	if !effectiveOnion && cfg.wsRawProbe != nil && matchedFile && fileSize > 0 && fileSize <= maxWSRawProbeFileBytes {
+		useRaw, decisive := cfg.wsRawProbe.shouldUseRaw(r.Context(), resolveTarget, base)
+		if useRaw {
+			target = rawTarget
+			wsHeader = "bep19-raw-redirect"
+		} else if !decisive {
+			// Never let a public CDN cache a transient probe failure / rate-limit fallback for 24h.
+			cacheControl = "no-store"
+		}
+	}
+	if !cfg.onionMode && onionReq {
+		cacheControl = "private, no-store"
+	}
+
+	w.Header().Set("Cache-Control", cacheControl)
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("X-OpenFace-WebSeed", "bep19-redirect")
+	w.Header().Set("X-OpenFace-WebSeed", wsHeader)
 	http.Redirect(w, r, target, http.StatusFound)
 }
 

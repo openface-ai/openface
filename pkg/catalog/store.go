@@ -165,6 +165,7 @@ type Entry struct {
 	cachedFormat        string                 `json:"-"`
 	cachedFamily        string                 `json:"-"`
 	cachedReady         bool                   `json:"-"`
+	cachedFilesSorted   bool                   `json:"-"`
 	cachedSlices        []SliceSpec            `json:"-"`
 	cachedSliceTarget   int64                  `json:"-"`
 	cachedSliceOverride int64                  `json:"-"`
@@ -328,7 +329,17 @@ func (e *Entry) refreshCachedMeta() {
 	} else if e.MinQuantBytes < 0 {
 		e.MinQuantBytes = 0
 	}
+	e.cachedFilesSorted = isFileListSorted(e.Manifest.Files)
 	e.cachedReady = true
+}
+
+func isFileListSorted(files []manifest.FileEntry) bool {
+	for i := 1; i < len(files); i++ {
+		if files[i].Path < files[i-1].Path {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Entry) effectiveSecurity() manifest.SecurityAudit {
@@ -1564,42 +1575,116 @@ func (s *Store) HasVerifiedRepo(repoType, repoID, rev string) bool {
 	return ok
 }
 
+// WebSeedLookupResult carries canonical repo/revision identifiers, the maximum valid BEP-47
+// padding length, and (when requested) the exact recorded manifest byte size for a single file.
+type WebSeedLookupResult struct {
+	MaxPadLen   int64
+	CanonRepoID string
+	CanonRev    string
+	FileSize    int64
+	MatchedFile bool
+}
+
 // MaxPadLengthForRepo returns the maximum valid BEP-47 padding length (strictly less than the
 // maximum PieceLength across matching verified entries) and whether the repo is verified.
 func (s *Store) MaxPadLengthForRepo(repoType, repoID, rev string) (int64, bool) {
+	res, ok := s.LookupWebSeedFile(repoType, repoID, rev, "")
+	return res.MaxPadLen, ok
+}
+
+// LookupWebSeedFile looks up a verified catalog archive matching (repoType, repoID, rev) for
+// /ws/ BEP-19 WebSeed serving. It returns canonical repoID/rev, the maximum valid BEP-47 pad
+// length, and—when filePath is non-empty and matches a manifest file path verbatim—its maximum
+// recorded byte size across matching verified entries/revisions using O(log N) binary search
+// whenever the file list is sorted.
+func (s *Store) LookupWebSeedFile(repoType, repoID, rev, filePath string) (WebSeedLookupResult, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	entries := s.byRepoKey[repoLookupKey(repoType, repoID)]
 	if len(entries) == 0 {
-		return 0, false
+		return WebSeedLookupResult{}, false
 	}
 	wantRev := strings.TrimSpace(rev)
-	found := false
-	var maxPiece int64
+	if rev != "" && wantRev == "" {
+		return WebSeedLookupResult{}, false
+	}
+	var (
+		res         WebSeedLookupResult
+		matchedRepo bool
+		maxPiece    int64
+	)
+	recordCanon := func(rID, rRev string) {
+		if rID != "" && (res.CanonRepoID == "" || rID < res.CanonRepoID) {
+			res.CanonRepoID = rID
+		}
+		if rRev != "" && (res.CanonRev == "" || rRev < res.CanonRev) {
+			res.CanonRev = rRev
+		}
+	}
+	checkFiles := func(files []manifest.FileEntry, sortedKnown, sorted bool) {
+		if filePath == "" || len(files) == 0 {
+			return
+		}
+		if !sortedKnown {
+			if len(files) > 4096 {
+				// Avoid O(N) scan under RLock for huge unsorted revision lists.
+				return
+			}
+			sorted = isFileListSorted(files)
+		}
+		if sorted {
+			idx := sort.Search(len(files), func(i int) bool {
+				return files[i].Path >= filePath
+			})
+			for idx < len(files) && files[idx].Path == filePath {
+				if !res.MatchedFile || files[idx].SizeBytes > res.FileSize {
+					res.FileSize = files[idx].SizeBytes
+				}
+				res.MatchedFile = true
+				idx++
+			}
+			return
+		}
+		if len(files) > 4096 {
+			return
+		}
+		for i := range files {
+			if files[i].Path == filePath {
+				if !res.MatchedFile || files[i].SizeBytes > res.FileSize {
+					res.FileSize = files[i].SizeBytes
+				}
+				res.MatchedFile = true
+			}
+		}
+	}
 	for _, e := range entries {
 		if e.HasTorrentBlob {
 			if wantRev == "" || strings.EqualFold(e.Manifest.Revision, wantRev) {
-				found = true
+				matchedRepo = true
+				recordCanon(e.Manifest.RepoID, e.Manifest.Revision)
 				if e.Manifest.PieceLength > maxPiece {
 					maxPiece = e.Manifest.PieceLength
 				}
+				checkFiles(e.Manifest.Files, e.cachedReady, e.cachedFilesSorted)
 			}
 		}
 		for i := range e.Revisions {
-			rev := &e.Revisions[i]
-			if !rev.HasTorrentBlob {
+			r := &e.Revisions[i]
+			if !r.HasTorrentBlob {
 				continue
 			}
-			if wantRev == "" || strings.EqualFold(rev.Manifest.Revision, wantRev) {
-				found = true
-				if rev.Manifest.PieceLength > maxPiece {
-					maxPiece = rev.Manifest.PieceLength
+			if wantRev == "" || strings.EqualFold(r.Manifest.Revision, wantRev) {
+				matchedRepo = true
+				recordCanon(r.Manifest.RepoID, r.Manifest.Revision)
+				if r.Manifest.PieceLength > maxPiece {
+					maxPiece = r.Manifest.PieceLength
 				}
+				checkFiles(r.Manifest.Files, false, false)
 			}
 		}
 	}
-	if !found {
-		return 0, false
+	if !matchedRepo {
+		return WebSeedLookupResult{}, false
 	}
 	if maxPiece <= 0 {
 		maxPiece = torrentpack.MaxPieceLength // canonical max piece length fallback (256 MiB)
@@ -1610,7 +1695,8 @@ func (s *Store) MaxPadLengthForRepo(repoType, repoID, rev string) (int64, bool) 
 	if maxPiece > torrentpack.MaxPieceLength {
 		maxPiece = torrentpack.MaxPieceLength
 	}
-	return maxPiece - 1, true
+	res.MaxPadLen = maxPiece - 1
+	return res, true
 }
 
 // UpdateMetadata updates editorial curation fields (tier and/or summary) on an existing catalog entry
