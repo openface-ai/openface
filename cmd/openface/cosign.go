@@ -233,7 +233,7 @@ func repackManifestFromDir(dir string, m manifest.Manifest) (*torrentpack.PackRe
 		return nil, err
 	}
 	if !torrentpack.IsCanonicalManifestPackingVersion(m.PackingVersion) {
-		return nil, fmt.Errorf("non-canonical manifest packing_version %q (expected \"\", %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1)
+		return nil, fmt.Errorf("non-canonical manifest packing_version %q (expected \"\", %q, %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1, torrentpack.PackProfileV1_2)
 	}
 	profile, err := torrentpack.NormalizePackProfile(m.PackingVersion)
 	if err != nil {
@@ -317,7 +317,7 @@ func repackManifestFromDir(dir string, m manifest.Manifest) (*torrentpack.PackRe
 
 func verifyCoSignHFTree(ctx context.Context, hf *hfclient.Client, m manifest.Manifest) error {
 	if !torrentpack.IsCanonicalManifestPackingVersion(m.PackingVersion) {
-		return fmt.Errorf("non-canonical manifest packing_version %q (expected \"\", %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1)
+		return fmt.Errorf("non-canonical manifest packing_version %q (expected \"\", %q, %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1, torrentpack.PackProfileV1_2)
 	}
 	profile, err := torrentpack.NormalizePackProfile(m.PackingVersion)
 	if err != nil {
@@ -385,7 +385,7 @@ func repackManifestFromHF(ctx context.Context, hf *hfclient.Client, m manifest.M
 		return nil, err
 	}
 	if !torrentpack.IsCanonicalManifestPackingVersion(m.PackingVersion) {
-		return nil, fmt.Errorf("non-canonical manifest packing_version %q (expected \"\", %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1)
+		return nil, fmt.Errorf("non-canonical manifest packing_version %q (expected \"\", %q, %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1, torrentpack.PackProfileV1_2)
 	}
 	profile, err := torrentpack.NormalizePackProfile(m.PackingVersion)
 	if err != nil {
@@ -434,7 +434,7 @@ func verifyAndCoSignManifest(m manifest.Manifest, packRes *torrentpack.PackResul
 		return manifest.Attestation{}, fmt.Errorf("nil pack result")
 	}
 	if !torrentpack.IsCanonicalManifestPackingVersion(m.PackingVersion) {
-		return manifest.Attestation{}, fmt.Errorf("non-canonical manifest packing_version %q (expected \"\", %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1)
+		return manifest.Attestation{}, fmt.Errorf("non-canonical manifest packing_version %q (expected \"\", %q, %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1, torrentpack.PackProfileV1_2)
 	}
 	profile, err := torrentpack.NormalizePackProfile(m.PackingVersion)
 	if err != nil {

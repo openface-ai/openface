@@ -5779,7 +5779,7 @@ func validateAndSanitizeManifestCoreWithPureV1(
 		return zero, false, false, errors.New("catalog: negative total_size_bytes")
 	}
 	if !torrentpack.IsCanonicalManifestPackingVersion(m.PackingVersion) {
-		return zero, false, false, fmt.Errorf("catalog: non-canonical packing_version %q (expected \"\", %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1)
+		return zero, false, false, fmt.Errorf("catalog: non-canonical packing_version %q (expected \"\", %q, %q, or %q)", m.PackingVersion, torrentpack.PackProfileV1, torrentpack.PackProfileV1_1, torrentpack.PackProfileV1_2)
 	}
 	if (hasTorrent || m.PieceLength != 0) && !torrentpack.IsValidPieceLength(m.PieceLength) {
 		return zero, false, false, fmt.Errorf("catalog: invalid piece_length %d (must be a power of 2 in [%d, %d])", m.PieceLength, torrentpack.BlockSize, torrentpack.MaxPieceLength)

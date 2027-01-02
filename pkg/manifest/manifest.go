@@ -21,7 +21,7 @@ const SchemaVersion = "openface.manifest.v1"
 // Manifest is the immutable cryptographic descriptor for an archived open-source AI snapshot.
 type Manifest struct {
 	SchemaVersion   string        `json:"schema_version"`
-	PackingVersion  string        `json:"packing_version,omitempty"` // "" or "1.0" = OpenFace v1 legacy; "1.1" = Packing Standard v1.1
+	PackingVersion  string        `json:"packing_version,omitempty"` // "" or "1.0" = OpenFace v1 legacy; "1.1" / "1.2" = Packing Standard v1.1 / v1.2
 	RepoID          string        `json:"repo_id"`
 	RepoType        string        `json:"repo_type"` // "model" or "dataset"
 	Revision        string        `json:"revision"`

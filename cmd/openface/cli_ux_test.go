@@ -649,6 +649,9 @@ func TestDoctorChecksAndCompletionScripts(t *testing.T) {
 		if sh == "zsh" && !strings.Contains(script, `if [ "$funcstack[1]" = "_openface" ]; then _openface "$@"; else compdef _openface openface; fi`) {
 			t.Fatalf("zsh completion missing guarded compdef at EOF:\n%s", script)
 		}
+		if sh == "bash" && !strings.Contains(script, `compgen -W "1.2 1.1 1.0"`) {
+			t.Fatalf("bash completion must offer every --packing-version (1.2 1.1 1.0):\n%s", script)
+		}
 	}
 	if _, err := generateCompletionScript("csh"); err == nil {
 		t.Fatal("expected unsupported shell csh to return error")

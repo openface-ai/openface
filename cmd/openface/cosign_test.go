@@ -327,10 +327,11 @@ func TestCoSignDualProfileV1_0AndV1_1FromDirAndHF(t *testing.T) {
 	// Explicit canonical "1.0" PackingVersion is valid in IsCanonicalManifestPackingVersion.
 	if !torrentpack.IsCanonicalManifestPackingVersion("") ||
 		!torrentpack.IsCanonicalManifestPackingVersion("1.0") ||
-		!torrentpack.IsCanonicalManifestPackingVersion("1.1") {
-		t.Fatal("IsCanonicalManifestPackingVersion must accept \"\", \"1.0\", and \"1.1\"")
+		!torrentpack.IsCanonicalManifestPackingVersion("1.1") ||
+		!torrentpack.IsCanonicalManifestPackingVersion("1.2") {
+		t.Fatal("IsCanonicalManifestPackingVersion must accept \"\", \"1.0\", \"1.1\", and \"1.2\"")
 	}
-	for _, nonCanon := range []string{"v1.1", "v1.0", "1", " 1.1", "1.1 ", "2.0"} {
+	for _, nonCanon := range []string{"v1.1", "v1.2", "v1.0", "1", " 1.1", "1.1 ", "1.3", "2.0"} {
 		if torrentpack.IsCanonicalManifestPackingVersion(nonCanon) {
 			t.Fatalf("IsCanonicalManifestPackingVersion must reject %q", nonCanon)
 		}
@@ -383,6 +384,123 @@ func TestCoSignDualProfileV1_0AndV1_1FromDirAndHF(t *testing.T) {
 	}
 	if err := cmdSeedHFCache([]string{"--packing-version", "9.9", "--dry-run"}); err == nil {
 		t.Fatal("expected cmdSeedHFCache to reject unsupported --packing-version 9.9")
+	}
+}
+
+// co-sign must verify a divergent repo (a piece-aligned and a 0-byte file before the only padded
+// file) under both Packing Standard v1.2 and frozen v1.1, where the two rules give different
+// torrents, and must refuse a manifest whose hashes come from the other profile.
+func TestCoSignDivergentRepoV1_2AndFrozenV1_1RejectsCrossProfile(t *testing.T) {
+	rev := "4444444444444444444444444444444444444444"
+	repoID := "org/divergent-pads"
+	allFiles := map[string][]byte{
+		"a.bin": bytes.Repeat([]byte("x"), 262144), // piece-aligned: no pad
+		"b.txt": {},                                // 0-byte: no pad
+		"c.txt": []byte("hello"),                   // the only padded file
+	}
+	dir := t.TempDir()
+	for rel, content := range allFiles {
+		if err := os.WriteFile(filepath.Join(dir, rel), content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hfMock := hfclient.NewClient("")
+	hfMock.BaseURL = "https://hf.test"
+	hfMock.HTTPClient = &http.Client{
+		Transport: handlerRoundTripper(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasPrefix(r.URL.Path, "/api/models/"+repoID+"/tree/"):
+				var tree []hfclient.TreeEntry
+				for p, b := range allFiles {
+					sum := sha256.Sum256(b)
+					tree = append(tree, hfclient.TreeEntry{Type: "file", Path: p, Size: int64(len(b)), OID: hex.EncodeToString(sum[:])})
+				}
+				_ = json.NewEncoder(w).Encode(tree)
+			case strings.HasPrefix(r.URL.Path, "/"+repoID+"/resolve/"+rev+"/"):
+				b, ok := allFiles[strings.TrimPrefix(r.URL.Path, "/"+repoID+"/resolve/"+rev+"/")]
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write(b)
+			default:
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	buildManifest := func(pv string, packRes *torrentpack.PackResult) manifest.Manifest {
+		files := make([]manifest.FileEntry, 0, len(packRes.Files))
+		for _, pf := range packRes.Files {
+			files = append(files, manifest.FileEntry{Path: pf.Path, SizeBytes: pf.SizeBytes, SHA256: pf.SHA256Hex, PiecesRoot: pf.PiecesRootHex})
+		}
+		return manifest.Manifest{
+			SchemaVersion:  manifest.SchemaVersion,
+			PackingVersion: pv,
+			RepoID:         repoID,
+			RepoType:       "model",
+			Revision:       rev,
+			TotalSizeBytes: packRes.TotalBytes,
+			PieceLength:    packRes.PieceLength,
+			InfoHashV1:     packRes.InfoHashV1,
+			InfoHashV2:     packRes.InfoHashV2,
+			MagnetURI:      packRes.MagnetURI,
+			Files:          files,
+			Security:       manifest.AuditSecurity(files),
+			CreatedAt:      time.Now().UTC().Truncate(time.Second),
+		}
+	}
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	packs := map[string]*torrentpack.PackResult{}
+	for _, pv := range []string{torrentpack.PackProfileV1_2, torrentpack.PackProfileV1_1} {
+		packRes, err := torrentpack.PackDirectory(dir, torrentpack.PackOptions{Name: torrentpack.CanonicalRepoName(repoID, rev), Profile: pv})
+		if err != nil {
+			t.Fatalf("PackDirectory %s: %v", pv, err)
+		}
+		packs[pv] = packRes
+	}
+	if packs["1.2"].InfoHashV2 == packs["1.1"].InfoHashV2 {
+		t.Fatalf("fixture must diverge between v1.2 and v1.1, both gave %s", packs["1.2"].InfoHashV2)
+	}
+
+	// 1. Each profile co-signs its own manifest, from the local dir and from Hugging Face.
+	for _, pv := range []string{torrentpack.PackProfileV1_2, torrentpack.PackProfileV1_1} {
+		m := buildManifest(pv, packs[pv])
+		digest, _ := m.CanonicalDigest()
+		repackedDir, err := repackManifestFromDir(dir, m)
+		if err != nil {
+			t.Fatalf("repackManifestFromDir %s: %v", pv, err)
+		}
+		att, err := verifyAndCoSignManifest(m, repackedDir, "witness-dir", priv)
+		if err != nil || !manifest.VerifyAttestationWithDigest(att, digest) {
+			t.Fatalf("v%s dir co-sign: err=%v att=%+v", pv, err, att)
+		}
+		repackedHF, err := repackManifestFromHF(context.Background(), hfMock, m)
+		if err != nil {
+			t.Fatalf("repackManifestFromHF %s: %v", pv, err)
+		}
+		att, err = verifyAndCoSignManifest(m, repackedHF, "witness-hf", priv)
+		if err != nil || !manifest.VerifyAttestationWithDigest(att, digest) {
+			t.Fatalf("v%s hf co-sign: err=%v att=%+v", pv, err, att)
+		}
+	}
+
+	// 2. Hashes of one profile under the other's packing_version must be refused.
+	for _, tc := range []struct{ hashesFrom, claimed string }{
+		{torrentpack.PackProfileV1_2, torrentpack.PackProfileV1_1},
+		{torrentpack.PackProfileV1_1, torrentpack.PackProfileV1_2},
+	} {
+		m := buildManifest(tc.claimed, packs[tc.hashesFrom])
+		repacked, err := repackManifestFromDir(dir, m)
+		if err != nil {
+			t.Fatalf("repackManifestFromDir (v%s hashes as %q): %v", tc.hashesFrom, tc.claimed, err)
+		}
+		if _, err := verifyAndCoSignManifest(m, repacked, "witness-dir", priv); err == nil {
+			t.Fatalf("co-sign accepted v%s hashes under packing_version %q", tc.hashesFrom, tc.claimed)
+		}
 	}
 }
 

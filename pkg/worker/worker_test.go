@@ -169,6 +169,10 @@ func TestWorkerDefaultsToPackingV1_1AndForwardsOverride(t *testing.T) {
 	if wLegacy.cfg.PackingVersion != torrentpack.PackProfileV1 {
 		t.Fatalf("expected worker normalized legacy PackingVersion=%q, got %q", torrentpack.PackProfileV1, wLegacy.cfg.PackingVersion)
 	}
+	wV12 := New(Config{CatalogAPI: "https://api.openface.test", PackingVersion: "v1.2"})
+	if wV12.cfg.PackingVersion != torrentpack.PackProfileV1_2 {
+		t.Fatalf("expected worker normalized opt-in PackingVersion=%q, got %q", torrentpack.PackProfileV1_2, wV12.cfg.PackingVersion)
+	}
 }
 
 func TestWorkerBlocksRedirectsNoTokenLeakAndValidatesPackingVersionAndJobID(t *testing.T) {

@@ -249,6 +249,9 @@ func TestNormalizePackProfile(t *testing.T) {
 		"1.1":    PackProfileV1_1,
 		"v1.1":   PackProfileV1_1,
 		" V1.1 ": PackProfileV1_1,
+		"1.2":    PackProfileV1_2,
+		"v1.2":   PackProfileV1_2,
+		" V1.2 ": PackProfileV1_2,
 	}
 	for in, want := range valid {
 		got, err := NormalizePackProfile(in)
@@ -256,7 +259,7 @@ func TestNormalizePackProfile(t *testing.T) {
 			t.Errorf("NormalizePackProfile(%q) = (%q, %v), want (%q, nil)", in, got, err, want)
 		}
 	}
-	for _, bad := range []string{"0.9", "1.2", "2", "2.0", "latest", "v2"} {
+	for _, bad := range []string{"0.9", "1.3", "2", "2.0", "latest", "v2"} {
 		if got, err := NormalizePackProfile(bad); err == nil {
 			t.Errorf("expected NormalizePackProfile(%q) to fail, got %q", bad, got)
 		}

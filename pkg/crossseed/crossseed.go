@@ -1040,7 +1040,7 @@ func writeSparsePadFile(linkRoot, padDir, padName string, padLen int64, state *p
 	return nil
 }
 
-// StagePadFiles creates zero-block sparse BEP-47 .pad/<len> (v1.0) or .pad/<n>-<len> (v1.1)
+// StagePadFiles creates zero-block sparse BEP-47 .pad/<len> (v1.0) or .pad/<n>-<len> (v1.1, v1.2)
 // files under linkRoot for any matched file whose trailing boundary piece overlaps padding,
 // ensuring v1 piece verification succeeds cleanly for partial cross-seeded torrents without consuming disk blocks.
 func StagePadFiles(linkRoot string, m manifest.Manifest, matched []MatchedFile) error {
@@ -1054,7 +1054,7 @@ func StagePadFiles(linkRoot string, m manifest.Manifest, matched []MatchedFile) 
 	if m.PieceLength == 0 || len(m.Files) == 0 {
 		return nil
 	}
-	isV11 := profile == torrentpack.PackProfileV1_1
+	isV11 := torrentpack.IsPackingStandardProfile(profile)
 	matchedSet := make(map[string]bool, len(matched))
 	for _, mf := range matched {
 		matchedSet[normalizeRel(mf.ManifestPath)] = true
@@ -1075,6 +1075,7 @@ func StagePadFiles(linkRoot string, m manifest.Manifest, matched []MatchedFile) 
 	}
 	padDir := filepath.Join(linkRoot, ".pad")
 	staged := 0
+	padCount := 0
 	var padState padStageState
 	succeeded := false
 	defer func() {
@@ -1089,18 +1090,17 @@ func StagePadFiles(linkRoot string, m manifest.Manifest, matched []MatchedFile) 
 		if !isV11 && i >= lastNonEmpty {
 			continue
 		}
-		if !matchedSet[normalizeRel(f.Path)] {
-			continue
-		}
 		rem := f.SizeBytes % m.PieceLength
 		if rem == 0 {
 			continue
 		}
-		padLen := m.PieceLength - rem
-		padName := fmt.Sprintf("%d", padLen)
-		if isV11 {
-			padName = fmt.Sprintf("%d-%d", i+1, padLen)
+		// Count every pad the torrent has, staged or not: v1.2 numbers pads by this count.
+		padCount++
+		if !matchedSet[normalizeRel(f.Path)] {
+			continue
 		}
+		padLen := m.PieceLength - rem
+		padName := torrentpack.PadFileName(profile, i+1, padCount, padLen)
 		staged++
 		if staged > maxStagedPadFiles {
 			return fmt.Errorf("crossseed: manifest exceeds maximum %d staged .pad files", maxStagedPadFiles)

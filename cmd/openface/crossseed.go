@@ -190,8 +190,8 @@ func cmdCrossSeed(args []string) error {
 			subsetNote = " [" + m.Subset + "]"
 		}
 		packNote := ""
-		if m.Entry.Manifest.PackingVersion == torrentpack.PackProfileV1_1 {
-			packNote = " [Packing v1.1]"
+		if torrentpack.IsPackingStandardProfile(m.Entry.Manifest.PackingVersion) {
+			packNote = " [Packing v" + m.Entry.Manifest.PackingVersion + "]"
 		}
 		fmt.Printf("  [%d] %s/%s%s%s — %s (%s)\n",
 			i+1, m.RepoType, m.RepoID, subsetNote, packNote, crossseed.FormatMatchSummary(m), formatSeedBytes(m.MatchedBytes))

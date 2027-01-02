@@ -137,7 +137,7 @@ func renderBashCompletion() string {
 	b.WriteString("    return 0\n")
 	b.WriteString("  fi\n")
 	b.WriteString("  if [[ \"${prev}\" == \"--packing-version\" ]]; then\n")
-	b.WriteString("    COMPREPLY=( $(compgen -W \"1.1 1.0\" -- \"${cur}\") )\n")
+	b.WriteString("    COMPREPLY=( $(compgen -W \"1.2 1.1 1.0\" -- \"${cur}\") )\n")
 	b.WriteString("    return 0\n")
 	b.WriteString("  fi\n")
 	b.WriteString("  case \"${cmd}\" in\n")

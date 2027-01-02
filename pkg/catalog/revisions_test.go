@@ -455,6 +455,52 @@ func TestClassifyUpstreamDiffAllFiveClasses(t *testing.T) {
 	}
 }
 
+// Packing Standard v1.2 keeps v1.1's file exclusions, so a "1.2" archive must skip
+// .gitattributes and dotfiles upstream exactly like "1.1" does; a legacy v1.0 archive
+// counts them.
+func TestClassifyUpstreamDiffPackingV1_2UsesV1_1Exclusions(t *testing.T) {
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	rev1 := strings.Repeat("1", 40)
+	rev2 := strings.Repeat("2", 40)
+	wSHA := sha256Hex("weights-v1")
+	cfgSHA := sha256Hex("config-v1")
+	upstream := []UpstreamTreeFile{
+		{Path: "model.safetensors", SizeBytes: 10_000_000_000, SHA256: wSHA},
+		{Path: "config.json", SizeBytes: 2000, SHA256: cfgSHA},
+		{Path: "README.md", SizeBytes: 1250},
+		{Path: ".gitattributes", SizeBytes: 120},
+	}
+	for _, tc := range []struct {
+		pv        string
+		wantAdded int
+	}{
+		{torrentpack.PackProfileV1_2, 0},
+		{torrentpack.PackProfileV1_1, 0},
+		{"", 1},
+	} {
+		archived := manifest.Manifest{
+			RepoID:         "org/Inkling-2-Mini",
+			RepoType:       "model",
+			PackingVersion: tc.pv,
+			Revision:       rev1,
+			TotalSizeBytes: 10_000_000_000 + 2000 + 1000,
+			Files: []manifest.FileEntry{
+				{Path: "model.safetensors", SizeBytes: 10_000_000_000, SHA256: wSHA},
+				{Path: "config.json", SizeBytes: 2000, SHA256: cfgSHA},
+				{Path: "README.md", SizeBytes: 1000, SHA256: sha256Hex("readme-v1")},
+			},
+		}
+		ds := ClassifyUpstreamDiff(archived, upstream, rev2, "Update README", "2026-12-17T09:30:00Z", now)
+		if ds.AddedFiles != tc.wantAdded || ds.ModifiedFiles != 1 {
+			t.Fatalf("packing_version %q: added=%d modified=%d, want added=%d modified=1 (%+v)",
+				tc.pv, ds.AddedFiles, ds.ModifiedFiles, tc.wantAdded, ds)
+		}
+		if tc.pv != "" && (ds.Class != DriftDocsOnly || len(ds.SampleChanged) != 1 || ds.SampleChanged[0] != "README.md") {
+			t.Fatalf("packing_version %q: expected docs_only with only README.md changed, got %+v", tc.pv, ds)
+		}
+	}
+}
+
 func TestComputeManifestDiff(t *testing.T) {
 	w1 := sha256Hex("w1")
 	w2 := sha256Hex("w2")
