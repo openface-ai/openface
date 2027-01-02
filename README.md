@@ -117,6 +117,9 @@ openface status --markdown
 # Independently stream-verify & co-sign an archived commit (allowlisted witness keys)
 openface co-sign Qwen/Qwen3-0.6B-FP8 --from-hf --sign-key witness.key --witness-id my-lab
 
+# Or use an external signer with a pinned public key (see docs/become-a-witness.md)
+openface co-sign Qwen/Qwen3-0.6B-FP8 --from-hf --sign-cmd /opt/witness/sign --sign-pubkey "$PUBLIC_KEY" --witness-id my-lab --dry-run
+
 # Manage trusted Ed25519 witness co-signer keys (~/.openface/witnesses.json)
 openface trust list
 openface trust add <64-char-ed25519-pubkey-hex> --label my-lab

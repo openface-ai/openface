@@ -17,6 +17,8 @@ When multiple independent witnesses co-sign the exact same commit (`InfoHashV2`,
 
 ## Step 1: Generate an Ed25519 Witness Keypair
 
+If you use a vault or hardware signer, generate a dedicated Ed25519 key there, keep its public key for Step 2 and follow the [external signer instructions](#external-signer) in Step 3.
+
 Install `openface` from a tagged signed release on GitHub or [Codeberg Releases (`v0.5.0`)](https://codeberg.org/openface-ai/openface/releases/tag/v0.5.0), or build from source via GitHub, [Codeberg](https://codeberg.org/openface-ai/openface), or Radicle P2P (`rad clone rad:z2hKdoupZfFStHJheoc8UjD6MkQ4n --seed z6Mkt7SBHSvu9Kjw26RRNzZSXPRNnRzijppkWszxbZ22gKRM@openface.cx:8776` — see [`docs/node-setup.md`](node-setup.md)), then generate a dedicated witness keypair:
 
 ```bash
@@ -49,6 +51,35 @@ To prevent Sybil flooding, OpenFace gateways only accept co-signatures from allo
 ---
 
 ## Step 3: Stream-Verify & Co-Sign Archives (`openface co-sign`)
+
+Streaming verification (Option A) and local verification (Option B) both support either signing method. The examples in those sections use a local key file. For an external signer, replace `--sign-key ~/.openface/witness.key` with `--sign-cmd /opt/witness/sign --sign-pubkey "$PUBLIC_KEY"` and unset `OPENFACE_SIGN_KEY`.
+
+### External signer
+
+To keep the private key outside the model checker, point OpenFace at a trusted executable and pin the public key you registered. The executable runs after OpenFace verifies the files. A dry run requests a real signature and prints it locally.
+
+```sh
+openface co-sign Qwen/Qwen3-0.6B-FP8 --from-hf --dry-run \
+  --witness-id my-lab --sign-pubkey "$PUBLIC_KEY" --sign-cmd /opt/witness/sign
+```
+
+For example, with a [NoOops](https://nooops.dev) CLI that supports OpenFace, enable **OpenFace compatibility** on a dedicated key when you create it. The catalog requires both v1 and v2 signatures. Run `nooops connect --openface-key KEY_ID` once and approve the key. Save the following as an executable script at the path above, replacing the CLI path and Key ID. The hosted service is invite-only during development. Self-hosting is also available.
+
+```sh
+#!/bin/sh
+exec "$HOME/.local/bin/nooops" sign openface KEY_ID
+```
+
+Use a dedicated account with noninteractive credential storage. A compromised checker could still ask the signer for signatures. Limit access to the witness key and review usage.
+
+#### Signer interface
+
+* Set `--sign-cmd` and `--sign-pubkey` (or `OPENFACE_SIGN_CMD` and `OPENFACE_SIGN_PUBKEY`). Unset `OPENFACE_SIGN_KEY` and omit `--sign-key`.
+* OpenFace runs the absolute executable path directly, with no arguments, a limited environment and a 90-second timeout. Use a wrapper for arguments. Keep credentials out of the wrapper.
+* The signer receives `HOME`, `PATH`, `USERPROFILE`, `SystemRoot`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` when set. macOS also passes `TMPDIR`. Windows also passes `TEMP`, `TMP`, `APPDATA` and `LOCALAPPDATA`. OpenFace does not forward `HF_TOKEN`.
+* Read one JSON object from stdin. It contains `version` (1), `purpose` (`openface-witness-attestation`), `repo_type`, `repo_id`, `revision`, `infohash_v2`, `witness_id` and `canonical_digest_hex`.
+* Return one JSON object on stdout (8 KiB maximum) with `witness_id`, `public_key_hex`, `signed_at` (UTC in the form `YYYY-MM-DDTHH:MM:SSZ`), `signature_hex` and `signature_v2_hex`. Use the time of signing. OpenFace accepts timestamps from one minute before it starts the signer through one minute after the signer returns. Sign the 32 digest bytes for v1 and the UTF-8 string `openface-witness-v2\n<witness_id>\n<signed_at>\n<canonical_digest_hex>` for v2, using actual line breaks.
+* Exit zero on success. OpenFace checks the pinned key, witness ID and both signatures before printing or submitting the result. If the signer exits with an error or returns malformed output, OpenFace can include the last 2 KiB of stderr on one line. Keep secrets out of diagnostics.
 
 ### Option A: Zero-Disk Streaming Verification from Hugging Face
 

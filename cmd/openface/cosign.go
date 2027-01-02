@@ -78,6 +78,8 @@ func cmdCoSign(args []string) error {
 	subset := fs.String("subset", "", "Optional subset label for partitioned dataset archives")
 	apiURL := fs.String("api", "https://openface.co", "OpenFace catalog API URL")
 	signKeyPath := fs.String("sign-key", os.Getenv("OPENFACE_SIGN_KEY"), "Path to Ed25519 witness private key file (hex)")
+	signCmd := fs.String("sign-cmd", os.Getenv("OPENFACE_SIGN_CMD"), "Absolute path to a witness signing executable")
+	signPub := fs.String("sign-pubkey", os.Getenv("OPENFACE_SIGN_PUBKEY"), "Expected Ed25519 public key (hex) for --sign-cmd")
 	witnessID := fs.String("witness-id", os.Getenv("OPENFACE_WITNESS_ID"), "Human-readable witness ID bound into the v2 Ed25519 signature")
 	localDir := fs.String("dir", "", "Verify against an existing local directory (mutually exclusive with --from-hf)")
 	fromHF := fs.Bool("from-hf", false, "Stream every file zero-disk from Hugging Face at the exact pinned commit SHA")
@@ -94,7 +96,7 @@ func cmdCoSign(args []string) error {
 	}
 	*repoID = strings.TrimSpace(*repoID)
 	if *repoID == "" {
-		return fmt.Errorf("usage: openface co-sign <org/repo> --sign-key <path> --witness-id <id> [--from-hf | --dir <path>]")
+		return fmt.Errorf("usage: openface co-sign <org/repo> (--sign-key <path> | --sign-cmd <path> --sign-pubkey <hex>) --witness-id <id> [--from-hf | --dir <path>]")
 	}
 	if err := validateRepoID(*repoID); err != nil {
 		return err
@@ -104,9 +106,6 @@ func cmdCoSign(args []string) error {
 		return err
 	}
 	*repoType = validType
-	if strings.TrimSpace(*signKeyPath) == "" {
-		return fmt.Errorf("--sign-key (or OPENFACE_SIGN_KEY) is required")
-	}
 	cleanWitnessID, err := validateWitnessID(*witnessID)
 	if err != nil {
 		return err
@@ -116,16 +115,12 @@ func cmdCoSign(args []string) error {
 	}
 	useHF := *fromHF || strings.TrimSpace(*localDir) == ""
 
-	priv, err := loadPrivateKeyHex(*signKeyPath)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	signer, err := newWitnessSigner(ctx, *signKeyPath, *signCmd, *signPub)
 	if err != nil {
 		return err
 	}
-	if len(priv) != ed25519.PrivateKeySize {
-		return fmt.Errorf("invalid Ed25519 private key length %d (expected %d)", len(priv), ed25519.PrivateKeySize)
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	apiBase := strings.TrimRight(strings.TrimSpace(*apiURL), "/")
 	apiMirrors := mirror.BuildCandidateList(apiBase, nil)
@@ -173,9 +168,9 @@ func cmdCoSign(args []string) error {
 		return fmt.Errorf("independent verification failed (refusing to sign): %w", err)
 	}
 
-	att, err := verifyAndCoSignManifest(m, packRes, cleanWitnessID, priv)
+	att, err := verifyAndCoSignManifest(m, packRes, cleanWitnessID, signer)
 	if err != nil {
-		return fmt.Errorf("cryptographic mismatch (refusing to sign): %w", err)
+		return fmt.Errorf("co-sign failed: %w", err)
 	}
 
 	payload := coSignPayload{
@@ -187,7 +182,10 @@ func cmdCoSign(args []string) error {
 	}
 
 	if *dryRun {
-		raw, _ := json.MarshalIndent(payload, "", "  ")
+		raw, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			return fmt.Errorf("encode dry-run result: %w", err)
+		}
 		fmt.Println(string(raw))
 		return nil
 	}
@@ -429,7 +427,7 @@ func repackManifestFromHF(ctx context.Context, hf *hfclient.Client, m manifest.M
 // PackResult and the catalog manifest (exact InfoHashV2, InfoHashV1, total bytes, canonical
 // piece length, security audit fields, file list, sizes, and per-file SHA-256 digests) before
 // emitting a v2 Ed25519 attestation.
-func verifyAndCoSignManifest(m manifest.Manifest, packRes *torrentpack.PackResult, witnessID string, priv ed25519.PrivateKey) (manifest.Attestation, error) {
+func verifyAndCoSignManifest(m manifest.Manifest, packRes *torrentpack.PackResult, witnessID string, signer witnessSigner) (manifest.Attestation, error) {
 	if packRes == nil {
 		return manifest.Attestation{}, fmt.Errorf("nil pack result")
 	}
@@ -443,9 +441,6 @@ func verifyAndCoSignManifest(m manifest.Manifest, packRes *torrentpack.PackResul
 	cleanID, err := validateWitnessID(witnessID)
 	if err != nil {
 		return manifest.Attestation{}, err
-	}
-	if len(priv) != ed25519.PrivateKeySize {
-		return manifest.Attestation{}, fmt.Errorf("invalid Ed25519 private key length %d", len(priv))
 	}
 	if err := validateManifestFilePaths(m.Files); err != nil {
 		return manifest.Attestation{}, err
@@ -495,13 +490,22 @@ func verifyAndCoSignManifest(m manifest.Manifest, packRes *torrentpack.PackResul
 		}
 	}
 
-	cloned := m
-	cloned.Attestations = nil
-	if err := cloned.Sign(cleanID, priv); err != nil {
-		return manifest.Attestation{}, err
+	return signer(m, cleanID)
+}
+
+func localSigner(priv ed25519.PrivateKey) witnessSigner {
+	return func(m manifest.Manifest, cleanID string) (manifest.Attestation, error) {
+		if len(priv) != ed25519.PrivateKeySize {
+			return manifest.Attestation{}, fmt.Errorf("invalid Ed25519 private key length %d", len(priv))
+		}
+		cloned := m
+		cloned.Attestations = nil
+		if err := cloned.Sign(cleanID, priv); err != nil {
+			return manifest.Attestation{}, err
+		}
+		if len(cloned.Attestations) != 1 {
+			return manifest.Attestation{}, fmt.Errorf("failed to generate v2 witness attestation")
+		}
+		return cloned.Attestations[0], nil
 	}
-	if len(cloned.Attestations) != 1 {
-		return manifest.Attestation{}, fmt.Errorf("failed to generate v2 witness attestation")
-	}
-	return cloned.Attestations[0], nil
 }
