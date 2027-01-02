@@ -170,9 +170,27 @@ func TestPadFileName(t *testing.T) {
 		{PackProfileV1, "262139"},
 		{PackProfileV1_1, "3-262139"},
 		{PackProfileV1_2, "1-262139"},
+		// Callers outside the packer may pass an unnormalized profile.
+		{"v1.2", "1-262139"},
+		{" 1.2", "1-262139"},
+		{"V1.1 ", "3-262139"},
+		{"", "262139"},
 	} {
 		if got := PadFileName(tc.profile, 3, 1, 262139); got != tc.want {
 			t.Errorf("PadFileName(%q, 3, 1, 262139) = %q, want %q", tc.profile, got, tc.want)
+		}
+	}
+}
+
+func TestIsPackingStandardProfileNormalizes(t *testing.T) {
+	for _, p := range []string{"1.1", "1.2", "v1.1", "v1.2", " 1.2", "V1.2 "} {
+		if !IsPackingStandardProfile(p) {
+			t.Errorf("IsPackingStandardProfile(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{"", "1.0", "v1", "1.3", "2.0", "latest"} {
+		if IsPackingStandardProfile(p) {
+			t.Errorf("IsPackingStandardProfile(%q) = true, want false", p)
 		}
 	}
 }

@@ -477,7 +477,7 @@ type IndexOptions struct {
 	MaxFiles            int      // optional safety cap on file count (0 = unlimited)
 	WebSeedGateway      string   // e.g. "https://openface.co" for BEP-19 multi-file 302 WebSeed redirect
 	ExtraSeeds          []string
-	PackingVersion      string   // Packing standard profile ("1.2" default when empty; "1.1" / "1.0" for existing swarms)
+	PackingVersion      string   // Packing standard profile ("1.1" default when empty; "1.2" opt-in; "1.0" for legacy v1 swarms)
 	HashingThreads      int      // optional concurrent multi-file streaming/hashing workers (<=1 sequential, capped at 16)
 	CheckpointDir       string   // optional directory for resumable per-file hash checkpoints across disconnects
 	OnPartitionStart    func(partIdx, partTotal int, subsetName string, fileCount int, totalBytes int64)

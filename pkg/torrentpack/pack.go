@@ -51,7 +51,10 @@ const (
 	// DefaultPackProfile is the default packing profile used by CLI and indexer commands.
 	// Inside PackOptions, zero-value Profile == "" continues to default to PackProfileV1 so
 	// existing library callers and v1 swarms remain 100% unchanged.
-	DefaultPackProfile = PackProfileV1_2
+	// It stays PackProfileV1_1 while mirrors and witnesses upgrade to a release that reads
+	// "1.2" (older releases drop "1.2" manifests as non-canonical); v1.2 is opt-in with
+	// --packing-version 1.2 until the default moves in a later release.
+	DefaultPackProfile = PackProfileV1_1
 )
 
 // IsCanonicalManifestPackingVersion reports whether raw is an exact canonical manifest
@@ -60,19 +63,23 @@ func IsCanonicalManifestPackingVersion(raw string) bool {
 	return raw == "" || raw == PackProfileV1 || raw == PackProfileV1_1 || raw == PackProfileV1_2
 }
 
-// IsPackingStandardProfile reports whether a normalized profile follows Packing Standard
-// v1.1 or later (v1.1 piece-length curve, file exclusions and padding of every file).
+// IsPackingStandardProfile reports whether a profile follows Packing Standard v1.1 or later
+// (v1.1 piece-length curve, file exclusions and padding of every file). The profile is
+// normalized first, so "v1.2" and " 1.2" count; an unsupported profile does not.
 // The only difference between v1.1 and v1.2 is the pad counter (see PadFileName).
 func IsPackingStandardProfile(profile string) bool {
-	return profile == PackProfileV1_1 || profile == PackProfileV1_2
+	p, err := NormalizePackProfile(profile)
+	return err == nil && (p == PackProfileV1_1 || p == PackProfileV1_2)
 }
 
-// PadFileName returns the name of the BEP-47 pad entry under .pad/ for a normalized profile:
+// PadFileName returns the name of the BEP-47 pad entry under .pad/ for a profile:
 // "<padLen>" for v1.0, "<realFileNum>-<padLen>" for v1.1 (1-based index of the real file in
 // canonical order), and "<padNum>-<padLen>" for v1.2 (1-based count of pad entries emitted
-// so far, including this one).
+// so far, including this one). The profile is normalized first, so "v1.2" and " 1.2" name
+// pads as v1.2 does; an unsupported profile gets v1.0 names.
 func PadFileName(profile string, realFileNum, padNum int, padLen int64) string {
-	switch profile {
+	p, _ := NormalizePackProfile(profile)
+	switch p {
 	case PackProfileV1_1:
 		return fmt.Sprintf("%d-%d", realFileNum, padLen)
 	case PackProfileV1_2:

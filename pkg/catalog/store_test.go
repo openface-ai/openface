@@ -483,7 +483,7 @@ func TestValidateAndSanitizeManifestPackingVersionAndPieceLength(t *testing.T) {
 	}
 
 	// 1. Non-canonical PackingVersion MUST be rejected even when NormalizePackProfile would accept aliases.
-	for _, badPV := range []string{"v1.1", "1.1 ", " 1.1", "1", "v1.0", "1.0 ", "2.0"} {
+	for _, badPV := range []string{"v1.1", "1.1 ", " 1.1", "v1.2", " 1.2", "1.2 ", "1.3", "1", "v1.0", "1.0 ", "2.0"} {
 		m := base
 		m.PackingVersion = badPV
 		if _, err := store.UpsertManifest(m, pack.TorrentBytes); err == nil {
@@ -516,7 +516,7 @@ func TestValidateAndSanitizeManifestPackingVersionAndPieceLength(t *testing.T) {
 	}
 
 	// 4. Canonical "", "1.0", and "1.1" with valid power-of-2 PieceLength succeed.
-	for _, okPV := range []string{"", "1.0", "1.1"} {
+	for _, okPV := range []string{"", "1.0", "1.1", "1.2"} {
 		m := base
 		m.PackingVersion = okPV
 		if _, err := store.UpsertManifest(m, pack.TorrentBytes); err != nil {

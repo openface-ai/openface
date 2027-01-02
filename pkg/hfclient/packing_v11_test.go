@@ -14,7 +14,7 @@ import (
 	"github.com/openface-ai/openface/pkg/torrentpack"
 )
 
-func TestStreamIndexDefaultsToPackingV1_2AndExcludesV1_1Paths(t *testing.T) {
+func TestStreamIndexDefaultsToPackingV1_1AndExcludesV1_1Paths(t *testing.T) {
 	fileBodies := map[string][]byte{
 		"a/b":                  bytes.Repeat([]byte("x"), 16385),
 		"a.txt":                []byte("hello"),
@@ -71,7 +71,7 @@ func TestStreamIndexDefaultsToPackingV1_2AndExcludesV1_1Paths(t *testing.T) {
 
 	c := &Client{BaseURL: "https://hf.mock", HTTPClient: &http.Client{Transport: transport}}
 
-	// 1. Default PackingVersion (empty) MUST cut over to Packing Standard v1.2 and reproduce
+	// 1. Default PackingVersion (empty) MUST cut over to Packing Standard v1.1 and reproduce
 	//    the exact golden conformance hashes after excluding dotfiles/__pycache__/id_rsa/.pem/.part/.incomplete!
 	resV11, err := c.StreamIndexRepo(context.Background(), IndexOptions{
 		RepoType:       "model",
@@ -81,8 +81,8 @@ func TestStreamIndexDefaultsToPackingV1_2AndExcludesV1_1Paths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StreamIndexRepo default v1.1 failed: %v", err)
 	}
-	if resV11.Manifest.PackingVersion != torrentpack.PackProfileV1_2 {
-		t.Fatalf("expected Manifest.PackingVersion=%q, got %q", torrentpack.PackProfileV1_2, resV11.Manifest.PackingVersion)
+	if resV11.Manifest.PackingVersion != torrentpack.PackProfileV1_1 {
+		t.Fatalf("expected Manifest.PackingVersion=%q, got %q", torrentpack.PackProfileV1_1, resV11.Manifest.PackingVersion)
 	}
 	if len(resV11.Manifest.Files) != 2 {
 		t.Fatalf("expected 2 included files after v1.1 exclusions, got %d (%+v)", len(resV11.Manifest.Files), resV11.Manifest.Files)

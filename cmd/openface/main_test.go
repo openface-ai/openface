@@ -275,7 +275,7 @@ func TestSprint1CLISafeJoinSymlinkAndHFVerify(t *testing.T) {
 	}
 }
 
-func TestSeedHFCacheAutoAlignsToV1_0CatalogDefaultsV1_2UnindexedAndStagesPad(t *testing.T) {
+func TestSeedHFCacheAutoAlignsToV1_0CatalogDefaultsV1_1UnindexedAndStagesPad(t *testing.T) {
 	rev := "1111111111111111111111111111111111111111"
 
 	// Create a cached HF snapshot directory containing .gitattributes (included in v1.0, excluded in v1.1),
@@ -442,7 +442,7 @@ func TestSeedHFCacheAutoAlignsToV1_0CatalogDefaultsV1_2UnindexedAndStagesPad(t *
 		t.Fatalf("expected exact v1.0 full match with prehashed=true and 3 files (incl .gitattributes), got cand=%+v", cand)
 	}
 
-	// 2. Unindexed repo: defaults cleanly to Packing Standard v1.2 (excludes .gitattributes).
+	// 2. Unindexed repo: defaults cleanly to Packing Standard v1.1 (excludes .gitattributes).
 	snapNew := hfclient.CachedSnapshot{RepoType: "model", RepoID: v11UnindexedRepo, Revision: rev, SnapshotPath: snapDir}
 	newPack, newProfile, webSeeds, newCand, newUnindexed, newCorrupt, err := packAndEvaluateCachedSnapshot(context.Background(), snapNew, cacheSnapshotPackOptions{
 		APIURL:                 "https://openface.test",
@@ -453,10 +453,10 @@ func TestSeedHFCacheAutoAlignsToV1_0CatalogDefaultsV1_2UnindexedAndStagesPad(t *
 		HTTPClient:             client,
 	})
 	if err != nil || !newUnindexed || newCorrupt != "" {
-		t.Fatalf("unindexed repo default v1.2 failed: err=%v unindexed=%v corrupt=%q", err, newUnindexed, newCorrupt)
+		t.Fatalf("unindexed repo default v1.1 failed: err=%v unindexed=%v corrupt=%q", err, newUnindexed, newCorrupt)
 	}
-	if newProfile != torrentpack.PackProfileV1_2 || newPack.InfoHashV2 != v11PackExpected.InfoHashV2 || newCand.matchedSwarm {
-		t.Fatalf("expected unindexed repo to default to v1.2 (%s), got profile=%q ih2=%s matched=%v",
+	if newProfile != torrentpack.PackProfileV1_1 || newPack.InfoHashV2 != v11PackExpected.InfoHashV2 || newCand.matchedSwarm {
+		t.Fatalf("expected unindexed repo to default to v1.1 (%s), got profile=%q ih2=%s matched=%v",
 			v11PackExpected.InfoHashV2, newProfile, newPack.InfoHashV2, newCand.matchedSwarm)
 	}
 

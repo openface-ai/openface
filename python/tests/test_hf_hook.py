@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import io
 import os
@@ -1529,6 +1530,53 @@ class TestPackingVerifierHardening(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             verify_packing.verify_torrent_bytes(bad_torrent, "spurious-pad")
+
+    # A piece-aligned and a 0-byte file before the only padded file: v1.2 names the pad
+    # .pad/1-262139, frozen v1.1 names it .pad/3-262139.
+    DIVERGENT_FILES = [
+        {"path": "a.bin", "content_utf8": "x" * 262144},
+        {"path": "b.txt", "content_utf8": ""},
+        {"path": "c.txt", "content_utf8": "hello"},
+    ]
+
+    def _divergent_torrent(self, profile: str) -> bytes:
+        vec = {"name": "org--divergent@0123456789ab", "profile": profile, "files": self.DIVERGENT_FILES}
+        return verify_packing.pack_vector(vec)["torrent_bytes"]
+
+    def test_verify_torrent_profile_rejects_other_pad_counter(self) -> None:
+        v12 = self._divergent_torrent("1.2")
+        v11 = self._divergent_torrent("1.1")
+        self.assertIn(b"1-262139", v12)
+        self.assertIn(b"3-262139", v11)
+        with contextlib.redirect_stdout(io.StringIO()):
+            for raw, profile in ((v12, "1.2"), (v12, "auto"), (v11, "1.1"), (v11, "auto")):
+                verify_packing.verify_torrent_bytes(raw, "divergent", profile=profile)
+        with self.assertRaisesRegex(ValueError, "pad path mismatch"):
+            verify_packing.verify_torrent_bytes(v11, "v1.1-as-1.2", profile="1.2")
+        with self.assertRaisesRegex(ValueError, "pad path mismatch"):
+            verify_packing.verify_torrent_bytes(v12, "v1.2-as-1.1", profile="1.1")
+
+    def test_verify_torrent_auto_rejects_mixed_pad_counters(self) -> None:
+        # Two padded files after a 0-byte one: v1.2 gives .pad/1, .pad/2 and v1.1 .pad/2, .pad/3.
+        # A torrent with the first pad named by one rule and the second by the other passes neither.
+        vec = {
+            "name": "org--mixed@0123456789ab",
+            "profile": "1.2",
+            "files": [
+                {"path": "a.txt", "content_utf8": ""},
+                {"path": "b.txt", "content_utf8": "hello"},
+                {"path": "c.txt", "content_utf8": "world!"},
+            ],
+        }
+        v12 = verify_packing.pack_vector(vec)["torrent_bytes"]
+        self.assertIn(b"1-262139", v12)
+        self.assertIn(b"2-262138", v12)
+        # Rename only the second pad to its v1.1 name; both names are 8 bytes, so bencode lengths hold.
+        mixed = v12.replace(b"8:2-262138", b"8:3-262138")
+        self.assertNotEqual(mixed, v12)
+        for profile in ("auto", "1.2", "1.1"):
+            with self.assertRaisesRegex(ValueError, "pad path mismatch", msg=profile):
+                verify_packing.verify_torrent_bytes(mixed, "mixed", profile=profile)
 
 
 if __name__ == "__main__":

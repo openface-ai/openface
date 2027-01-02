@@ -1501,7 +1501,7 @@ func cmdWorker(args []string) error {
 	publishToken := fs.String("publish-token", os.Getenv("OPENFACE_PUBLISH_TOKEN"), "Optional Bearer token for worker claim/publish auth")
 	hfToken := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token")
 	maxRepoSizeStr := fs.String("max-repo-size", "250GB", "Maximum total repo size accepted from the public archive queue (e.g. 250GB)")
-	packingVersion := fs.String("packing-version", torrentpack.DefaultPackProfile, "Canonical packing standard version (1.2 default; 1.1 and 1.0 for existing swarms)")
+	packingVersion := fs.String("packing-version", torrentpack.DefaultPackProfile, "Canonical packing standard version (1.1 default; 1.2 opt-in Packing Standard v1.2; 1.0 legacy)")
 	hashingThreads := fs.Int("hashing-threads", defaultHashConcurrency(), "Concurrent multi-file streaming/hashing workers (1-16; defaults to min(4, CPU))")
 	checkpointDir := fs.String("checkpoint-dir", "", "Optional directory for resumable per-file hash checkpoints across disconnects")
 	pollSec := fs.Int("poll-seconds", 15, "Queue poll interval in seconds")
@@ -1679,7 +1679,7 @@ func cmdPack(args []string) error {
 	witnessID := fs.String("witness-id", envOrDefault("OPENFACE_WITNESS_ID", "local-witness"), "Witness identifier used with --sign-key")
 	publishURL := fs.String("publish", "", "Optional OpenFace API URL to publish manifest + .torrent")
 	publishToken := fs.String("publish-token", os.Getenv("OPENFACE_PUBLISH_TOKEN"), "Optional Bearer publish token")
-	packingVersion := fs.String("packing-version", torrentpack.DefaultPackProfile, "Canonical packing standard version (1.2 default; 1.1 and 1.0 for existing swarms)")
+	packingVersion := fs.String("packing-version", torrentpack.DefaultPackProfile, "Canonical packing standard version (1.1 default; 1.2 opt-in Packing Standard v1.2; 1.0 legacy)")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
@@ -2739,7 +2739,7 @@ func cmdIndexHF(args []string) error {
 	token := fs.String("hf-token", os.Getenv("HF_TOKEN"), "Optional Hugging Face token")
 	signKey := fs.String("sign-key", os.Getenv("OPENFACE_SIGN_KEY"), "Optional Ed25519 witness key file")
 	witnessID := fs.String("witness-id", envOrDefault("OPENFACE_WITNESS_ID", "openface-worker"), "Witness ID")
-	packingVersion := fs.String("packing-version", torrentpack.DefaultPackProfile, "Canonical packing standard version (1.2 default; 1.1 and 1.0 for existing swarms)")
+	packingVersion := fs.String("packing-version", torrentpack.DefaultPackProfile, "Canonical packing standard version (1.1 default; 1.2 opt-in Packing Standard v1.2; 1.0 legacy)")
 	hashingThreads := fs.Int("hashing-threads", defaultHashConcurrency(), "Concurrent multi-file streaming/hashing workers (1-16; defaults to min(4, CPU))")
 	checkpointDir := fs.String("checkpoint-dir", "", "Optional directory for resumable per-file hash checkpoints across disconnects")
 	if err := parseFlagsFlexible(fs, args); err != nil {
@@ -2917,7 +2917,7 @@ func cmdSeedHFCache(args []string) error {
 	dryRun := fs.Bool("dry-run", false, "Only list discovered cached repos without hashing")
 	hashCacheDir := fs.String("hash-cache", "", "Directory of saved per-file hashes; files unchanged since an earlier run (same path, inode, size, mtime, ctime) are not read again (default <out>/hash-cache)")
 	noHashCache := fs.Bool("no-hash-cache", false, "Hash and verify everything from scratch: ignore the hash cache and recorded piece completion")
-	packingVersion := fs.String("packing-version", torrentpack.DefaultPackProfile, "Canonical packing standard version (1.2 default; 1.1 and 1.0 for existing swarms)")
+	packingVersion := fs.String("packing-version", torrentpack.DefaultPackProfile, "Canonical packing standard version (1.1 default; 1.2 opt-in Packing Standard v1.2; 1.0 legacy)")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
@@ -3430,7 +3430,7 @@ func fetchCatalogEntryForCache(
 // and the repo already has a verified live catalog entry, it automatically aligns the packing
 // profile to the catalog entry's canonical profile (v1.0, v1.1 or v1.2) so legacy v1.0 swarms
 // (including .gitattributes) achieve an exact FullMatch + prehashed fast path while unindexed
-// repos default to Packing Standard v1.2.
+// repos default to DefaultPackProfile (Packing Standard v1.1).
 func packAndEvaluateCachedSnapshot(
 	ctx context.Context,
 	s hfclient.CachedSnapshot,

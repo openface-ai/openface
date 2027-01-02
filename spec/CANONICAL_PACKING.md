@@ -18,8 +18,8 @@ openface pack(node_A, repo@rev, profile) == openface pack(node_B, repo@rev, prof
 
 Non-deterministic fields (`creation date`, `created by`, `comment`, `announce`, `announce-list`, `url-list`) live **strictly outside** the `info` dictionary and therefore never change the infohash.
 
-- **`packing_version: "1.2"` (Default for newly indexed & packed repos):** Implements Packing Standard v1.2 (piece-length curve up to `256 MiB`, numbered `.pad/<n>-<pad_length>` on multi-file torrents including the final non-empty file where `<n>` counts emitted pad entries, no `.pad` on single-file torrents, and unified dotfile/secret exclusions). Identical to v1.1 except for how `<n>` is chosen (Section 4.2).
-- **`packing_version: "1.1"` (Existing v1.1 swarms):** Packing Standard v1.1 as first shipped, with `<n>` = index of the real file. Preserved **bit-for-bit** for existing v1.1 archives and witness attestations (`--packing-version 1.1` override). It gives the same torrent as v1.2 unless a 0-byte or piece-aligned file comes before a padded file.
+- **`packing_version: "1.2"` (Opt-in with `--packing-version 1.2`; planned default in a later release):** Implements Packing Standard v1.2 (piece-length curve up to `256 MiB`, numbered `.pad/<n>-<pad_length>` on multi-file torrents including the final non-empty file where `<n>` counts emitted pad entries, no `.pad` on single-file torrents, and unified dotfile/secret exclusions). Identical to v1.1 except for how `<n>` is chosen (Section 4.2).
+- **`packing_version: "1.1"` (Current default for newly indexed & packed repos):** Packing Standard v1.1 as first shipped, with `<n>` = index of the real file. Preserved **bit-for-bit** for existing v1.1 archives and witness attestations. It stays the default until mirrors and witnesses run a release that accepts `"1.2"` (older releases reject `"1.2"` manifests as non-canonical). It gives the same torrent as v1.2 unless a 0-byte or piece-aligned file comes before a padded file.
 - **`packing_version` omitted or `"1.0"` (Legacy v1.0 swarms):** Preserved **bit-for-bit** for all existing OpenFace v1 archives and Ed25519 witness attestations (`--packing-version 1.0` opt-in override on CLI/worker/indexer; `openface co-sign` automatically selects the matching profile from `manifest.packing_version`).
 
 ---
@@ -28,7 +28,7 @@ Non-deterministic fields (`creation date`, `created by`, `comment`, `announce`, 
 
 1. **Root Directory Name (`info.name`):**  
    Normalized repository identifier using `--` separator and short 12-char commit suffix (`<org>--<repo>@<commit_12>`, or `<model>@<commit_12>` for bare repo IDs, e.g. `unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0`). Multi-TB dataset partitions retain OpenFace's `--<subset>` suffix (`<org>--<repo>--<subset>@<commit_12>`).
-2. **Excluded Paths (Packing Standard v1.1 Section 3):**
+2. **Excluded Paths (Packing Standard v1.1 / v1.2 Section 3):**
    - Any path component starting with `.` (all dotfiles and dot-directories: `.git/`, `.gitattributes`, `.pad/`, `.DS_Store`, `.huggingface/`, `.no_exist/`, `.env`, etc.)
    - Any path component equal to `__pycache__` (e.g. `__pycache__/foo.pyc`, `a/__pycache__/b`)
    - Any path component starting with `id_rsa` (matching `(^|/)id_rsa`, e.g. `id_rsa`, `id_rsa.pub`, `keys/id_rsa`)
@@ -49,7 +49,7 @@ Non-deterministic fields (`creation date`, `created by`, `comment`, `announce`, 
 
 Piece length $L$ MUST be a power of two, at least `16 KiB` (BEP-52 block size) and at most `256 MiB`, chosen deterministically from total payload size $S$ (in bytes).
 
-### 3.1 Packing Standard v1.1 (Section 4 Curve — Default)
+### 3.1 Packing Standard v1.1 / v1.2 (Section 4 Curve — Default)
 
 Using exact integer comparisons (`MIN_EXP = 18`, `MAX_EXP = 26`, `TARGET_PIECES = 2000`, `MAX_PIECES = 57000`, ceiling `exp = 28`):
 
