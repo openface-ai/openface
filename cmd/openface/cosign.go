@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -85,6 +86,7 @@ func cmdCoSign(args []string) error {
 	trustedWitnesses := fs.String("trusted-witnesses", os.Getenv("OPENFACE_TRUSTED_WITNESSES"), "Optional comma-separated Ed25519 witness keys overriding built-in pins when fetching manifest")
 	allowUnverified := fs.Bool("allow-unverified", false, "Allow fetching an unverified manifest before independent re-hashing")
 	dryRun := fs.Bool("dry-run", false, "Verify and print the signed co-sign JSON payload without posting to --api")
+	skipIfSigned := fs.Bool("skip-if-signed", false, "Exit 0 without re-streaming if this witness ID or public key already attested the manifest")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
@@ -159,6 +161,12 @@ func cmdCoSign(args []string) error {
 	}
 
 	m := entry.Manifest
+	pubHex := hex.EncodeToString(priv.Public().(ed25519.PublicKey))
+	if *skipIfSigned && manifestHasWitnessAttestation(m, cleanWitnessID, pubHex) {
+		fmt.Printf("[SKIP] %s@%s already co-signed by %s (skipping re-verification)\n",
+			m.RepoID, m.Revision[:min(12, len(m.Revision))], cleanWitnessID)
+		return nil
+	}
 	fmt.Printf("[co-sign] independently re-verifying %s@%s (%d files, %.1f MB)...\n",
 		m.RepoID, m.Revision[:min(12, len(m.Revision))], len(m.Files), float64(m.TotalSizeBytes)/1e6)
 
@@ -504,4 +512,20 @@ func verifyAndCoSignManifest(m manifest.Manifest, packRes *torrentpack.PackResul
 		return manifest.Attestation{}, fmt.Errorf("failed to generate v2 witness attestation")
 	}
 	return cloned.Attestations[0], nil
+}
+
+// manifestHasWitnessAttestation reports whether m already carries an attestation
+// from the given witnessID or Ed25519 public key (hex, case-insensitive).
+func manifestHasWitnessAttestation(m manifest.Manifest, witnessID, pubHex string) bool {
+	cleanID := strings.TrimSpace(witnessID)
+	cleanPub := strings.ToLower(strings.TrimSpace(pubHex))
+	for _, att := range m.Attestations {
+		if cleanID != "" && strings.TrimSpace(att.WitnessID) == cleanID {
+			return true
+		}
+		if cleanPub != "" && strings.ToLower(strings.TrimSpace(att.PublicKeyHex)) == cleanPub {
+			return true
+		}
+	}
+	return false
 }

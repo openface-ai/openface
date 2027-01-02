@@ -398,3 +398,27 @@ func TestCmdCoSignValidatesRepoIDAndTypeUpfront(t *testing.T) {
 		t.Fatalf("expected cmdCoSign to reject invalid --type upfront, got %v", err)
 	}
 }
+
+func TestManifestHasWitnessAttestation(t *testing.T) {
+	m := manifest.Manifest{
+		Attestations: []manifest.Attestation{
+			{
+				WitnessID:    "herrstolzier-de",
+				PublicKeyHex: "1102dd0300437aef95fc9aeb54c5ccaa77b36843649578d0d9deee22c3779f87",
+			},
+		},
+	}
+
+	if !manifestHasWitnessAttestation(m, "herrstolzier-de", "") {
+		t.Fatal("expected match by witness_id")
+	}
+	if !manifestHasWitnessAttestation(m, "other-id", "1102DD0300437AEF95FC9AEB54C5CCAA77B36843649578D0D9DEEE22C3779F87") {
+		t.Fatal("expected case-insensitive match by public_key_hex")
+	}
+	if manifestHasWitnessAttestation(m, "other-id", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+		t.Fatal("expected no match for different witness_id and public_key_hex")
+	}
+	if manifestHasWitnessAttestation(manifest.Manifest{}, "herrstolzier-de", "1102dd0300437aef95fc9aeb54c5ccaa77b36843649578d0d9deee22c3779f87") {
+		t.Fatal("expected no match on empty attestations")
+	}
+}
