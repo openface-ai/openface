@@ -308,6 +308,143 @@ func ExtractInfoRaw(torrentData []byte) ([]byte, error) {
 	return out, nil
 }
 
+// ExtractRootKeyRaw returns the exact raw bencoded value bytes for a top-level dictionary key,
+// enforcing BEP-3 strictly ascending unique root keys and rejecting trailing bytes.
+func ExtractRootKeyRaw(torrentData []byte, targetKey string) ([]byte, bool, error) {
+	if targetKey == "" {
+		return nil, false, errors.New("bencode: empty root key")
+	}
+	if len(torrentData) == 0 || torrentData[0] != 'd' {
+		return nil, false, errors.New("bencode: torrent root must be a dictionary")
+	}
+	pos := 1
+	var prevKey string
+	hasPrev := false
+	valStart, valEnd := -1, -1
+	closed := false
+	for pos < len(torrentData) {
+		if torrentData[pos] == 'e' {
+			pos++
+			closed = true
+			break
+		}
+		key, nextPos, err := readByteStringSpan(torrentData, pos)
+		if err != nil {
+			return nil, false, err
+		}
+		ks := string(key)
+		if hasPrev && ks <= prevKey {
+			return nil, false, fmt.Errorf("bencode: non-canonical or duplicate root key %q", ks)
+		}
+		prevKey = ks
+		hasPrev = true
+		vStart := nextPos
+		vEnd, err := skipValueSpan(torrentData, vStart, 1)
+		if err != nil {
+			return nil, false, err
+		}
+		if ks == targetKey {
+			valStart, valEnd = vStart, vEnd
+		}
+		pos = vEnd
+	}
+	if !closed {
+		return nil, false, errors.New("bencode: unterminated root dictionary")
+	}
+	if pos != len(torrentData) {
+		return nil, false, errors.New("bencode: unexpected trailing bytes after root dictionary")
+	}
+	if valStart < 0 {
+		return nil, false, nil
+	}
+	out := make([]byte, valEnd-valStart)
+	copy(out, torrentData[valStart:valEnd])
+	return out, true, nil
+}
+
+// ReplaceRootKey replaces (or inserts in BEP-3 lexicographical order) a top-level outer metadata
+// key in a canonical bencoded dictionary while preserving EVERY other key/value span (including
+// the raw "info" dictionary and "piece layers") byte-for-byte verbatim. Refuses to mutate "info".
+func ReplaceRootKey(torrentData []byte, targetKey string, newVal any) ([]byte, error) {
+	if targetKey == "" {
+		return nil, errors.New("bencode: empty root key")
+	}
+	if targetKey == "info" || targetKey == "piece layers" {
+		return nil, fmt.Errorf("bencode: refusing to mutate cryptographic %q dictionary", targetKey)
+	}
+	if len(torrentData) == 0 || torrentData[0] != 'd' {
+		return nil, errors.New("bencode: torrent root must be a dictionary")
+	}
+	encodedKey, err := Marshal(targetKey)
+	if err != nil {
+		return nil, err
+	}
+	encodedVal, err := Marshal(newVal)
+	if err != nil {
+		return nil, err
+	}
+
+	pos := 1
+	var prevKey string
+	hasPrev := false
+	replaceStart, replaceEnd := -1, -1
+	insertAt := -1
+	closed := false
+	for pos < len(torrentData) {
+		if torrentData[pos] == 'e' {
+			if insertAt < 0 && replaceStart < 0 {
+				insertAt = pos
+			}
+			pos++
+			closed = true
+			break
+		}
+		entryStart := pos
+		key, nextPos, err := readByteStringSpan(torrentData, pos)
+		if err != nil {
+			return nil, err
+		}
+		ks := string(key)
+		if hasPrev && ks <= prevKey {
+			return nil, fmt.Errorf("bencode: non-canonical or duplicate root key %q", ks)
+		}
+		prevKey = ks
+		hasPrev = true
+		vEnd, err := skipValueSpan(torrentData, nextPos, 1)
+		if err != nil {
+			return nil, err
+		}
+		if ks == targetKey {
+			replaceStart, replaceEnd = entryStart, vEnd
+		} else if ks > targetKey && insertAt < 0 && replaceStart < 0 {
+			insertAt = entryStart
+		}
+		pos = vEnd
+	}
+	if !closed {
+		return nil, errors.New("bencode: unterminated root dictionary")
+	}
+	if pos != len(torrentData) {
+		return nil, errors.New("bencode: unexpected trailing bytes after root dictionary")
+	}
+
+	var out bytes.Buffer
+	if replaceStart >= 0 {
+		out.Grow(len(torrentData) - (replaceEnd - replaceStart) + len(encodedKey) + len(encodedVal))
+		out.Write(torrentData[:replaceStart])
+		out.Write(encodedKey)
+		out.Write(encodedVal)
+		out.Write(torrentData[replaceEnd:])
+	} else {
+		out.Grow(len(torrentData) + len(encodedKey) + len(encodedVal))
+		out.Write(torrentData[:insertAt])
+		out.Write(encodedKey)
+		out.Write(encodedVal)
+		out.Write(torrentData[insertAt:])
+	}
+	return out.Bytes(), nil
+}
+
 func readByteStringSpan(data []byte, pos int) ([]byte, int, error) {
 	if pos >= len(data) {
 		return nil, pos, errors.New("bencode: unexpected EOF")

@@ -206,3 +206,76 @@ func TestBencodeExtractInfoRawEnforcesInt64Range(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractAndReplaceRootKeyPreservesInfoRaw(t *testing.T) {
+	orig, err := Marshal(map[string]any{
+		"announce": "udp://tracker.openface.co:6969/announce",
+		"info": map[string]any{
+			"name":         "demo",
+			"piece length": 262144,
+			"length":       42,
+		},
+		"url-list": []string{
+			"https://openface.co/ws/dataset/org/repo/rev1/",
+			"https://huggingface.co/datasets/org/repo/resolve/rev1/",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origInfo, err := ExtractInfoRaw(orig)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawUL, ok, err := ExtractRootKeyRaw(orig, "url-list")
+	if err != nil || !ok {
+		t.Fatalf("ExtractRootKeyRaw(url-list) ok=%v err=%v", ok, err)
+	}
+	if _, err := Unmarshal(rawUL); err != nil {
+		t.Fatalf("Unmarshal(rawUL): %v", err)
+	}
+
+	// Replace existing url-list in place.
+	updated, err := ReplaceRootKey(orig, "url-list", []string{
+		"https://openface.co/ws/dataset/org/repo/rev1/",
+		"https://openface.fi/ws/dataset/org/repo/rev1/",
+		"https://openface.cx/ws/dataset/org/repo/rev1/",
+		"https://huggingface.co/datasets/org/repo/resolve/rev1/",
+	})
+	if err != nil {
+		t.Fatalf("ReplaceRootKey(url-list): %v", err)
+	}
+	newInfo, err := ExtractInfoRaw(updated)
+	if err != nil {
+		t.Fatalf("ExtractInfoRaw(updated): %v", err)
+	}
+	if !bytes.Equal(origInfo, newInfo) {
+		t.Fatal("SECURITY: ReplaceRootKey mutated raw info dictionary bytes")
+	}
+
+	// Insert missing key in sorted position ("comment" sits between "announce" and "info").
+	withComment, err := ReplaceRootKey(updated, "comment", "canonical")
+	if err != nil {
+		t.Fatalf("ReplaceRootKey(comment): %v", err)
+	}
+	if infoAfterInsert, err := ExtractInfoRaw(withComment); err != nil || !bytes.Equal(origInfo, infoAfterInsert) {
+		t.Fatalf("insert broke canonical ordering or info bytes: err=%v", err)
+	}
+
+	// Refuses to mutate "info" or "piece layers".
+	if _, err := ReplaceRootKey(orig, "info", map[string]any{"name": "evil"}); err == nil {
+		t.Fatal("SECURITY: ReplaceRootKey must refuse mutating info dictionary")
+	}
+	if _, err := ReplaceRootKey(orig, "piece layers", map[string]any{}); err == nil {
+		t.Fatal("SECURITY: ReplaceRootKey must refuse mutating piece layers dictionary")
+	}
+	if _, _, err := ExtractRootKeyRaw(orig, ""); err == nil {
+		t.Fatal("expected ExtractRootKeyRaw to reject empty key")
+	}
+
+	// Rejects non-canonical / trailing garbage input.
+	if _, err := ReplaceRootKey(append(append([]byte(nil), orig...), 'x'), "url-list", []string{"https://openface.fi/ws/"}); err == nil {
+		t.Fatal("expected trailing garbage rejection")
+	}
+}
